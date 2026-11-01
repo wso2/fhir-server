@@ -17,9 +17,21 @@
 package store
 
 import (
+	"context"
+	"net/url"
 	"reflect"
 	"testing"
+
+	"github.com/wso2/fhir-server/internal/searchparam"
 )
+
+func TestBundle_SearchEntryBadParamReturns400(t *testing.T) {
+	s := New(nil, searchparam.NewRegistry())
+	op := bundleOp{resourceType: "Patient", query: url.Values{"_lastUpdated": {"not-a-date"}}, isSearch: true}
+	if _, berr := s.execGetInTx(context.Background(), nil, op); berr == nil || berr.HTTPStatus != 400 {
+		t.Errorf("got %v, want a 400", berr)
+	}
+}
 
 func TestParseEntryURL(t *testing.T) {
 	const base = "http://test-server/fhir/r4"
