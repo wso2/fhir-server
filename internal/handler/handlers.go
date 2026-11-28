@@ -136,7 +136,7 @@ func negotiatedFormat(r *http.Request) string {
 			return "json"
 		}
 	}
-	accept := r.Header.Get("Accept")
+	accept := strings.ToLower(r.Header.Get("Accept"))
 	switch {
 	case strings.Contains(accept, "application/fhir+xml") || strings.Contains(accept, "application/xml"):
 		return "xml"
