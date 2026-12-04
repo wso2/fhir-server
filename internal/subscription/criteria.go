@@ -202,23 +202,25 @@ func classify(rt, rawKey, param, modifier string, reg *searchparam.Registry) (ke
 // its modifier is one FHIR R4 defines for that type.
 func checkParam(rt, param, modifier string, reg *searchparam.Registry) (string, error) {
 	ptype, ok := builtinParamType[param]
+	var targets []string
 	if !ok && reg != nil {
 		if def, found := reg.Lookup(rt, param); found {
-			ptype, ok = def.ParamType, true
+			ptype, targets, ok = def.ParamType, def.Targets, true
 		}
 	}
 	if !ok {
 		return "", &CriteriaError{Msg: fmt.Sprintf("unknown search parameter %q for %s", param, rt)}
 	}
-	if modifier != "" && !validModifier(ptype, modifier, reg) {
+	if modifier != "" && !validModifier(ptype, modifier, targets, reg) {
 		return "", &CriteriaError{Msg: fmt.Sprintf("modifier :%s is not valid for %s parameter %q", modifier, ptype, param)}
 	}
 	return ptype, nil
 }
 
 // validModifier follows the modifiers R4 search.html defines per type. A
-// reference also takes a resource type name as its modifier.
-func validModifier(ptype, modifier string, reg *searchparam.Registry) bool {
+// reference also takes a resource type name as its modifier, which must be one
+// of the param's targets when the registry lists them.
+func validModifier(ptype, modifier string, targets []string, reg *searchparam.Registry) bool {
 	if modifier == "missing" {
 		return true
 	}
@@ -235,7 +237,7 @@ func validModifier(ptype, modifier string, reg *searchparam.Registry) bool {
 		case "identifier", "above", "below":
 			return true
 		}
-		return reg == nil || knownType(reg, modifier)
+		return reg == nil || (knownType(reg, modifier) && (len(targets) == 0 || contains(targets, modifier)))
 	case "uri":
 		return modifier == "above" || modifier == "below"
 	}
@@ -264,10 +266,16 @@ func checkChain(rt, param, modifier string, reg *searchparam.Registry) error {
 		return &CriteriaError{Msg: fmt.Sprintf("chained parameter %q is not a reference parameter of %s", ref, rt)}
 	}
 	if target == "" {
-		if len(def.Targets) != 1 {
-			return &CriteriaError{Msg: fmt.Sprintf("chained parameter %q of %s needs a target type", ref, rt)}
+		// Same inference as search (buildChainedCondition): the ref name as a
+		// type (patient -> Patient), else the param's only target.
+		if guess := strings.ToUpper(ref[:1]) + ref[1:]; knownType(reg, guess) {
+			target = guess
+		} else if len(def.Targets) == 1 {
+			target = def.Targets[0]
 		}
-		target = def.Targets[0]
+	}
+	if target == "" {
+		return &CriteriaError{Msg: fmt.Sprintf("chained parameter %q of %s needs a target type", ref, rt)}
 	}
 	if !knownType(reg, target) || (len(def.Targets) > 0 && !contains(def.Targets, target)) {
 		return &CriteriaError{Msg: fmt.Sprintf("%s.%s cannot refer to %s", rt, ref, target)}

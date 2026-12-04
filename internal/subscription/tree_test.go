@@ -41,6 +41,7 @@ func testRegistry() *searchparam.Registry {
 		{ResourceType: "Patient", ParamName: "organization", ParamType: "reference", Targets: []string{"Organization"}},
 		{ResourceType: "Organization", ParamName: "name", ParamType: "string"},
 		{ResourceType: "Provenance", ParamName: "target", ParamType: "reference"},
+		{ResourceType: "Observation", ParamName: "patient", ParamType: "reference", Targets: []string{"Group", "Patient"}},
 		{ResourceType: "Provenance", ParamName: "agent", ParamType: "reference"},
 	} {
 		r.Upsert(d)
@@ -113,6 +114,8 @@ func TestParseCriteriaValidModifiersAndChains(t *testing.T) {
 		"Patient?name:exact=x", "Patient?name:contains=x",
 		"Observation?subject:Patient.organization.name=x", "Observation?subject:Patient.name:exact=x",
 		"Patient?_has:Observation:subject:code=x",
+		// search infers patient -> Patient even with two targets
+		"Observation?patient.name=x",
 	} {
 		mustParse(t, reg, c)
 	}
@@ -128,6 +131,8 @@ func TestParseCriteriaErrors(t *testing.T) {
 		// chains and _has naming params or targets that do not exist
 		"Observation?subject:Patient.foo=x", "Observation?subject:Organization.name=x", "Observation?subject.name=x",
 		"Observation?status.name=x", "Observation?subject:Patient.organization.foo=x",
+		// a type modifier outside the param's targets
+		"Observation?subject:Medication=123",
 		"Observation?_has:Provenance:target:foo=x", "Observation?_has:Provenance:nope:agent=x", "Observation?_has:Nope:target:agent=x",
 		"Observation?_has:Provenance=x"} {
 		if _, err := ParseCriteria(c, reg); err == nil {
