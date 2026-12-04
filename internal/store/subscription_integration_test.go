@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -279,5 +280,50 @@ func TestSubscriptionTreeCrossMoveNoDeadlock(t *testing.T) {
 	}
 	if o, c := treeSubs(t, pool, "tenant-a", "Observation"), treeSubs(t, pool, "tenant-a", "Condition"); len(o) != 1 || len(c) != 1 {
 		t.Fatalf("trees after moves: Observation=%v Condition=%v", o, c)
+	}
+}
+
+// TestSubscriptionTreeBackfill covers Subscriptions that were active before
+// trees existed: the first write that puts one into a type builds that type's
+// tree from every stored active Subscription.
+func TestSubscriptionTreeBackfill(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	insert := func(id, status, criteria string) {
+		t.Helper()
+		body := `{"resourceType":"Subscription","id":"` + id + `","status":"` + status + `","reason":"old","criteria":"` + criteria + `","channel":{"type":"rest-hook"}}`
+		if _, err := pool.Exec(context.Background(),
+			`INSERT INTO resources (tenant_id, fhir_id, resource_type, resource_json) VALUES ('tenant-a', $1, 'Subscription', $2)`,
+			id, body); err != nil {
+			t.Fatalf("insert legacy row: %v", err)
+		}
+	}
+	insert("old-1", "active", "Observation?status=final")
+	insert("old-2", "active", "Observation?code=http://loinc.org|1975-2")
+	insert("old-off", "off", "Observation?status=final")
+	insert("old-bad", "active", "Observation?no-such-param=1")
+	insert("old-long", "active", "X"+strings.Repeat("y", 150)+"?a=b")
+
+	// Turning off or deleting a legacy row with no tree, or with criteria that
+	// no longer parse, must work and must not create a tree row.
+	if _, err := s.Patch(ctx, "Subscription", "old-long", map[string]any{"status": "off"}); err != nil {
+		t.Fatalf("patch legacy long criteria: %v", err)
+	}
+	if err := s.Delete(ctx, "Subscription", "old-bad"); err != nil {
+		t.Fatalf("delete legacy bad criteria: %v", err)
+	}
+	if treeRowExists(t, pool, "tenant-a", "Observation") {
+		t.Fatalf("removal paths should not create a tree row")
+	}
+
+	created, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?category=vital-signs"))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	want := []string{created["id"].(string), "old-1", "old-2"}
+	sort.Strings(want)
+	if got := treeSubs(t, pool, "tenant-a", "Observation"); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("Observation tree = %v, want %v", got, want)
 	}
 }

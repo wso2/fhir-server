@@ -18,8 +18,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -78,7 +80,7 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, 
 		var t *subscription.Tree
 		var err error
 		if c != nil && rt == c.ResourceType {
-			t, err = lockOrCreateSubscriptionTree(ctx, tx, rt)
+			t, err = s.lockOrCreateSubscriptionTree(ctx, tx, rt)
 		} else {
 			t, err = lockSubscriptionTree(ctx, tx, rt)
 		}
@@ -163,10 +165,12 @@ func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (
 }
 
 // lockOrCreateSubscriptionTree is lockSubscriptionTree for a write that puts a
-// subscription in: it creates the row when there is none. A concurrent write
-// can delete the row between the INSERT finding it and the SELECT locking it
-// (its last subscription left), so the pair is retried.
-func lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
+// subscription in. When there is no row it creates one and builds the tree from
+// the tenant's stored active Subscriptions of that type, which covers
+// Subscriptions that were active before trees existed. A concurrent write can
+// delete the row between the INSERT finding it and the SELECT locking it (its
+// last subscription left), so the pair is retried.
+func (s *Store) lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
 	for attempt := 0; attempt < 5; attempt++ {
 		var inserted bool
 		err := tx.QueryRow(ctx,
@@ -176,7 +180,7 @@ func lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType s
 		).Scan(&inserted)
 		switch {
 		case err == nil:
-			return subscription.New(resourceType), nil
+			return s.buildSubscriptionTree(ctx, tx, resourceType)
 		case !errors.Is(err, pgx.ErrNoRows):
 			return nil, fmt.Errorf("lock subscription tree: %w", err)
 		}
@@ -186,6 +190,53 @@ func lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType s
 		}
 	}
 	return nil, fmt.Errorf("lock subscription tree: row for %s kept disappearing", resourceType)
+}
+
+// buildSubscriptionTree builds the tree for resourceType from the stored active
+// Subscriptions. One whose criteria no longer parse is left out and logged.
+func (s *Store) buildSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT fhir_id, resource_json FROM resources
+		 WHERE tenant_id = current_setting('app.current_tenant', true)
+		   AND resource_type = $1 AND is_deleted = FALSE`,
+		subscriptionType,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("build subscription tree: %w", err)
+	}
+	type stored struct {
+		id   string
+		body map[string]any
+	}
+	var subs []stored
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("build subscription tree: %w", err)
+		}
+		var body map[string]any
+		if json.Unmarshal(raw, &body) == nil && criteriaType(body) == resourceType {
+			subs = append(subs, stored{id, body})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("build subscription tree: %w", err)
+	}
+
+	t := subscription.New(resourceType)
+	for _, sub := range subs {
+		criteria, _ := sub.body["criteria"].(string)
+		c, err := s.parseCriteria(ctx, criteria)
+		if err != nil {
+			slog.Warn("active Subscription left out of its tree", "id", sub.id, "err", err)
+			continue
+		}
+		t.Put(sub.id, c)
+	}
+	return t, nil
 }
 
 // saveSubscriptionTree writes t back, or deletes the row once no subscription
