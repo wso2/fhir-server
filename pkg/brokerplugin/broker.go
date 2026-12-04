@@ -23,6 +23,7 @@ import (
 	"context"
 
 	goplugin "github.com/hashicorp/go-plugin"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -33,7 +34,9 @@ const (
 	// MagicCookieValue is the expected handshake cookie value.
 	MagicCookieValue = "wso2-fhir-server-broker-plugin-v1"
 	// PluginName is the registered go-plugin plugin map key.
-	PluginName = "broker"
+	PluginName            = "broker"
+	MaxMessageBytes       = 64 << 20
+	MaxInFlightDeliveries = 32
 )
 
 // Handshake is the go-plugin handshake configuration shared by the host and plugins.
@@ -90,6 +93,11 @@ func Serve(b Broker) {
 		Plugins: map[string]goplugin.Plugin{
 			PluginName: &grpcPlugin{Impl: b},
 		},
-		GRPCServer: goplugin.DefaultGRPCServer,
+		GRPCServer: func(opts []grpc.ServerOption) *grpc.Server {
+			return goplugin.DefaultGRPCServer(append(opts,
+				grpc.MaxRecvMsgSize(MaxMessageBytes),
+				grpc.MaxSendMsgSize(MaxMessageBytes),
+			))
+		},
 	})
 }

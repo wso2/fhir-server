@@ -45,6 +45,7 @@ type SubscriptionBrokerConfig struct {
 
 type SubscriptionPluginConfig struct {
 	Path   string         `yaml:"path"`
+	SHA256 string         `yaml:"sha256"`
 	Config map[string]any `yaml:"config"`
 }
 
@@ -159,6 +160,7 @@ func resolveSubscriptions(f fileSubscriptions) (SubscriptionsConfig, error) {
 	}
 	s.Broker.Plugin = f.Broker.Plugin
 	s.Broker.Plugin.Path = pick(os.Getenv("SUBSCRIPTIONS_BROKER_PLUGIN_PATH"), f.Broker.Plugin.Path)
+	s.Broker.Plugin.SHA256 = pick(os.Getenv("SUBSCRIPTIONS_BROKER_PLUGIN_SHA256"), f.Broker.Plugin.SHA256)
 	if s.Broker.Plugin.Config == nil {
 		s.Broker.Plugin.Config = map[string]any{}
 	}

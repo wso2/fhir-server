@@ -1,0 +1,263 @@
+// Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package plugin
+
+import (
+	"context"
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"github.com/wso2/fhir-server/internal/broker"
+	"github.com/wso2/fhir-server/pkg/brokerplugin"
+	"github.com/wso2/fhir-server/pkg/brokerplugin/brokerpb"
+)
+
+type scriptedClient struct {
+	brokerpb.BrokerClient
+	stream *scriptedStream
+}
+
+func (c scriptedClient) Consume(ctx context.Context, _ ...grpc.CallOption) (brokerpb.Broker_ConsumeClient, error) {
+	c.stream.ctx = ctx
+	return c.stream, nil
+}
+
+type scriptedStream struct {
+	brokerpb.Broker_ConsumeClient
+	ctx        context.Context
+	received   chan *brokerpb.ConsumeResponse
+	sent       chan *brokerpb.ConsumeRequest
+	halfClosed chan struct{}
+	blockAck   bool
+}
+
+func newScriptedStream() *scriptedStream {
+	return &scriptedStream{
+		received:   make(chan *brokerpb.ConsumeResponse, brokerplugin.MaxInFlightDeliveries+1),
+		sent:       make(chan *brokerpb.ConsumeRequest, brokerplugin.MaxInFlightDeliveries+1),
+		halfClosed: make(chan struct{}),
+	}
+}
+
+func (s *scriptedStream) Send(req *brokerpb.ConsumeRequest) error {
+	s.sent <- req
+	if s.blockAck && req.GetAck() != nil {
+		<-s.ctx.Done()
+		return s.ctx.Err()
+	}
+	return nil
+}
+
+func (s *scriptedStream) Recv() (*brokerpb.ConsumeResponse, error) {
+	select {
+	case delivery, ok := <-s.received:
+		if !ok {
+			return nil, io.EOF
+		}
+		return delivery, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
+}
+
+func (s *scriptedStream) CloseSend() error {
+	close(s.halfClosed)
+	return nil
+}
+
+func (s *scriptedStream) deliver(id uint64, partition int32) {
+	s.received <- &brokerpb.ConsumeResponse{
+		Delivery: &brokerpb.Delivery{DeliveryId: id, Topic: "topic", Partition: partition},
+	}
+}
+
+func (s *scriptedStream) consume(ctx context.Context, h broker.Handler) <-chan error {
+	b := &pluginBroker{ctx: context.Background(), grpc: scriptedClient{stream: s}}
+	done := make(chan error, 1)
+	go func() { done <- b.Consume(ctx, "topic", "group", h) }()
+	return done
+}
+
+func await[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case result := <-ch:
+		return result
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for test signal")
+		var zero T
+		return zero
+	}
+}
+
+func TestConsumeDrainsWhileNewDeliveriesArrive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := newScriptedStream()
+		started := make(chan int32, 3)
+		release := make(chan struct{})
+		done := stream.consume(ctx, func(ctx context.Context, m broker.Message) error {
+			started <- m.Partition
+			<-ctx.Done()
+			if m.Partition == 2 {
+				return ctx.Err()
+			}
+			<-release
+			return nil
+		})
+		await(t, stream.sent)
+		stream.deliver(1, 1)
+		stream.deliver(2, 2)
+		first, second := await(t, started), await(t, started)
+		if first == second {
+			t.Fatalf("want two concurrent partitions, got %d twice", first)
+		}
+		cancel()
+		stream.deliver(3, 2)
+		synctest.Wait()
+		if len(started) != 0 {
+			t.Fatal("delivery dispatched after cancellation")
+		}
+
+		close(release)
+		ack := await(t, stream.sent).GetAck()
+		if ack.GetDeliveryId() != 1 || !ack.GetAck() {
+			t.Fatalf("unexpected ack %v", ack)
+		}
+		await(t, stream.halfClosed)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("returned before the plugin confirmed drain: %v", err)
+		default:
+		}
+		close(stream.received)
+		if err := await(t, done); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consume returned %v", err)
+		}
+	})
+}
+
+func TestConsumeCancellationUnblocksAckSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := newScriptedStream()
+		stream.blockAck = true
+		done := stream.consume(ctx, func(context.Context, broker.Message) error { return nil })
+		await(t, stream.sent)
+		stream.deliver(1, 1)
+		if ack := await(t, stream.sent).GetAck(); !ack.GetAck() {
+			t.Fatalf("unexpected ack %v", ack)
+		}
+		start := time.Now()
+		cancel()
+		err := await(t, done)
+		if !errors.Is(err, errDrainTimeout) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consume returned %v, want cancellation and drain timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed != closeTimeout {
+			t.Fatalf("drain took %v, want %v", elapsed, closeTimeout)
+		}
+	})
+}
+
+func TestConsumeRejectsProtocolViolations(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		want    string
+		deliver func(*scriptedStream)
+	}{
+		{
+			name: "same partition", want: "before acknowledgement",
+			deliver: func(s *scriptedStream) { s.deliver(2, 0) },
+		},
+		{
+			name: "outstanding limit", want: "outstanding deliveries",
+			deliver: func(s *scriptedStream) {
+				for i := 1; i <= brokerplugin.MaxInFlightDeliveries; i++ {
+					s.deliver(uint64(i+1), int32(i))
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				stream := newScriptedStream()
+				extra := make(chan struct{}, brokerplugin.MaxInFlightDeliveries+1)
+				done := stream.consume(ctx, func(ctx context.Context, _ broker.Message) error {
+					extra <- struct{}{}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				await(t, stream.sent)
+				stream.deliver(1, 0)
+				await(t, extra)
+				tc.deliver(stream)
+
+				err := await(t, done)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("Consume returned %v, want %q", err, tc.want)
+				}
+				if tc.name == "same partition" && len(extra) != 0 {
+					t.Fatal("second delivery reached the same partition handler")
+				}
+				if len(extra) >= brokerplugin.MaxInFlightDeliveries {
+					t.Fatal("more handlers started than the outstanding limit")
+				}
+			})
+		})
+	}
+}
+
+func TestConsumeUnexpectedEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := newScriptedStream()
+		done := stream.consume(ctx, func(context.Context, broker.Message) error { return nil })
+		await(t, stream.sent)
+		close(stream.received)
+		if err := await(t, done); err == nil || !strings.Contains(err.Error(), "ended the consume stream") {
+			t.Fatalf("Consume returned %v, want unexpected end of stream", err)
+		}
+	})
+}
+
+func TestDeliveryMessageFieldParity(t *testing.T) {
+	want := brokerplugin.Message{
+		Topic: "topic", Key: "key", Value: []byte{1, 2, 3},
+		Headers: map[string]string{"tenant": "t1"}, Partition: 3, Offset: 100,
+	}
+	got := decodeDelivery(&brokerpb.Delivery{
+		DeliveryId: 5, Topic: want.Topic, Key: want.Key, Value: want.Value,
+		Headers: want.Headers, Partition: want.Partition, Offset: want.Offset,
+	})
+	if !reflect.DeepEqual(got, broker.Message(want)) {
+		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+}
