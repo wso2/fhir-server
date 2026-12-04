@@ -32,6 +32,7 @@ import (
 	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/index"
 	"github.com/wso2/fhir-server/internal/searchparam"
+	"github.com/wso2/fhir-server/internal/subscription"
 	"github.com/wso2/fhir-server/internal/tenant"
 	"github.com/wso2/fhir-server/internal/terminology"
 )
@@ -92,6 +93,7 @@ type Store struct {
 	// exportStorage is where $export files go; nil leaves export disabled.
 	exportStorage exportstore.Storage
 	exportTuning  ExportTuning
+	matchEvents   *matchPublisher
 }
 
 func New(pool *pgxpool.Pool, registry *searchparam.Registry, opts ...func(*Store)) *Store {
@@ -234,6 +236,8 @@ type bundleWriter struct {
 	// by resource type; flushAndVerify writes back the changed ones.
 	subTrees map[string]*subTree
 
+	matchWrites []matchWrite
+
 	maxRowsPerStmt   int
 	maxRowsPerBundle int
 }
@@ -365,7 +369,7 @@ func (s *Store) Create(ctx context.Context, resourceType string, body map[string
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, err
 	}
 
@@ -423,6 +427,7 @@ func (s *Store) createInTx(ctx context.Context, tx pgx.Tx, resourceType string, 
 	s.extractor.Extract(w.rs, resourceType, resourceID, body, now)
 	s.recordWriteIntegrity(w, resourceType, resourceID, body)
 	w.history = append(w.history, []any{w.tenant, resourceID, resourceType, 1, "POST", raw, now})
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, 1, subscription.OpCreate, raw, now})
 
 	return body, nil
 }
@@ -495,7 +500,7 @@ func (s *Store) Update(ctx context.Context, resourceType, resourceID string, bod
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, err
 	}
 
@@ -534,7 +539,7 @@ func (s *Store) UpdateOrCreate(ctx context.Context, resourceType, resourceID str
 		return nil, false, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, false, err
 	}
 
@@ -594,6 +599,7 @@ func (s *Store) updateInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 	}
 	s.mergeReindex(w, resourceType, resourceID, oldRaw, body, lastUpdated)
 	w.history = append(w.history, []any{w.tenant, resourceID, resourceType, newVersion, "PUT", raw, lastUpdated})
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, newVersion, subscription.OpUpdate, raw, lastUpdated})
 
 	return body, nil
 }
@@ -650,7 +656,7 @@ func (s *Store) Patch(ctx context.Context, resourceType, resourceID string, patc
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, err
 	}
 
@@ -720,6 +726,7 @@ func (s *Store) patchInTx(ctx context.Context, tx pgx.Tx, resourceType, resource
 	w.rs.MergeReindex(oldRS, newRS, resourceType, resourceID)
 	s.recordWriteIntegrity(w, resourceType, resourceID, merged)
 	w.history = append(w.history, []any{w.tenant, resourceID, resourceType, newVersion, "PATCH", mergedRaw, now})
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, newVersion, subscription.OpUpdate, mergedRaw, now})
 
 	return merged, newVersion, nil
 }
@@ -767,7 +774,7 @@ func (s *Store) Delete(ctx context.Context, resourceType, resourceID string) err
 		return err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return err
 	}
 
@@ -834,6 +841,7 @@ func (s *Store) deleteInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 	); err != nil {
 		return err
 	}
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, deleteVersion, subscription.OpDelete, raw, now})
 	return nil
 }
 

@@ -200,7 +200,7 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 
 	w := s.newBundleWriter(ctx)
 	if err := s.lockBundleSubscriptionTrees(ctx, tx, w, ops); err != nil {
-		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
+		return nil, internalBundleError(-1, err)
 	}
 	results := make([]BundleEntryResult, len(ops))
 	for _, idx := range order {
@@ -223,8 +223,8 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 		return nil, be
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, internalBundleError(-1, err)
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
+		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
 	}
 
 	slog.Debug("processed transaction bundle", "entries", len(entries))
@@ -418,7 +418,7 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 			results[i] = batchFailure(i, storeErrToBundleErr(ferr))
 			continue
 		}
-		if cerr := tx.Commit(ctx); cerr != nil {
+		if cerr := s.commitAndPublishMatches(ctx, tx, w); cerr != nil {
 			results[i] = batchFailure(i, internalBundleError(i, cerr))
 			continue
 		}
