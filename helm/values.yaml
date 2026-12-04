@@ -53,9 +53,7 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# Container-level security context. readOnlyRootFilesystem is safe because the
-# only thing the process writes to disk (the IG package cache) is always
-# volume-mounted, whether or not persistence.igCache is enabled.
+# The IG package cache and subscription audit log use writable volumes.
 containerSecurityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
@@ -102,7 +100,8 @@ podDisruptionBudget:
 
 # NetworkPolicy is off by default. If enabled, remember the server needs egress
 # to reach its PostgreSQL database (and, if configured, the IG package registry
-# and/or the terminology server or subscription broker) -- add those via extraEgress.
+# and terminology server). Add the subscription broker and rest-hook destinations
+# to extraEgress when subscriptions are enabled.
 networkPolicy:
   enabled: false
   extraIngress: []
@@ -172,6 +171,7 @@ config:
   env:
     LOG_LEVEL: info
     SUBSCRIPTIONS_ENABLED: "false"
+    SUBSCRIPTIONS_AUDIT_PATH: /data/subscriptions/subscription-audit.log
     # SUBSCRIPTIONS_KAFKA_BROKERS: kafka:9092
 
 # -- Additional environment variables as raw {name, value|valueFrom} entries.

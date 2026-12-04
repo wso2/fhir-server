@@ -41,7 +41,9 @@ services:
         condition: service_healthy
     restart: on-failure
 
+  # Start local subscriptions with SUBSCRIPTIONS_ENABLED=true docker compose --profile subscriptions up.
   kafka:
+    profiles: [subscriptions]
     image: apache/kafka:4.1.2
     ports:
       - "127.0.0.1:9092:9092"
@@ -61,10 +63,11 @@ services:
     healthcheck:
       test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
       interval: 5s
-      timeout: 5s
+      timeout: 10s
       retries: 20
 
   kafka-topics:
+    profiles: [subscriptions]
     image: apache/kafka:4.1.2
     depends_on:
       kafka:
@@ -77,6 +80,12 @@ services:
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --partitions 6 --replication-factor 1 --topic "$$topic"
         done
     restart: "no"
+
+  audit-permissions:
+    image: postgres:18-alpine
+    entrypoint: ["chown", "65532:65532", "/data/subscriptions"]
+    volumes:
+      - subscription-audit:/data/subscriptions
 
   server:
     # Released multi-arch image, published to GHCR by the release workflow
@@ -100,15 +109,20 @@ services:
       LOG_LEVEL: info
       SUBSCRIPTIONS_ENABLED: ${SUBSCRIPTIONS_ENABLED:-false}
       SUBSCRIPTIONS_KAFKA_BROKERS: kafka:29092
+      SUBSCRIPTIONS_AUDIT_PATH: /data/subscriptions/subscription-audit.log
       # IG_PACKAGES: hl7.fhir.us.core@6.1.0,hl7.fhir.us.carin-bb@2.0.0
       IG_CACHE_DIR: /data/fhir-ig-cache
     volumes:
       - igcache:/data/fhir-ig-cache
+      - subscription-audit:/data/subscriptions
     depends_on:
       db:
         condition: service_healthy
+      audit-permissions:
+        condition: service_completed_successfully
       kafka-topics:
         condition: service_completed_successfully
+        required: false
     restart: on-failure
     # Health is exposed at GET /health/ready. The container image is distroless and
     # has no shell or wget, so probe externally (e.g. k8s readinessProbe httpGet)
@@ -117,3 +131,4 @@ services:
 volumes:
   pgdata:
   igcache:
+  subscription-audit:

@@ -123,12 +123,16 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            - name: subscription-audit
+              mountPath: /data/subscriptions
             - name: ig-cache
               mountPath: {{ include "fhir-server.igCachePath" . }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
+        - name: subscription-audit
+          emptyDir: {}
         - name: ig-cache
           {{- if .Values.persistence.igCache.enabled }}
           persistentVolumeClaim:
