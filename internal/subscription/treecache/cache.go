@@ -17,79 +17,80 @@
 package treecache
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/singleflight"
+
 	"github.com/wso2/fhir-server/internal/subscription"
 	"github.com/wso2/fhir-server/internal/tenant"
 )
 
-const maxBackoff = 30 * time.Second
+const (
+	maxEntries = 10000
+	maxAge     = 5 * time.Minute
+)
+
+var (
+	resourceTypePattern = regexp.MustCompile(`^[A-Z][A-Za-z0-9]{0,99}$`)
+	errLoadCanceled     = errors.New("subscription tree load canceled")
+)
 
 type key struct{ tenant, resourceType string }
+
+func (k key) valid() bool {
+	return tenant.Valid(k.tenant) && resourceTypePattern.MatchString(k.resourceType)
+}
+
 type entry struct {
 	tree    *subscription.Tree
 	version int64
-	ok      bool
 }
 
-// Cache shares decoded trees between callers; returned trees must be treated as read-only.
+type cachedEntry struct {
+	key       key
+	entry     entry
+	expiresAt time.Time
+}
+
+type cacheState struct {
+	generation uint64
+	listening  bool
+}
+
 type Cache struct {
-	pool      *pgxpool.Pool
-	mu        sync.Mutex
-	entries   map[key]entry
-	listening bool
+	pool  *pgxpool.Pool
+	load  func(context.Context, key) (entry, error)
+	loads singleflight.Group
+
+	mu      sync.Mutex
+	state   cacheState
+	entries map[key]*list.Element
+	lru     list.List
+	running bool
 }
 
 func New(pool *pgxpool.Pool) *Cache {
-	return &Cache{pool: pool, entries: make(map[key]entry)}
+	c := &Cache{pool: pool, entries: make(map[key]*list.Element)}
+	c.load = c.loadTree
+	return c
 }
 
+// Get returns a shared, read-only subscription tree when one exists.
 func (c *Cache) Get(ctx context.Context, tenantID, resourceType string) (*subscription.Tree, int64, bool, error) {
-	if !tenant.Valid(tenantID) || resourceType == "" || strings.Contains(resourceType, "/") {
+	k := key{tenantID, resourceType}
+	if !k.valid() {
 		return nil, 0, false, fmt.Errorf("invalid tenant or resource type")
 	}
-	k := key{tenantID, resourceType}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e, found := c.entries[k]; found {
-		return e.tree, e.version, e.ok, nil
-	}
-	tx, err := c.pool.Begin(ctx)
-	if err != nil {
-		return nil, 0, false, fmt.Errorf("begin tree load: %w", err)
-	}
-	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `SELECT set_config('app.current_tenant', $1, true)`, tenantID); err != nil {
-		return nil, 0, false, fmt.Errorf("set tree tenant: %w", err)
-	}
-	var raw []byte
-	var e entry
-	err = tx.QueryRow(ctx, `SELECT tree, version FROM subscription_trees WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1`, resourceType).Scan(&raw, &e.version)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return nil, 0, false, fmt.Errorf("load subscription tree: %w", err)
-	}
-	if err == nil {
-		e.tree, err = subscription.UnmarshalProto(resourceType, raw)
-		if err != nil {
-			return nil, 0, false, fmt.Errorf("load subscription tree: %w", err)
-		}
-		e.ok = true
-	}
-	if err = tx.Commit(ctx); err != nil {
-		return nil, 0, false, fmt.Errorf("commit tree load: %w", err)
-	}
-	if c.listening {
-		c.entries[k] = e
-	}
-	return e.tree, e.version, e.ok, nil
+	e, err := c.get(ctx, k)
+	return e.tree, e.version, e.tree != nil, err
 }
 
 func (c *Cache) HasTree(ctx context.Context, tenantID, resourceType string) (bool, error) {
@@ -97,73 +98,88 @@ func (c *Cache) HasTree(ctx context.Context, tenantID, resourceType string) (boo
 	return ok, err
 }
 
-func (c *Cache) invalidate(payload string) {
-	parts := strings.Split(payload, "/")
-	if len(parts) != 3 {
-		return
+func (c *Cache) get(ctx context.Context, k key) (entry, error) {
+	for ctx.Err() == nil {
+		e, state := c.snapshot(k)
+		if e.tree != nil {
+			return e, nil
+		}
+
+		// A read after an invalidation must not join a load from before it.
+		flightKey := k.tenant + "/" + k.resourceType + "/" + strconv.FormatUint(state.generation, 10)
+		select {
+		case <-ctx.Done():
+			return entry{}, ctx.Err()
+		case result := <-c.loads.DoChan(flightKey, func() (any, error) {
+			return c.loadMiss(ctx, k, state)
+		}):
+			if errors.Is(result.Err, errLoadCanceled) {
+				continue
+			}
+			if result.Err != nil {
+				return entry{}, result.Err
+			}
+			return result.Val.(entry), nil
+		}
 	}
-	version, err := strconv.ParseInt(parts[2], 10, 64)
-	if err != nil {
-		return
-	}
-	k := key{parts[0], parts[1]}
+	return entry{}, ctx.Err()
+}
+
+func (c *Cache) snapshot(k key) (entry, cacheState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, found := c.entries[k]
-	if found && version >= 0 && e.ok && version < e.version {
-		return
+	el := c.entries[k]
+	if el == nil {
+		return entry{}, c.state
 	}
-	delete(c.entries, k)
+	cached := el.Value.(cachedEntry)
+	if !time.Now().Before(cached.expiresAt) {
+		c.remove(el)
+		return entry{}, c.state
+	}
+	c.lru.MoveToFront(el)
+	return cached.entry, c.state
+}
+
+func (c *Cache) loadMiss(ctx context.Context, k key, state cacheState) (entry, error) {
+	if e, _ := c.snapshot(k); e.tree != nil {
+		return e, nil
+	}
+	e, err := c.load(ctx, k)
+	if err != nil && ctx.Err() != nil {
+		return entry{}, fmt.Errorf("%w: %w", errLoadCanceled, err)
+	}
+	if err != nil || e.tree == nil || !state.listening {
+		return e, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if state == c.state {
+		c.put(k, e, time.Now().Add(maxAge))
+	}
+	return e, nil
+}
+
+func (c *Cache) put(k key, e entry, expiresAt time.Time) {
+	if el := c.entries[k]; el != nil {
+		c.remove(el)
+	}
+	c.entries[k] = c.lru.PushFront(cachedEntry{k, e, expiresAt})
+	if len(c.entries) > maxEntries {
+		c.remove(c.lru.Back())
+	}
+}
+
+func (c *Cache) remove(el *list.Element) {
+	delete(c.entries, el.Value.(cachedEntry).key)
+	c.lru.Remove(el)
 }
 
 func (c *Cache) reset(listening bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries = make(map[key]entry)
-	c.listening = listening
-}
-
-func (c *Cache) Run(ctx context.Context) error {
-	backoff := time.Second
-	for {
-		conn, err := pgx.ConnectConfig(ctx, c.pool.Config().ConnConfig)
-		if err == nil {
-			_, err = conn.Exec(ctx, `LISTEN subscription_trees`)
-			if err == nil {
-				c.reset(true)
-				backoff = time.Second
-				for {
-					notification, waitErr := conn.WaitForNotification(ctx)
-					if waitErr != nil {
-						break
-					}
-					c.invalidate(notification.Payload)
-				}
-			}
-			c.reset(false)
-			closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-			_ = conn.Close(closeCtx)
-			cancel()
-		} else {
-			c.reset(false)
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return ctx.Err()
-		case <-timer.C:
-		}
-		if backoff < maxBackoff {
-			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-		}
-	}
+	clear(c.entries)
+	c.lru.Init()
+	c.state = cacheState{generation: c.state.generation + 1, listening: listening}
 }
