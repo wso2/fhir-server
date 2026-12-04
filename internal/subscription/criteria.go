@@ -126,6 +126,14 @@ func ParseCriteria(criteria string, reg *searchparam.Registry) (Criteria, error)
 		}
 		for _, v := range vals {
 			ors := splitOr(v)
+			for _, o := range ors {
+				if o == "" {
+					return Criteria{}, &CriteriaError{Msg: fmt.Sprintf("criteria parameter %q has an empty value", rawKey)}
+				}
+			}
+			if mod == "missing" && v != "true" && v != "false" {
+				return Criteria{}, &CriteriaError{Msg: fmt.Sprintf("criteria parameter %q must be true or false", rawKey)}
+			}
 			sort.Strings(ors)
 			clauses[key][mod] = append(clauses[key][mod], ors)
 		}
@@ -171,18 +179,141 @@ func parseQuery(query string) (map[string][]string, error) {
 // Chains and _has walk to other resources, so the whole raw key is the level:
 // subject:Patient.name and subject.name are different tests.
 func classify(rt, rawKey, param, modifier string, reg *searchparam.Registry) (key, ptype, mod string, err error) {
-	if param == "_has" || strings.Contains(param, ".") || strings.Contains(modifier, ".") {
+	if param == "_has" {
+		if err := checkHas(rt, modifier, reg); err != nil {
+			return "", "", "", err
+		}
 		return rawKey, "reference", "", nil
 	}
-	if t, ok := builtinParamType[param]; ok {
-		return param, t, modifier, nil
+	if strings.Contains(param, ".") || strings.Contains(modifier, ".") {
+		if err := checkChain(rt, param, modifier, reg); err != nil {
+			return "", "", "", err
+		}
+		return rawKey, "reference", "", nil
 	}
-	if reg != nil {
-		if def, ok := reg.Lookup(rt, param); ok {
-			return param, def.ParamType, modifier, nil
+	ptype, err = checkParam(rt, param, modifier, reg)
+	if err != nil {
+		return "", "", "", err
+	}
+	return param, ptype, modifier, nil
+}
+
+// checkParam returns the type of a plain (non-chained) parameter and checks
+// its modifier is one FHIR R4 defines for that type.
+func checkParam(rt, param, modifier string, reg *searchparam.Registry) (string, error) {
+	ptype, ok := builtinParamType[param]
+	if !ok && reg != nil {
+		if def, found := reg.Lookup(rt, param); found {
+			ptype, ok = def.ParamType, true
 		}
 	}
-	return "", "", "", &CriteriaError{Msg: fmt.Sprintf("unknown search parameter %q for %s", param, rt)}
+	if !ok {
+		return "", &CriteriaError{Msg: fmt.Sprintf("unknown search parameter %q for %s", param, rt)}
+	}
+	if modifier != "" && !validModifier(ptype, modifier, reg) {
+		return "", &CriteriaError{Msg: fmt.Sprintf("modifier :%s is not valid for %s parameter %q", modifier, ptype, param)}
+	}
+	return ptype, nil
+}
+
+// validModifier follows the modifiers R4 search.html defines per type. A
+// reference also takes a resource type name as its modifier.
+func validModifier(ptype, modifier string, reg *searchparam.Registry) bool {
+	if modifier == "missing" {
+		return true
+	}
+	switch ptype {
+	case "string":
+		return modifier == "exact" || modifier == "contains"
+	case "token":
+		switch modifier {
+		case "text", "not", "above", "below", "in", "not-in", "of-type":
+			return true
+		}
+	case "reference":
+		switch modifier {
+		case "identifier", "above", "below":
+			return true
+		}
+		return reg == nil || knownType(reg, modifier)
+	case "uri":
+		return modifier == "above" || modifier == "below"
+	}
+	return false
+}
+
+// checkChain checks a chained parameter (subject.name, subject:Patient.name,
+// and longer chains): every hop must be a reference parameter whose targets
+// include the next type, and the last hop must be a known parameter.
+func checkChain(rt, param, modifier string, reg *searchparam.Registry) error {
+	if reg == nil {
+		return nil
+	}
+	var ref, target, rest string
+	if i := strings.IndexByte(param, '.'); i >= 0 {
+		ref, rest = param[:i], param[i+1:]
+		if modifier != "" {
+			rest += ":" + modifier
+		}
+	} else {
+		i := strings.IndexByte(modifier, '.')
+		ref, target, rest = param, modifier[:i], modifier[i+1:]
+	}
+	def, ok := reg.Lookup(rt, ref)
+	if !ok || def.ParamType != "reference" {
+		return &CriteriaError{Msg: fmt.Sprintf("chained parameter %q is not a reference parameter of %s", ref, rt)}
+	}
+	if target == "" {
+		if len(def.Targets) != 1 {
+			return &CriteriaError{Msg: fmt.Sprintf("chained parameter %q of %s needs a target type", ref, rt)}
+		}
+		target = def.Targets[0]
+	}
+	if !knownType(reg, target) || (len(def.Targets) > 0 && !contains(def.Targets, target)) {
+		return &CriteriaError{Msg: fmt.Sprintf("%s.%s cannot refer to %s", rt, ref, target)}
+	}
+	next, nextMod, _ := strings.Cut(rest, ":")
+	if strings.Contains(next, ".") || strings.Contains(nextMod, ".") {
+		return checkChain(target, next, nextMod, reg)
+	}
+	_, err := checkParam(target, next, nextMod, reg)
+	return err
+}
+
+// checkHas checks _has:Source:refParam:valueParam (valueParam may itself be a
+// _has): Source must have a reference parameter that can point at rt, and
+// valueParam must be a known parameter of Source.
+func checkHas(rt, modifier string, reg *searchparam.Registry) error {
+	parts := strings.SplitN(modifier, ":", 3)
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return &CriteriaError{Msg: "_has must be _has:Type:reference:parameter"}
+	}
+	if reg == nil {
+		return nil
+	}
+	source, ref, rest := parts[0], parts[1], parts[2]
+	if !knownType(reg, source) {
+		return &CriteriaError{Msg: fmt.Sprintf("_has type %q is not supported", source)}
+	}
+	def, ok := reg.Lookup(source, ref)
+	if !ok || def.ParamType != "reference" || (len(def.Targets) > 0 && !contains(def.Targets, rt)) {
+		return &CriteriaError{Msg: fmt.Sprintf("%s.%s is not a reference to %s", source, ref, rt)}
+	}
+	next, nextMod, _ := strings.Cut(rest, ":")
+	if next == "_has" {
+		return checkHas(source, nextMod, reg)
+	}
+	_, err := checkParam(source, next, nextMod, reg)
+	return err
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 func knownType(reg *searchparam.Registry, rt string) bool {
