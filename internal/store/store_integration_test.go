@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -1757,6 +1758,74 @@ func TestSearch_ByReferenceParam(t *testing.T) {
 	}
 	if bare.Total != 1 {
 		t.Errorf("expected 1 Observation for subject=%s (bare id), got %d", patID, bare.Total)
+	}
+}
+
+func TestSearch_NumericEqualityPrecision(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	const ucum = "http://unitsofmeasure.org"
+	for _, fixture := range []struct {
+		id    string
+		value float64
+	}{
+		{"lower", 5.35}, {"inside", 5.42}, {"upper", 5.45},
+	} {
+		mustCreateObs(t, s, ctx, map[string]any{
+			"resourceType": "Observation", "status": "final", "id": fixture.id,
+			"code":          map[string]any{"coding": []any{map[string]any{"system": "http://loinc.org", "code": "1234-5"}}},
+			"valueQuantity": map[string]any{"value": fixture.value, "system": ucum, "code": "mg"},
+		})
+	}
+	mustCreateObs(t, s, ctx, map[string]any{
+		"resourceType": "Observation", "status": "final",
+		"valueQuantity": map[string]any{"value": 5.42, "system": ucum, "code": "g"},
+	})
+	for _, fixture := range []struct {
+		id    string
+		value float64
+	}{
+		{"lower", 0.425}, {"inside", 0.434}, {"upper", 0.435},
+	} {
+		if _, err := s.Create(ctx, "RiskAssessment", map[string]any{
+			"resourceType": "RiskAssessment", "status": "final", "id": fixture.id,
+			"prediction": []any{map[string]any{"probabilityDecimal": fixture.value}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		resourceType, param, value string
+		want                       []string
+	}{
+		{"RiskAssessment", "probability", "0.43", []string{"inside", "lower"}},
+		{"RiskAssessment", "probability", "eq4.3e-1", []string{"inside", "lower"}},
+		{"RiskAssessment", "probability", "0.430", nil},
+		{"RiskAssessment", "probability", "ne0.43", []string{"upper"}},
+		{"Observation", "value-quantity", "5.4|" + ucum + "|mg", []string{"inside", "lower"}},
+		{"Observation", "value-quantity", "5.40|" + ucum + "|mg", nil},
+		{"Observation", "value-quantity", "ne5.4|" + ucum + "|mg", []string{"upper"}},
+		{"Observation", "code-value-quantity", "1234-5$5.4|" + ucum + "|mg", []string{"inside", "lower"}},
+	} {
+		t.Run(tc.param+"="+tc.value, func(t *testing.T) {
+			result, err := s.Search(ctx, store.SearchParams{
+				ResourceType: tc.resourceType,
+				Params:       map[string][]string{tc.param: {tc.value}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, entry := range result.Entries {
+				id, _ := entry["id"].(string)
+				got = append(got, id)
+			}
+			slices.Sort(got)
+			if result.Total != len(tc.want) || !slices.Equal(got, tc.want) {
+				t.Errorf("got total %d and IDs %v, want total %d and IDs %v", result.Total, got, len(tc.want), tc.want)
+			}
+		})
 	}
 }
 

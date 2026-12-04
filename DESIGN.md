@@ -222,8 +222,9 @@ semantics (`internal/db/schema.sql`):
 - **`sp_date`** — partial-precision dates (`2000`, `2000-04`) are **expanded into a
   `[value_low, value_high]` range at write time**, so all eight FHIR date comparators
   (`eq/ne/lt/gt/le/ge/sa/eb`) work without special-casing precision at query time.
-- **`sp_number`** — stores a precision range so FHIR's "approximately equal" `eq`
-  semantics hold (searching `100` matches `100.4` but not `100.5`).
+- **`sp_number`** — stores the number and an indexed range around it. Equality
+  matches the stored number in the half-open range implied by the query's written
+  precision. For example, `100` matches values in `[99.5, 100.5)`.
 - **`sp_quantity`** — stores the raw value *and* a UCUM-canonicalized value/units, so
   cross-unit comparisons work (`1g` matches `1000mg`).
 - **`sp_uri`** — exact match plus `:below` prefix/hierarchy match via `text_pattern_ops`.
