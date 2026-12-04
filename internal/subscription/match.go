@@ -135,7 +135,9 @@ func (t *Tree) Match(ctx context.Context, v Values, fb Fallback) ([]string, erro
 			return nil, err
 		}
 		for _, id := range fbMatched {
-			matchedSet[id] = struct{}{}
+			if _, ok := fallbackSet[id]; ok {
+				matchedSet[id] = struct{}{}
+			}
 		}
 	}
 
@@ -190,11 +192,13 @@ func matchEq(n *Node, level Level, v Values, visit func(c *Node, childFallback b
 	switch level.Type {
 	case "token":
 		for _, tok := range v.Tokens[level.Key] {
-			emit(n.Eq["\x1e"+tok.Code], false)
-			emit(n.Eq["\x1e|"+tok.Code], false)
-			if tok.System != "" {
-				emit(n.Eq["\x1e"+tok.System+"|"], false)
-				emit(n.Eq["\x1e"+tok.System+"|"+tok.Code], false)
+			if !strings.Contains(tok.Code, "|") {
+				emit(n.Eq["\x1ec"+tok.Code], false)
+			}
+			emit(n.Eq["\x1ep"+tok.Code], false)
+			if tok.System != "" && !strings.Contains(tok.System, "|") {
+				emit(n.Eq["\x1es"+tok.System], false)
+				emit(n.Eq["\x1eb"+tok.System+"|"+tok.Code], false)
 			}
 		}
 	case "uri":
@@ -202,20 +206,11 @@ func matchEq(n *Node, level Level, v Values, visit func(c *Node, childFallback b
 			emit(n.Eq["\x1e"+u], false)
 		}
 	case "reference":
-		refs := v.References[level.Key]
-		if len(refs) == 0 {
-			return
-		}
-		// Criteria can store absolute URLs or versioned refs in Eq while extracted
-		// values hold only (TargetType, TargetID), so parse each Eq value.
-		for k, c := range n.Eq {
-			val := strings.TrimPrefix(k, "\x1e")
-			if c != nil && c.Pred != nil && len(c.Pred.Terms) == 1 && len(c.Pred.Terms[0].Clauses) == 1 && len(c.Pred.Terms[0].Clauses[0]) == 1 {
-				val = c.Pred.Terms[0].Clauses[0][0]
+		for _, ref := range v.References[level.Key] {
+			if ref.TargetType != "" {
+				emit(n.Eq["\x1e"+ref.TargetType+"/"+ref.TargetID], false)
 			}
-			if matchReferenceValue(refs, "", val) {
-				emit(c, false)
-			}
+			emit(n.Eq["\x1e"+ref.TargetID], false)
 		}
 	default:
 		for _, c := range n.Eq {
@@ -252,9 +247,8 @@ func evalTerm(level Level, term Term, v Values) evalResult {
 	}
 
 	if level.Key == "_id" {
-		if term.Modifier != "" {
-			return evalFallback
-		}
+		// Mirrors store/search.go: applyParam handles _id before applySearchParam
+		// and matches r.fhir_id = trimmed value regardless of modifier (e.g. _id:text).
 		return evalClauses(term.Clauses, func(val string) bool {
 			return strings.TrimSpace(val) == v.ID
 		})
@@ -384,13 +378,27 @@ func evalTerm(level Level, term Term, v Values) evalResult {
 		if term.Modifier != "" {
 			return evalFallback
 		}
-		tokenFirst, ok := v.TokenQuantityComposites[level.Key]
+		def, ok := v.CompositeDefs[level.Key]
+		if !ok {
+			if tokenFirst, ok2 := v.TokenQuantityComposites[level.Key]; ok2 {
+				def = index.CompositeParam{TokenQuantity: true, TokenFirst: tokenFirst}
+				ok = true
+			}
+		}
 		if !ok {
 			return evalFallback
 		}
-		rows := v.Composites[level.Key]
+		if def.TokenQuantity {
+			rows := v.Composites[level.Key]
+			return evalClauses(term.Clauses, func(val string) bool {
+				return matchCompositeTokenQuantityValue(rows, def.TokenFirst, val)
+			})
+		}
+		if !isGoCompositeComponent(def.Comp1Type) || !isGoCompositeComponent(def.Comp2Type) {
+			return evalFallback
+		}
 		return evalClauses(term.Clauses, func(val string) bool {
-			return matchCompositeTokenQuantityValue(rows, tokenFirst, val)
+			return matchCompositePairValue(def, val, v)
 		})
 
 	default:
@@ -440,7 +448,10 @@ func hasValuesForMissing(level Level, v Values) (has bool, ok bool) {
 // ─── Per-type matchers (mirror internal/store/search.go) ──────────────────────
 
 func matchStringValue(rows []StringValue, modifier, rawVal string) bool {
-	val := strings.TrimSpace(rawVal)
+	return matchStringValueRaw(rows, modifier, strings.TrimSpace(rawVal))
+}
+
+func matchStringValueRaw(rows []StringValue, modifier, val string) bool {
 	switch modifier {
 	case "exact":
 		for _, r := range rows {
@@ -475,7 +486,10 @@ func matchStringValue(rows []StringValue, modifier, rawVal string) bool {
 }
 
 func matchTokenValue(rows []TokenValue, rawVal string) bool {
-	val := strings.TrimSpace(rawVal)
+	return matchTokenValueRaw(rows, strings.TrimSpace(rawVal))
+}
+
+func matchTokenValueRaw(rows []TokenValue, val string) bool {
 	if parts := strings.SplitN(val, "|", 2); len(parts) == 2 {
 		sys, code := parts[0], parts[1]
 		switch {
@@ -622,7 +636,10 @@ func matchDateValue(rows []DateValue, rawVal string) bool {
 }
 
 func matchNumberValue(rows []NumberValue, rawVal string) bool {
-	val := strings.TrimSpace(rawVal)
+	return matchNumberValueRaw(rows, strings.TrimSpace(rawVal))
+}
+
+func matchNumberValueRaw(rows []NumberValue, val string) bool {
 	prefix, numStr := extractComparatorPrefix(val)
 	low, high, ok := parseNumericBand(numStr)
 	if !ok {
@@ -637,7 +654,10 @@ func matchNumberValue(rows []NumberValue, rawVal string) bool {
 }
 
 func matchQuantityValue(rows []QuantityValue, rawVal string) bool {
-	val := strings.TrimSpace(rawVal)
+	return matchQuantityValueRaw(rows, strings.TrimSpace(rawVal))
+}
+
+func matchQuantityValueRaw(rows []QuantityValue, val string) bool {
 	numPart := val
 	var system, code string
 	if parts := strings.SplitN(val, "|", 3); len(parts) > 1 {
@@ -667,7 +687,10 @@ func matchQuantityValue(rows []QuantityValue, rawVal string) bool {
 }
 
 func matchURIValue(rows []string, modifier, rawVal string) bool {
-	val := strings.TrimSpace(rawVal)
+	return matchURIValueRaw(rows, modifier, strings.TrimSpace(rawVal))
+}
+
+func matchURIValueRaw(rows []string, modifier, val string) bool {
 	switch modifier {
 	case "below":
 		for _, r := range rows {
@@ -728,6 +751,47 @@ func matchReferenceValue(rows []ReferenceValue, modifier, rawVal string) bool {
 		}
 	}
 	return false
+}
+
+func isGoCompositeComponent(paramType string) bool {
+	switch paramType {
+	case "string", "token", "date", "dateTime", "instant", "Period", "number", "quantity", "uri", "reference":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchCompositePairValue(def index.CompositeParam, rawVal string, v Values) bool {
+	val := strings.TrimSpace(rawVal)
+	dollarIdx := strings.IndexByte(val, '$')
+	if dollarIdx < 0 {
+		return false
+	}
+	val1, val2 := val[:dollarIdx], val[dollarIdx+1:]
+	return matchCompositeComponent(def.Comp1Name, def.Comp1Type, val1, v) &&
+		matchCompositeComponent(def.Comp2Name, def.Comp2Type, val2, v)
+}
+
+func matchCompositeComponent(paramName, paramType, val string, v Values) bool {
+	switch paramType {
+	case "string":
+		return matchStringValueRaw(v.Strings[paramName], "", val)
+	case "token":
+		return matchTokenValueRaw(v.Tokens[paramName], val)
+	case "date", "dateTime", "instant", "Period":
+		return matchDateValue(v.Dates[paramName], val)
+	case "number":
+		return matchNumberValueRaw(v.Numbers[paramName], val)
+	case "quantity":
+		return matchQuantityValueRaw(v.Quantities[paramName], val)
+	case "uri":
+		return matchURIValueRaw(v.URIs[paramName], "", val)
+	case "reference":
+		return matchReferenceValue(v.References[paramName], "", val)
+	default:
+		return false
+	}
 }
 
 func matchCompositeTokenQuantityValue(rows []CompositeTokenQuantityValue, tokenFirst bool, rawVal string) bool {

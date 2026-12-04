@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wso2/fhir-server/internal/index"
@@ -95,15 +97,20 @@ type Values struct {
 	Composites map[string][]CompositeTokenQuantityValue
 
 	// TokenQuantityComposites marks composite params materialized into Composites
-	// (true = token$quantity, false = quantity$token); others fall back to DB.
+	// (true = token$quantity, false = quantity$token).
 	TokenQuantityComposites map[string]bool
+	// CompositeDefs holds resolved metadata for all composite params on the
+	// resource type (both materialized token+quantity and component pairs).
+	CompositeDefs map[string]index.CompositeParam
 }
 
 // ExtractValues runs ext.Extract into a RowSet and converts it into Values.
 func ExtractValues(ext *index.Extractor, resourceType, resourceID string, resource map[string]any, lastUpdated time.Time) Values {
 	rs := index.NewRowSet("", 0)
 	ext.Extract(rs, resourceType, resourceID, resource, lastUpdated)
-	return ValuesFromRowSet(resourceID, lastUpdated, rs, ext.TokenQuantityComposites(resourceType))
+	v := ValuesFromRowSet(resourceID, lastUpdated, rs, ext.TokenQuantityComposites(resourceType))
+	v.CompositeDefs = ext.CompositeParams(resourceType)
+	return v
 }
 
 // ExtractEventValues decodes ev.Resource and extracts its typed search values.
@@ -175,9 +182,9 @@ func ValuesFromRowSet(resourceID string, lastUpdated time.Time, rs *index.RowSet
 		v.Numbers = make(map[string][]NumberValue)
 		for _, r := range rows {
 			v.Numbers[r.ParamName] = append(v.Numbers[r.ParamName], NumberValue{
-				Value: quantizeBand(r.Value),
-				Low:   quantizeBand(r.Low),
-				High:  quantizeBand(r.High),
+				Value: roundPgDecimal6(r.Value),
+				Low:   roundPgDecimal6(r.Low),
+				High:  roundPgDecimal6(r.High),
 			})
 		}
 	}
@@ -185,9 +192,9 @@ func ValuesFromRowSet(resourceID string, lastUpdated time.Time, rs *index.RowSet
 		v.Quantities = make(map[string][]QuantityValue)
 		for _, r := range rows {
 			v.Quantities[r.ParamName] = append(v.Quantities[r.ParamName], QuantityValue{
-				Value:  quantizeBand(r.Value),
-				Low:    quantizeBand(r.Low),
-				High:   quantizeBand(r.High),
+				Value:  roundPgDecimal6(r.Value),
+				Low:    roundPgDecimal6(r.Low),
+				High:   roundPgDecimal6(r.High),
 				System: r.System,
 				Code:   r.Code,
 			})
@@ -216,9 +223,9 @@ func ValuesFromRowSet(resourceID string, lastUpdated time.Time, rs *index.RowSet
 			v.Composites[r.ParamName] = append(v.Composites[r.ParamName], CompositeTokenQuantityValue{
 				System:    r.System,
 				Code:      r.Code,
-				Value:     quantizeBand(r.Value),
-				Low:       quantizeBand(r.Low),
-				High:      quantizeBand(r.High),
+				Value:     roundPgDecimal6(r.Value),
+				Low:       roundPgDecimal6(r.Low),
+				High:      roundPgDecimal6(r.High),
 				QtySystem: r.QtySystem,
 				QtyCode:   r.QtyCode,
 			})
@@ -227,8 +234,67 @@ func ValuesFromRowSet(resourceID string, lastUpdated time.Time, rs *index.RowSet
 	return v
 }
 
-// quantizeBand rounds x to the sp_* DECIMAL(20,6) scale, matching store/search.go.
+// quantizeBand rounds a search precision bound to 6 dp, matching store/search.go.
 func quantizeBand(x float64) float64 { return math.Round(x*1e6) / 1e6 }
+
+// roundPgDecimal6 converts a float64 the same way pgx -> PostgreSQL DECIMAL(20,6)
+// stores it: pgx encodes via strconv.FormatFloat(x, 'f', -1, 64) and PostgreSQL
+// rounds the decimal half away from zero to 6 fractional digits.
+func roundPgDecimal6(x float64) float64 {
+	if x == 0 {
+		return 0
+	}
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return x
+	}
+	s := strconv.FormatFloat(x, 'f', -1, 64)
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	}
+	dot := strings.IndexByte(s, '.')
+	if dot < 0 || len(s)-dot-1 <= 6 {
+		return x
+	}
+	roundUp := s[dot+7] >= '5'
+	var stack [64]byte
+	var buf []byte
+	if dot+7+2 <= len(stack) {
+		buf = stack[:dot+7]
+	} else {
+		buf = make([]byte, dot+7)
+	}
+	copy(buf, s[:dot+7])
+	if roundUp {
+		carry := true
+		for i := len(buf) - 1; i >= 0 && carry; i-- {
+			if buf[i] == '.' {
+				continue
+			}
+			if buf[i] < '9' {
+				buf[i]++
+				carry = false
+			} else {
+				buf[i] = '0'
+			}
+		}
+		if carry {
+			buf = append([]byte{'1'}, buf...)
+		}
+	}
+	if neg {
+		buf = append([]byte{'-'}, buf...)
+	}
+	out, err := strconv.ParseFloat(string(buf), 64)
+	if err != nil {
+		return x
+	}
+	if out == 0 {
+		return 0
+	}
+	return out
+}
 
 // truncMicro floors t to Postgres TIMESTAMPTZ microsecond resolution, matching pgx.
 func truncMicro(t time.Time) time.Time {

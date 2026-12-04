@@ -24,8 +24,11 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/wso2/fhir-server/internal/index"
 	"github.com/wso2/fhir-server/internal/searchparam"
+	pb "github.com/wso2/fhir-server/internal/subscription/subscriptionpb"
 )
 
 func fullTestRegistry() *searchparam.Registry {
@@ -40,6 +43,7 @@ func fullTestRegistry() *searchparam.Registry {
 		{ResourceType: "Observation", ParamName: "date", ParamType: "date", FHIRPath: "Observation.effective.ofType(dateTime) | Observation.effective.ofType(Period)"},
 		{ResourceType: "Observation", ParamName: "value-quantity", ParamType: "quantity", FHIRPath: "Observation.value.ofType(Quantity)"},
 		{ResourceType: "Observation", ParamName: "value-string", ParamType: "string", FHIRPath: "Observation.value.ofType(string)"},
+		{ResourceType: "Observation", ParamName: "value-concept", ParamType: "token", FHIRPath: "Observation.value.ofType(CodeableConcept)"},
 		{
 			ResourceType: "Observation", ParamName: "code-value-quantity", ParamType: "composite", FHIRPath: "Observation",
 			Components: []searchparam.ComponentDef{
@@ -59,6 +63,20 @@ func fullTestRegistry() *searchparam.Registry {
 			Components: []searchparam.ComponentDef{
 				{Expression: "code"},
 				{Expression: "value.as(string)"},
+			},
+		},
+		{
+			ResourceType: "Observation", ParamName: "code-value-concept", ParamType: "composite", FHIRPath: "Observation",
+			Components: []searchparam.ComponentDef{
+				{Expression: "code"},
+				{Expression: "value.as(CodeableConcept)"},
+			},
+		},
+		{
+			ResourceType: "Observation", ParamName: "unresolvable-composite", ParamType: "composite", FHIRPath: "Observation",
+			Components: []searchparam.ComponentDef{
+				{Expression: "nonexistentFieldA"},
+				{Expression: "nonexistentFieldB"},
 			},
 		},
 		{ResourceType: "Patient", ParamName: "name", ParamType: "string", FHIRPath: "Patient.name.family | Patient.name.given"},
@@ -149,7 +167,7 @@ func TestMatchHandBuiltCollapsedLevels(t *testing.T) {
 		Root: &Node{
 			Level: 0,
 			Eq: map[string]*Node{
-				pStatus.Key(): {
+				pStatus.EqKey("status", "token"): {
 					Level: 3,
 					Pred:  &pStatus,
 					Scan: []*Node{
@@ -243,7 +261,7 @@ func TestMatchHandBuiltEqWithoutPredAndDedup(t *testing.T) {
 		Root: &Node{
 			Level: 0,
 			Eq: map[string]*Node{
-				"\x1ehttp://loinc.org|": {Level: 1, Subs: []string{"sub-sys"}},
+				tokenEqKey("http://loinc.org|"): {Level: 1, Subs: []string{"sub-sys"}},
 			},
 		},
 	}
@@ -535,14 +553,15 @@ func TestMatchFallbackRoutingAndSingleCall(t *testing.T) {
 	tr.Put("tok-notin", mustParse(t, reg, "Observation?code:not-in=http://example.org/vs"))
 	tr.Put("tok-below", mustParse(t, reg, "Observation?code:below=http://snomed.info/sct|123"))
 	tr.Put("ref-below", mustParse(t, reg, "Observation?subject:below=Patient/1"))
-	tr.Put("non-mat-comp", mustParse(t, reg, "Observation?code-value-string=123$hello"))
+	tr.Put("unresolvable-comp", mustParse(t, reg, "Observation?unresolvable-composite=123$hello"))
 
 	var calls int
 	var gotCandidates []string
 	fb := FallbackFunc(func(_ context.Context, ids []string) ([]string, error) {
 		calls++
 		gotCandidates = append([]string(nil), ids...)
-		return []string{"chain-eq", "list"}, nil
+		// Include an extra non-candidate ID to verify Match intersects results with candidates.
+		return []string{"chain-eq", "list", "rogue-non-candidate"}, nil
 	})
 
 	v := Values{
@@ -554,7 +573,7 @@ func TestMatchFallbackRoutingAndSingleCall(t *testing.T) {
 	}
 	wantCandidates := []string{
 		"chain-eq", "chain-scan", "content", "filter", "has", "list",
-		"non-mat-comp", "ref-below", "text", "tok-below", "tok-in", "tok-notin",
+		"ref-below", "text", "tok-below", "tok-in", "tok-notin", "unresolvable-comp",
 	}
 	if !reflect.DeepEqual(gotCandidates, wantCandidates) {
 		t.Errorf("fallback candidates = %v, want %v", gotCandidates, wantCandidates)
@@ -671,4 +690,158 @@ func TestExtractEventValuesAndProtoRoundTrip(t *testing.T) {
 		t.Fatalf("ExtractEventValues: %v", err)
 	}
 	assertMatch(t, decoded, vals, nil, []string{"s-combo", "s-lang", "s-prof", "s-sec", "s-src", "s-tag"})
+}
+
+func TestMatchTokenEqKeyCollision(t *testing.T) {
+	reg := fullTestRegistry()
+	tr := New("Patient")
+	tr.Put("sys-code-wrong", mustParse(t, reg, "Patient?identifier=urn:test|demo"))
+	tr.Put("sys-code-or", mustParse(t, reg, "Patient?identifier=urn:test|demo,absent"))
+	tr.Put("sys-code-not", mustParse(t, reg, "Patient?identifier:not=urn:test|demo"))
+	tr.Put("pipe-code", mustParse(t, reg, "Patient?identifier=|urn:test|demo"))
+	tr.Put("exact-sys-code", mustParse(t, reg, "Patient?identifier=urn:other|urn:test|demo"))
+	tr.Put("sys-only", mustParse(t, reg, "Patient?identifier=urn:other|"))
+	tr.Put("pipe-in-sys-query", mustParse(t, reg, "Patient?identifier=a|b|c"))
+
+	// Code itself contains '|', must NOT match identifier=urn:test|demo.
+	v := Values{
+		Tokens: map[string][]TokenValue{
+			"identifier": {{System: "urn:other", Code: "urn:test|demo"}},
+		},
+	}
+	assertMatch(t, tr, v, nil, []string{"exact-sys-code", "pipe-code", "sys-code-not", "sys-only"})
+
+	// System itself contains '|': search splits on first '|' so system="a|b", code="c" must NOT match a|b|c.
+	vPipeSys := Values{
+		Tokens: map[string][]TokenValue{
+			"identifier": {{System: "a|b", Code: "c"}},
+		},
+	}
+	assertMatch(t, tr, vPipeSys, nil, []string{"sys-code-not"})
+}
+
+func TestRoundPgDecimal6AndNumericParity(t *testing.T) {
+	cases := []struct {
+		in   float64
+		want float64
+	}{
+		{0.00012450001245000123 - 0.00012450001245000123*1e-7, 0.000125},
+		{0.00012450001245000123 + 0.00012450001245000123*1e-7, 0.000125},
+		{-0.0001245, -0.000125},
+		{0.9999995, 1.0},
+		{9.9999995, 10.0},
+		{-0.0000001, 0},
+		{65 - 65*1e-7, 64.999994},
+		{65 + 65*1e-7, 65.000007},
+	}
+	for _, tc := range cases {
+		if got := roundPgDecimal6(tc.in); got != tc.want {
+			t.Errorf("roundPgDecimal6(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	reg := fullTestRegistry()
+	ext := index.New(reg)
+	tr := New("Observation")
+	tr.Put("qty-124", mustParse(t, reg, "Observation?value-quantity=0.000124"))
+	tr.Put("qty-125", mustParse(t, reg, "Observation?value-quantity=0.000125"))
+	tr.Put("comp-124", mustParse(t, reg, "Observation?code-value-quantity=demo$0.000124"))
+	tr.Put("comp-125", mustParse(t, reg, "Observation?code-value-quantity=demo$0.000125"))
+
+	obs := map[string]any{
+		"resourceType":  "Observation",
+		"id":            "o-round",
+		"status":        "final",
+		"code":          map[string]any{"coding": []any{map[string]any{"system": "urn:test", "code": "demo"}}},
+		"valueQuantity": map[string]any{"value": 0.00012450001245000123},
+	}
+	v := ExtractValues(ext, "Observation", "o-round", obs, time.Now().UTC())
+	assertMatch(t, tr, v, nil, []string{"comp-125", "qty-125"})
+}
+
+func TestMatchNonMaterializedCompositesAndIDModifiersInGo(t *testing.T) {
+	reg := fullTestRegistry()
+	ext := index.New(reg)
+	tr := New("Observation")
+	tr.Put("comp-str-hit", mustParse(t, reg, "Observation?code-value-string=demo$ready"))
+	tr.Put("comp-str-miss", mustParse(t, reg, "Observation?code-value-string=demo$other"))
+	tr.Put("comp-con-hit", mustParse(t, reg, "Observation?code-value-concept=demo$266919005"))
+	tr.Put("comp-con-miss", mustParse(t, reg, "Observation?code-value-concept=demo$999"))
+	tr.Put("id-text-hit", mustParse(t, reg, "Observation?_id:text=obs-1"))
+	tr.Put("id-text-miss", mustParse(t, reg, "Observation?_id:text=obs-2"))
+
+	obs := map[string]any{
+		"resourceType":         "Observation",
+		"id":                   "obs-1",
+		"status":               "final",
+		"code":                 map[string]any{"coding": []any{map[string]any{"code": "demo"}}},
+		"valueString":          "ready now",
+		"valueCodeableConcept": map[string]any{"coding": []any{map[string]any{"system": "http://snomed.info/sct", "code": "266919005"}}},
+	}
+	v := ExtractValues(ext, "Observation", "obs-1", obs, time.Now().UTC())
+	// Fallback is nil: all of these must be decided purely in Go (and thus work on deletes).
+	assertMatch(t, tr, v, nil, []string{"comp-con-hit", "comp-str-hit", "id-text-hit"})
+}
+
+func TestUnmarshalProtoV1Upgrade(t *testing.T) {
+	// Construct a legacy format_version=1 blob containing untrimmed values,
+	// an escaped comma, a token with '|', and an absolute versioned reference.
+	v1 := &pb.SubscriptionTree{
+		FormatVersion: 1,
+		ResourceType:  "Observation",
+		Subscriptions: []*pb.Subscription{
+			{
+				Id: "sub-trim-tok",
+				Predicates: []*pb.LevelPredicate{{
+					LevelKey: "status", LevelType: "token",
+					Predicate: &pb.Predicate{Hashable: true, Terms: []*pb.Term{{Clauses: []*pb.Clause{{Values: []string{" final "}}}}}},
+				}},
+			},
+			{
+				Id: "sub-pipe-tok",
+				Predicates: []*pb.LevelPredicate{{
+					LevelKey: "identifier", LevelType: "token",
+					Predicate: &pb.Predicate{Hashable: true, Terms: []*pb.Term{{Clauses: []*pb.Clause{{Values: []string{"urn:test|demo"}}}}}},
+				}},
+			},
+			{
+				Id: "sub-abs-ref",
+				Predicates: []*pb.LevelPredicate{{
+					LevelKey: "subject", LevelType: "reference",
+					Predicate: &pb.Predicate{Hashable: true, Terms: []*pb.Term{{Clauses: []*pb.Clause{{Values: []string{"https://example.org/fhir/Patient/42/_history/2"}}}}}},
+				}},
+			},
+			{
+				Id: "sub-escaped-comma",
+				Predicates: []*pb.LevelPredicate{{
+					LevelKey: "value-string", LevelType: "string",
+					Predicate: &pb.Predicate{Hashable: false, Terms: []*pb.Term{{Modifier: "exact", Clauses: []*pb.Clause{{Values: []string{`Nobody\,Ready`}}}}}},
+				}},
+			},
+		},
+	}
+	raw, err := proto.Marshal(v1)
+	if err != nil {
+		t.Fatalf("marshal v1: %v", err)
+	}
+	tr, err := UnmarshalProto("Observation", raw)
+	if err != nil {
+		t.Fatalf("UnmarshalProto v1: %v", err)
+	}
+	checkInvariants(t, tr)
+
+	v := Values{
+		Tokens: map[string][]TokenValue{
+			"status":     {{Code: "final"}},
+			"identifier": {{System: "urn:other", Code: "urn:test|demo"}},
+		},
+		References: map[string][]ReferenceValue{
+			"subject": {{TargetType: "Patient", TargetID: "42"}},
+		},
+		Strings: map[string][]StringValue{
+			"value-string": {{Exact: "Ready", Lower: "ready"}},
+		},
+	}
+	// sub-pipe-tok must NOT match (A1 collision fixed on upgrade); the other 3 must match.
+	assertMatch(t, tr, v, nil, []string{"sub-abs-ref", "sub-escaped-comma", "sub-trim-tok"})
 }
