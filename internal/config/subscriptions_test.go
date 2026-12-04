@@ -90,7 +90,13 @@ subscriptions:
 		!reflect.DeepEqual(s.Broker.Plugin.Config, pluginCfg) {
 		t.Fatal("plugin configuration was not resolved as expected")
 	}
-	k := s.Broker.Kafka
+	t.Setenv("SUBSCRIPTIONS_ENABLED", "true")
+	t.Setenv("SUBSCRIPTIONS_BROKER_TYPE", "kafka")
+	active, err := config.LoadFromPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := active.Subscriptions.Broker.Kafka
 	if !reflect.DeepEqual(k.Brokers, []string{"kafka-a:9092", "kafka-b:9092"}) ||
 		k.TLS.Enabled || k.SASL.Mechanism != "SCRAM-SHA-512" || k.MetadataRefresh != 45*time.Second {
 		t.Fatal("Kafka configuration was not resolved as expected")
@@ -100,7 +106,24 @@ subscriptions:
 	}
 }
 
+func TestSubscriptionSkipsInactiveKafkaSettings(t *testing.T) {
+	t.Setenv("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "invalid")
+	t.Setenv("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM", "invalid")
+	t.Setenv("SUBSCRIPTIONS_TOPICS_MATCHING", "plugin/topic")
+	for _, enabled := range []string{"false", "true"} {
+		t.Setenv("SUBSCRIPTIONS_ENABLED", enabled)
+		if enabled == "true" {
+			t.Setenv("SUBSCRIPTIONS_BROKER_TYPE", "plugin")
+			t.Setenv("SUBSCRIPTIONS_BROKER_PLUGIN_PATH", "plugin")
+		}
+		if _, err := config.LoadFromPath(""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
+	t.Setenv("SUBSCRIPTIONS_ENABLED", "true")
 	cases := []struct {
 		env  map[string]string
 		want string
@@ -108,6 +131,7 @@ func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
 		{map[string]string{"SUBSCRIPTIONS_ENABLED": "yes", "SUBSCRIPTIONS_BROKER_TYPE": "plugin"}, "SUBSCRIPTIONS_BROKER_PLUGIN_PATH"},
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_BROKERS": "kafka:9092,"}, "SUBSCRIPTIONS_KAFKA_BROKERS"},
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_TLS_ENABLED": "true", "SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE": "cert.pem"}, "SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE"},
+		{map[string]string{"SUBSCRIPTIONS_KAFKA_SASL_MECHANISM": "invalid"}, "must be one of PLAIN, SCRAM-SHA-256, SCRAM-SHA-512"},
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_SASL_MECHANISM": "PLAIN"}, "SUBSCRIPTIONS_KAFKA_SASL_PASSWORD"},
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_METADATA_REFRESH": "0s"}, "SUBSCRIPTIONS_KAFKA_METADATA_REFRESH"},
 		{map[string]string{"SUBSCRIPTIONS_TOPICS_MATCHING": "contains spaces"}, "SUBSCRIPTIONS_TOPICS_MATCHING"},

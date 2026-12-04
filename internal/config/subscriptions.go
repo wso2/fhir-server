@@ -167,8 +167,11 @@ func resolveSubscriptions(f fileSubscriptions) (SubscriptionsConfig, error) {
 	if s.Enabled && s.Broker.Type == "plugin" && strings.TrimSpace(s.Broker.Plugin.Path) == "" {
 		return s, fmt.Errorf("set SUBSCRIPTIONS_BROKER_PLUGIN_PATH or subscriptions.broker.plugin.path for the plugin broker")
 	}
-	if s.Broker.Kafka, err = resolveKafka(f.Broker.Kafka); err != nil {
-		return s, err
+	s.Broker.Kafka = KafkaConfig{Brokers: []string{"localhost:9092"}, ClientID: "fhir-server", MetadataRefresh: time.Minute}
+	if s.Enabled && s.Broker.Type == "kafka" {
+		if err := resolveKafka(&s.Broker.Kafka, f.Broker.Kafka); err != nil {
+			return s, err
+		}
 	}
 
 	s.Topics = SubscriptionNames{
@@ -208,7 +211,7 @@ var kafkaTopicName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)
 
 func validateSubscriptionNames(s SubscriptionsConfig) error {
 	for _, topic := range []string{s.Topics.Matching, s.Topics.Delivery} {
-		if strings.TrimSpace(topic) == "" || (s.Broker.Type == "kafka" && (!kafkaTopicName.MatchString(topic) || topic == "." || topic == "..")) {
+		if strings.TrimSpace(topic) == "" || (s.Enabled && s.Broker.Type == "kafka" && (!kafkaTopicName.MatchString(topic) || topic == "." || topic == "..")) {
 			return fmt.Errorf("invalid subscription topic %q in SUBSCRIPTIONS_TOPICS_MATCHING/DELIVERY or subscriptions.topics", topic)
 		}
 	}
@@ -221,63 +224,57 @@ func validateSubscriptionNames(s SubscriptionsConfig) error {
 	return nil
 }
 
-func resolveKafka(f fileKafka) (KafkaConfig, error) {
-	k := KafkaConfig{
-		Brokers:  f.Brokers,
-		ClientID: pick(os.Getenv("SUBSCRIPTIONS_KAFKA_CLIENT_ID"), f.ClientID, "fhir-server"),
-		TLS: KafkaTLSConfig{
-			CAFile:   pick(os.Getenv("SUBSCRIPTIONS_KAFKA_TLS_CA_FILE"), f.TLS.CAFile),
-			CertFile: pick(os.Getenv("SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE"), f.TLS.CertFile),
-			KeyFile:  pick(os.Getenv("SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE"), f.TLS.KeyFile),
-		},
-		SASL: KafkaSASLConfig{
-			Username: pick(os.Getenv("SUBSCRIPTIONS_KAFKA_SASL_USERNAME"), f.SASL.Username),
-			Password: pick(os.Getenv("SUBSCRIPTIONS_KAFKA_SASL_PASSWORD"), f.SASL.Password),
-		},
-	}
+func resolveKafka(k *KafkaConfig, f fileKafka) error {
+	k.ClientID = pick(os.Getenv("SUBSCRIPTIONS_KAFKA_CLIENT_ID"), f.ClientID, k.ClientID)
+	k.TLS.CAFile = pick(os.Getenv("SUBSCRIPTIONS_KAFKA_TLS_CA_FILE"), f.TLS.CAFile)
+	k.TLS.CertFile = pick(os.Getenv("SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE"), f.TLS.CertFile)
+	k.TLS.KeyFile = pick(os.Getenv("SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE"), f.TLS.KeyFile)
+	k.SASL.Username = pick(os.Getenv("SUBSCRIPTIONS_KAFKA_SASL_USERNAME"), f.SASL.Username)
+	k.SASL.Password = pick(os.Getenv("SUBSCRIPTIONS_KAFKA_SASL_PASSWORD"), f.SASL.Password)
 	if raw := os.Getenv("SUBSCRIPTIONS_KAFKA_BROKERS"); raw != "" {
 		k.Brokers = strings.Split(raw, ",")
-	}
-	if k.Brokers == nil {
-		k.Brokers = []string{"localhost:9092"}
+	} else if f.Brokers != nil {
+		k.Brokers = f.Brokers
 	}
 	if len(k.Brokers) == 0 {
-		return k, fmt.Errorf("set at least one broker in SUBSCRIPTIONS_KAFKA_BROKERS or subscriptions.broker.kafka.brokers")
+		return fmt.Errorf("set at least one broker in SUBSCRIPTIONS_KAFKA_BROKERS or subscriptions.broker.kafka.brokers")
 	}
 	for i, address := range k.Brokers {
 		k.Brokers[i] = strings.TrimSpace(address)
 		if k.Brokers[i] == "" {
-			return k, fmt.Errorf("empty address in SUBSCRIPTIONS_KAFKA_BROKERS or subscriptions.broker.kafka.brokers")
+			return fmt.Errorf("empty address in SUBSCRIPTIONS_KAFKA_BROKERS or subscriptions.broker.kafka.brokers")
 		}
 	}
 
 	var err error
 	if k.TLS.Enabled, err = resolveBoolSetting(false, f.TLS.Enabled, "SUBSCRIPTIONS_KAFKA_TLS_ENABLED"); err != nil {
-		return k, err
+		return err
 	}
 	if k.TLS.InsecureSkipVerify, err = resolveBoolSetting(false, f.TLS.InsecureSkipVerify, "SUBSCRIPTIONS_KAFKA_TLS_INSECURE_SKIP_VERIFY"); err != nil {
-		return k, err
+		return err
 	}
 	if k.TLS.Enabled && (k.TLS.CertFile == "") != (k.TLS.KeyFile == "") {
-		return k, fmt.Errorf("configure both certFile and keyFile for Kafka TLS (SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE and SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE)")
+		return fmt.Errorf("configure both certFile and keyFile for Kafka TLS (SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE and SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE)")
 	}
 
-	k.SASL.Mechanism, err = resolveEnumTunable("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM", "subscriptions.broker.kafka.sasl.mechanism",
-		f.SASL.Mechanism, "", []string{"", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"})
-	if err != nil {
-		return k, err
+	if pick(os.Getenv("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM"), f.SASL.Mechanism) != "" {
+		k.SASL.Mechanism, err = resolveEnumTunable("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM", "subscriptions.broker.kafka.sasl.mechanism",
+			f.SASL.Mechanism, "", []string{"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"})
+		if err != nil {
+			return err
+		}
 	}
 	if k.SASL.Mechanism != "" && (k.SASL.Username == "" || k.SASL.Password == "") {
-		return k, fmt.Errorf("configure both username and password for Kafka SASL (SUBSCRIPTIONS_KAFKA_SASL_USERNAME and SUBSCRIPTIONS_KAFKA_SASL_PASSWORD)")
+		return fmt.Errorf("configure both username and password for Kafka SASL (SUBSCRIPTIONS_KAFKA_SASL_USERNAME and SUBSCRIPTIONS_KAFKA_SASL_PASSWORD)")
 	}
-	k.MetadataRefresh, err = subscriptionDuration("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "subscriptions.broker.kafka.metadataRefresh", f.MetadataRefresh, time.Minute)
+	k.MetadataRefresh, err = subscriptionDuration("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "subscriptions.broker.kafka.metadataRefresh", f.MetadataRefresh, k.MetadataRefresh)
 	if err != nil {
-		return k, err
+		return err
 	}
 	if k.MetadataRefresh < 10*time.Millisecond || k.MetadataRefresh > time.Hour {
-		return k, fmt.Errorf("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH or subscriptions.broker.kafka.metadataRefresh must be between 10ms and 1h")
+		return fmt.Errorf("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH or subscriptions.broker.kafka.metadataRefresh must be between 10ms and 1h")
 	}
-	return k, nil
+	return nil
 }
 
 func resolveSubscriptionDelivery(f fileSubscriptions) (SubscriptionDeliveryConfig, error) {
@@ -301,7 +298,7 @@ func resolveSubscriptionDelivery(f fileSubscriptions) (SubscriptionDeliveryConfi
 		return d, err
 	}
 	if r.MaxDelay < r.InitialDelay {
-		return d, fmt.Errorf("subscriptions.delivery.retry.maxDelay must be at least initialDelay")
+		return d, fmt.Errorf("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY or subscriptions.delivery.retry.maxDelay must be at least initialDelay")
 	}
 	r.Jitter, err = subscriptionFloat("SUBSCRIPTIONS_DELIVERY_RETRY_JITTER", "subscriptions.delivery.retry.jitter", rf.Jitter, 0.2, 0, 1)
 	return d, err
