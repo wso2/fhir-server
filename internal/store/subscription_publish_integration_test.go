@@ -130,6 +130,7 @@ func TestSubscriptionPublishKafka(t *testing.T) {
 
 	ops := []subscription.Op{subscription.OpCreate, subscription.OpUpdate, subscription.OpUpdate, subscription.OpDelete}
 	versions := make(map[string]int64)
+	var lastLiveUpdate time.Time
 	for count := 0; count < len(ops)+1; count++ {
 		select {
 		case got := <-received:
@@ -157,7 +158,13 @@ func TestSubscriptionPublishKafka(t *testing.T) {
 			if want := ops[e.VersionID-1]; e.Op != want {
 				t.Fatalf("operation = %s, want %s", e.Op, want)
 			}
+			if e.Tenant == tenantA && e.VersionID == 3 {
+				lastLiveUpdate = e.LastUpdated.Truncate(time.Microsecond)
+			}
 			if e.Op == subscription.OpDelete {
+				if !e.LastUpdated.Equal(lastLiveUpdate) {
+					t.Fatalf("delete event LastUpdated = %s, want prior version timestamp %s", e.LastUpdated, lastLiveUpdate)
+				}
 				var resource struct {
 					Active bool
 					Meta   struct{ VersionID string }
