@@ -225,6 +225,10 @@ type bundleWriter struct {
 	refs    map[string][]pendingRef // outgoing local refs of each written resource
 	deletes map[string][2]string    // (resourceType, id) soft-deleted in this transaction
 
+	// subTrees are the Subscription matching trees this transaction has locked,
+	// by resource type; flushAndVerify writes back the changed ones.
+	subTrees map[string]*subTree
+
 	maxRowsPerStmt   int
 	maxRowsPerBundle int
 }
@@ -322,6 +326,9 @@ func (w *bundleWriter) flush(ctx context.Context, tx pgx.Tx) error {
 // write path (single CRUD and Bundle processing) funnels through this so no
 // path can skip enforcement.
 func (s *Store) flushAndVerify(ctx context.Context, tx pgx.Tx, w *bundleWriter) error {
+	if err := saveSubscriptionTrees(ctx, tx, w); err != nil {
+		return err
+	}
 	if err := w.flush(ctx, tx); err != nil {
 		return err
 	}
@@ -387,7 +394,7 @@ func (s *Store) createInTx(ctx context.Context, tx pgx.Tx, resourceType string, 
 	body = setMeta(body, 1, now)
 
 	if resourceType == subscriptionType {
-		if err := s.syncSubscriptionTree(ctx, tx, resourceID, nil, body); err != nil {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, nil, body); err != nil {
 			return nil, err
 		}
 	}
@@ -541,7 +548,7 @@ func (s *Store) updateInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 		if !wasDeleted {
 			_ = json.Unmarshal(oldRaw, &oldBody)
 		}
-		if err := s.syncSubscriptionTree(ctx, tx, resourceID, oldBody, body); err != nil {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldBody, body); err != nil {
 			return nil, err
 		}
 	}
@@ -675,7 +682,7 @@ func (s *Store) patchInTx(ctx context.Context, tx pgx.Tx, resourceType, resource
 	now := time.Now().UTC()
 	merged = setMeta(merged, newVersion, now)
 	if resourceType == subscriptionType {
-		if err := s.syncSubscriptionTree(ctx, tx, resourceID, oldSub, merged); err != nil {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldSub, merged); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -801,7 +808,7 @@ func (s *Store) deleteInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 		w.rs.MergeReindex(oldRS, index.NewRowSet(w.tenant, 0), resourceType, resourceID)
 	}
 	if resourceType == subscriptionType && oldBody != nil {
-		if err := s.syncSubscriptionTree(ctx, tx, resourceID, oldBody, nil); err != nil {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldBody, nil); err != nil {
 			return err
 		}
 	}
