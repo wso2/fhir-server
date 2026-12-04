@@ -1,139 +1,113 @@
-# External Subscription Broker Plugins
+# External subscription broker plugins
 
-`wso2/fhir-server` uses Apache Kafka (`franz-go`) as its built-in subscription
-broker, and supports external brokers (RabbitMQ, NATS JetStream, Azure Service
-Bus, AWS SQS/SNS, etc.) as out-of-process plugins via
-[`hashicorp/go-plugin`](https://github.com/hashicorp/go-plugin) over gRPC.
+External broker plugins connect the FHIR server's subscription workers to another
+message broker. The server runs the plugin as a subprocess and communicates over
+gRPC using [HashiCorp go-plugin](https://github.com/hashicorp/go-plugin). Kafka
+support is built into the server.
 
-Plugin authors import `github.com/wso2/fhir-server/pkg/brokerplugin` (Go) or
-implement the gRPC contract in `pkg/brokerplugin/brokerpb/broker.proto` (any
-language). See [`examples/brokerplugin-memory`](../examples/brokerplugin-memory/main.go)
-for a complete working example.
+## 1. Implement a Go plugin
 
----
+Implement [`brokerplugin.Broker`](../pkg/brokerplugin/broker.go) and call
+`brokerplugin.Serve` from the executable's `main`.
 
-## 1. Go interface (`pkg/brokerplugin`)
+The optional `brokerplugin.Configurable` interface declares
+`Configure(ctx context.Context, cfg map[string]any) error`. The server
+serializes `subscriptions.broker.plugin.config` as a JSON object. The Go SDK
+decodes JSON numbers as `json.Number`, including numbers inside nested objects
+and arrays.
 
-Implement `brokerplugin.Broker` and pass it to `brokerplugin.Serve`:
+The [in-memory example](../examples/brokerplugin-memory/main.go) keeps logs and
+consumer-group offsets in one plugin process. It rejects a second active consumer
+for the same topic and group. Run it with a single server instance for local
+testing. Restarting the process clears its state.
 
-```go
-package main
+## 2. Handshake and gRPC
 
-import "github.com/wso2/fhir-server/pkg/brokerplugin"
-
-type Broker interface {
-	Publish(ctx context.Context, topic, key string, value []byte, headers map[string]string) error
-	Consume(ctx context.Context, topic, group string, h Handler) error
-	Close() error
-}
-```
-
-`brokerplugin.Message`, `brokerplugin.Handler`, and `brokerplugin.Broker` mirror
-`internal/broker` (which Go forbids external modules from importing):
-
-- `Message`: `{Topic, Key string; Value []byte; Headers map[string]string; Partition int32; Offset int64}`
-- `Handler`: `func(ctx context.Context, m Message) error`
-
-If your plugin accepts operator configuration from `subscriptions.broker.plugin.config`,
-implement the optional `brokerplugin.Configurable` interface:
-
-```go
-type Configurable interface {
-	Configure(ctx context.Context, cfg map[string]any) error
-}
-```
-
-Start the plugin in `main()`:
-
-```go
-func main() {
-	brokerplugin.Serve(newMyBroker())
-}
-```
-
----
-
-## 2. Handshake and gRPC protocol
-
-`brokerplugin.Serve` configures the `go-plugin` handshake automatically. Non-Go
-plugin implementations must match these values:
+`brokerplugin.Serve` configures the Go plugin handshake and transport. A non-Go
+implementation needs the following settings and services.
 
 | Setting | Value |
 | --- | --- |
-| Protocol version | `1` |
-| Magic cookie env key | `FHIR_SERVER_BROKER_PLUGIN` |
-| Magic cookie env value | `wso2-fhir-server-broker-plugin-v1` |
+| Application protocol version | `1` |
+| Magic cookie environment variable | `FHIR_SERVER_BROKER_PLUGIN` |
+| Magic cookie value | `wso2-fhir-server-broker-plugin-v1` |
 | Registered plugin name | `broker` |
-| Transport | gRPC (`AutoMTLS` supported) |
+| Transport | gRPC with go-plugin AutoMTLS |
+| gRPC health service name | `plugin` |
 
-The protobuf contract lives in
-[`pkg/brokerplugin/brokerpb/broker.proto`](../pkg/brokerplugin/brokerpb/broker.proto)
-(`fhirserver.broker.plugin.v1.Broker`):
+Read the PEM client certificate from `PLUGIN_CLIENT_CERT` and require it during
+the TLS handshake. Generate a server certificate for `localhost` and include
+its unpadded standard-base64 DER encoding in field 6 of the pipe-separated go-plugin
+handshake on stdout. Implement the go-plugin controller and serve the
+[`fhirserver.broker.plugin.v1.Broker` service](../pkg/brokerplugin/brokerpb/broker.proto).
+The Go host and SDK accept messages up to 64 MiB in each direction. The limit
+covers the serialized protobuf request or response, including its metadata.
 
-1. `Configure(ConfigureRequest{config_json}) -> ConfigureResponse` — called once
-   immediately after startup with `subscriptions.broker.plugin.config` serialized
-   as JSON (`{}` when unset).
-2. `Publish(PublishRequest{topic, key, value, headers}) -> PublishResponse` —
-   must block until the underlying broker acknowledges persistence.
-3. `Consume(stream ConsumeRequest) -> stream ConsumeResponse` — bidirectional
-   stream for ordered delivery and per-message acknowledgement.
-4. `Close(CloseRequest) -> CloseResponse` — called when the host shuts down,
-   followed by process termination.
+The host calls `Configure` once before processing traffic. `Publish` returns
+after the underlying broker acknowledges the write. The host calls `Close`
+during shutdown and gives draining and process exit up to 5 seconds in total
+before force-killing the plugin.
 
----
+## 3. Partition ownership and acknowledgements
 
-## 3. Ordering and acknowledgement contract
+Keep messages with the same key on the same partition and deliver them in publish
+order. Matching events use the tenant as the key. Delivery jobs use
+`tenant + "/" + resourceType`. Use the Kafka murmur2 partitioner convention.
 
-1. **Publish durability:** `Publish` must not return `nil` until the broker has
-   acknowledged the message.
-2. **Key ordering:** Messages published with the same `key` must land on the same
-   `partition` (`murmur2(key) % partitionCount` by convention) and be delivered in
-   publish order.
-   - Matching events are keyed by `tenant`.
-   - Delivery jobs are keyed by `tenant + "/" + resourceType`.
-3. **Streamed ack/nack:** On `Consume`:
-   - The host sends `ConsumeStart{topic, group}` as the first stream message.
-   - The plugin streams `Delivery{delivery_id, topic, key, value, headers, partition, offset}`
-     messages, assigning a unique `delivery_id` per delivery attempt.
-   - The host runs `Handler` sequentially per `partition` and sends back
-     `ConsumeAck{delivery_id, ack, error}`.
-   - If `ack == true`, the plugin's `Handler` returns `nil` and the plugin may
-     commit the offset for `(topic, group, partition)`.
-   - If `ack == false` (or the stream closes before an ack arrives), the
-     plugin's `Handler` returns an error. Do **not** commit the offset; stop the
-     partition so the unacknowledged message is redelivered before any later
-     offset in that partition.
+Each partition must have one consumer owner per topic and group across all
+`Consume` calls and server replicas. Handlers for different partitions may run
+concurrently.
 
----
+1. The host starts a stream with `ConsumeStart{topic, group}`. The plugin sends
+   deliveries with unique IDs. Send at most one unacknowledged delivery per
+   partition and at most 32 outstanding deliveries per stream. The host closes
+   the stream on a protocol violation.
+2. The host retries handler errors on the same delivery with exponential backoff
+   from 250 ms to 5 s. Other partitions can continue. On success the host sends
+   `ConsumeAck{delivery_id, ack: true}`, and the plugin can commit the offset.
+3. On cancellation the host stops dispatching deliveries and drains successful
+   ACKs before half-closing. The plugin must apply those ACKs before returning
+   from `Consume`, even if its consume context has been canceled. A negative
+   ACK or a stream ending without an ACK leaves the offset uncommitted.
+   Redeliver it before delivering any later offset on that partition. Plugin
+   shutdown and stream failure cancel running handler contexts.
+
+An unexpected stream end is an error. The host does not restart a crashed
+plugin. Restart the FHIR server to launch a fresh process. A crash can leave a
+publish result uncertain if the external broker accepted the write before the
+host received the response. Retrying can duplicate the record.
 
 ## 4. Logging
 
-Output written by the plugin to `stderr` is piped by `go-plugin` into the FHIR
-server's `slog` logger. Structured `hashicorp/go-hclog` JSON lines preserve log
-levels and fields; plain `stderr` lines (such as Go's default `slog` handler)
-are forwarded as structured host log entries.
-
----
+Write one JSON object per line to stderr with `hashicorp/go-hclog` and
+`LoggerOptions{JSONFormat: true}`. The host maps structured levels and fields to
+its `slog` logger. Plain and malformed lines appear at Debug. Reserve stdout
+for the go-plugin handshake.
 
 ## 5. Server configuration
 
-Configure the FHIR server to launch your compiled plugin binary:
+Deploy a trusted executable. It runs with the FHIR server's OS user and can
+access files and network resources available to that user. The child receives
+`PATH`, `HOME`, and the go-plugin handshake variables. Supply any other settings
+through the plugin configuration. Limit write access to the executable and its
+parent directories. Set the optional SHA-256 digest to check the executable
+before startup.
 
 ```yaml
 subscriptions:
   enabled: true
   broker:
-    type: plugin                       # SUBSCRIPTIONS_BROKER_TYPE
+    type: plugin
     plugin:
-      path: /usr/local/bin/my-broker   # SUBSCRIPTIONS_BROKER_PLUGIN_PATH
-      config:                          # passed verbatim to Configure as JSON
+      path: /usr/local/bin/my-broker
+      sha256: ""
+      config:
         partitions: 4
 ```
 
-Environment variables override YAML:
-
-```bash
-export SUBSCRIPTIONS_ENABLED=true
-export SUBSCRIPTIONS_BROKER_TYPE=plugin
-export SUBSCRIPTIONS_BROKER_PLUGIN_PATH=/usr/local/bin/my-broker
-```
+| Environment variable | YAML field |
+| --- | --- |
+| `SUBSCRIPTIONS_ENABLED` | `subscriptions.enabled` |
+| `SUBSCRIPTIONS_BROKER_TYPE` | `subscriptions.broker.type` |
+| `SUBSCRIPTIONS_BROKER_PLUGIN_PATH` | `subscriptions.broker.plugin.path` |
+| `SUBSCRIPTIONS_BROKER_PLUGIN_SHA256` | `subscriptions.broker.plugin.sha256` |

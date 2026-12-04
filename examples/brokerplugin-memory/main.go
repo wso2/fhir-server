@@ -22,12 +22,14 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
-	"os"
+	"strconv"
 	"sync"
+
+	"github.com/hashicorp/go-hclog"
 
 	"github.com/wso2/fhir-server/pkg/brokerplugin"
 )
@@ -39,6 +41,8 @@ type memoryBroker struct {
 	partitions int
 	topics     map[string]*topicLog
 	offsets    map[groupKey][]int64
+	active     map[groupKey]struct{}
+	logger     hclog.Logger
 	notify     chan struct{}
 	closed     bool
 }
@@ -58,6 +62,8 @@ func newMemoryBroker() *memoryBroker {
 		topics:     make(map[string]*topicLog),
 		offsets:    make(map[groupKey][]int64),
 		notify:     make(chan struct{}),
+		active:     make(map[groupKey]struct{}),
+		logger:     hclog.New(&hclog.LoggerOptions{JSONFormat: true}),
 	}
 }
 
@@ -67,23 +73,18 @@ func (b *memoryBroker) Configure(_ context.Context, cfg map[string]any) error {
 	defer b.mu.Unlock()
 
 	if raw, ok := cfg["partitions"]; ok {
-		switch v := raw.(type) {
-		case float64:
-			if v < 1 || float64(int(v)) != v {
-				return fmt.Errorf("partitions must be a positive integer, got %v", v)
-			}
-			b.partitions = int(v)
-		case int:
-			if v < 1 {
-				return fmt.Errorf("partitions must be a positive integer, got %d", v)
-			}
-			b.partitions = v
-		default:
+		number, ok := raw.(json.Number)
+		if !ok {
 			return fmt.Errorf("partitions must be an integer, got %T", raw)
 		}
+		n, err := strconv.ParseInt(string(number), 10, 32)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("partitions must be a positive 32-bit integer, got %s", number)
+		}
+		b.partitions = int(n)
 	}
 
-	slog.Info("memory broker plugin configured", "partitions", b.partitions)
+	b.logger.Info("memory broker plugin configured", "partitions", b.partitions)
 	return nil
 }
 
@@ -136,10 +137,21 @@ func (b *memoryBroker) Consume(ctx context.Context, topic, group string, h broke
 	b.ensureTopicLocked(topic)
 	numParts := len(b.topics[topic].partitions)
 	gk := groupKey{topic: topic, group: group}
+	if _, ok := b.active[gk]; ok {
+		b.mu.Unlock()
+		return fmt.Errorf("consumer already active for topic %q group %q", topic, group)
+	}
+	b.active[gk] = struct{}{}
 	if _, ok := b.offsets[gk]; !ok {
 		b.offsets[gk] = make([]int64, numParts)
 	}
 	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		delete(b.active, gk)
+		b.mu.Unlock()
+	}()
 
 	pCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -185,7 +197,7 @@ func (b *memoryBroker) Consume(ctx context.Context, topic, group string, h broke
 func (b *memoryBroker) consumePartition(ctx context.Context, topic, group string, partition int, h brokerplugin.Handler) error {
 	gk := groupKey{topic: topic, group: group}
 
-	for {
+	for ctx.Err() == nil {
 		b.mu.Lock()
 		if b.closed {
 			b.mu.Unlock()
@@ -218,6 +230,7 @@ func (b *memoryBroker) consumePartition(ctx context.Context, topic, group string
 		case <-waitCh:
 		}
 	}
+	return ctx.Err()
 }
 
 func (b *memoryBroker) Close() error {
@@ -280,6 +293,5 @@ func murmur2(data []byte) uint32 {
 }
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	brokerplugin.Serve(newMemoryBroker())
 }

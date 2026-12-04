@@ -17,10 +17,12 @@
 package brokerplugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 
@@ -54,8 +56,13 @@ type grpcServer struct {
 func (s *grpcServer) Configure(ctx context.Context, req *brokerpb.ConfigureRequest) (*brokerpb.ConfigureResponse, error) {
 	cfg := make(map[string]any)
 	if len(req.GetConfigJson()) > 0 {
-		if err := json.Unmarshal(req.GetConfigJson(), &cfg); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(req.GetConfigJson()))
+		dec.UseNumber()
+		if err := dec.Decode(&cfg); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "decode plugin config JSON: %v", err)
+		}
+		if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+			return nil, status.Error(codes.InvalidArgument, "plugin config must contain one JSON object")
 		}
 		if cfg == nil {
 			cfg = make(map[string]any)
@@ -95,6 +102,7 @@ func (s *grpcServer) Consume(stream brokerpb.Broker_ConsumeServer) error {
 		sendMu  sync.Mutex
 		ackMu   sync.Mutex
 		pending = make(map[uint64]chan *brokerpb.ConsumeAck)
+		slots   = make(chan struct{}, MaxInFlightDeliveries)
 	)
 
 	go func() {
@@ -128,6 +136,14 @@ func (s *grpcServer) Consume(stream brokerpb.Broker_ConsumeServer) error {
 	}()
 
 	handler := func(msgCtx context.Context, m Message) error {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-msgCtx.Done():
+			return msgCtx.Err()
+		case <-consumeCtx.Done():
+			return consumeCtx.Err()
+		}
 		id := nextID.Add(1)
 		ch := make(chan *brokerpb.ConsumeAck, 1)
 
@@ -146,17 +162,12 @@ func (s *grpcServer) Consume(stream brokerpb.Broker_ConsumeServer) error {
 		}
 
 		sendMu.Lock()
-		sendErr := stream.Send(&brokerpb.ConsumeResponse{
-			Delivery: &brokerpb.Delivery{
-				DeliveryId: id,
-				Topic:      m.Topic,
-				Key:        m.Key,
-				Value:      m.Value,
-				Headers:    m.Headers,
-				Partition:  m.Partition,
-				Offset:     m.Offset,
-			},
-		})
+		if err := consumeCtx.Err(); err != nil {
+			sendMu.Unlock()
+			removePending()
+			return err
+		}
+		sendErr := stream.Send(&brokerpb.ConsumeResponse{Delivery: encodeDelivery(id, m)})
 		sendMu.Unlock()
 		if sendErr != nil {
 			removePending()
@@ -215,4 +226,11 @@ func (s *grpcServer) Close(_ context.Context, _ *brokerpb.CloseRequest) (*broker
 		return nil, status.Errorf(codes.Internal, "close broker: %v", err)
 	}
 	return &brokerpb.CloseResponse{}, nil
+}
+
+func encodeDelivery(id uint64, m Message) *brokerpb.Delivery {
+	return &brokerpb.Delivery{
+		DeliveryId: id, Topic: m.Topic, Key: m.Key, Value: m.Value,
+		Headers: m.Headers, Partition: m.Partition, Offset: m.Offset,
+	}
 }
