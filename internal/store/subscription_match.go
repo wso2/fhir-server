@@ -52,9 +52,21 @@ func (f *subscriptionFallback) Check(ctx context.Context, subscriptionIDs []stri
 	return f.store.CheckSubscriptionFallback(ctx, f.event, subscriptionIDs)
 }
 
+type parsedFallbackSub struct {
+	id       string
+	criteria subscription.Criteria
+}
+
+type terminologyLookup struct {
+	modifier string // in, not-in, above, below
+	value    string
+}
+
 // CheckSubscriptionFallback runs the DB fallback evaluation for ev against
 // subscriptionIDs in one REPEATABLE READ snapshot. Returns nil without error
 // (and logs why) if the event is a delete or the stored version has moved on.
+// Transient dependency failures (such as TerminologyError) are returned so the
+// caller can retry/redeliver the event.
 func (s *Store) CheckSubscriptionFallback(ctx context.Context, ev subscription.MatchEvent, subscriptionIDs []string) ([]string, error) {
 	if len(subscriptionIDs) == 0 {
 		return nil, nil
@@ -69,86 +81,48 @@ func (s *Store) CheckSubscriptionFallback(ctx context.Context, ev subscription.M
 		return nil, nil
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
+	tx, err := s.beginFallbackTx(ctx, tenantID)
 	if err != nil {
-		return nil, fmt.Errorf("begin subscription fallback tx: %w", err)
+		return nil, err
 	}
-	defer tx.Rollback(ctx)
-
-	if _, err := tx.Exec(ctx, setTenantLocalSQL, tenantID); err != nil {
-		return nil, fmt.Errorf("set tenant for subscription fallback: %w", err)
-	}
-
-	var storedVersion int64
-	var isDeleted bool
-	err = tx.QueryRow(ctx,
-		`SELECT version_id, is_deleted FROM resources
-		 WHERE tenant_id = current_setting('app.current_tenant', true)
-		   AND resource_type = $1 AND fhir_id = $2`,
-		ev.ResourceType, ev.ID,
-	).Scan(&storedVersion, &isDeleted)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			slog.Info("subscription fallback skipped: resource not found",
-				"tenant", tenantID, "resourceType", ev.ResourceType, "id", ev.ID, "eventVersion", ev.VersionID)
-			return nil, nil
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback(ctx)
 		}
-		return nil, fmt.Errorf("check resource version for subscription fallback: %w", err)
+	}()
+
+	ok, err := checkFallbackResourceVersion(ctx, tx, tenantID, ev)
+	if err != nil || !ok {
+		return nil, err
 	}
-	if isDeleted {
-		slog.Info("subscription fallback skipped: resource is deleted",
-			"tenant", tenantID, "resourceType", ev.ResourceType, "id", ev.ID,
-			"eventVersion", ev.VersionID, "storedVersion", storedVersion)
-		return nil, nil
+
+	subs, err := s.loadParsedFallbackSubs(ctx, tx, ev.ResourceType, subscriptionIDs)
+	if err != nil {
+		return nil, err
 	}
-	if storedVersion != ev.VersionID {
-		slog.Info("subscription fallback skipped: resource version moved on",
-			"tenant", tenantID, "resourceType", ev.ResourceType, "id", ev.ID,
-			"eventVersion", ev.VersionID, "storedVersion", storedVersion)
+	if len(subs) == 0 {
 		return nil, nil
 	}
 
-	type candidate struct {
-		id       string
-		criteria string
-	}
-	rows, err := tx.Query(ctx,
-		`SELECT fhir_id, resource_json FROM resources
-		 WHERE tenant_id = current_setting('app.current_tenant', true)
-		   AND resource_type = $1 AND fhir_id = ANY($2) AND is_deleted = FALSE`,
-		subscriptionType, subscriptionIDs,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("load candidate subscriptions: %w", err)
-	}
-	var subs []candidate
-	for rows.Next() {
-		var id string
-		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("scan candidate subscription: %w", err)
+	// Run external terminology HTTP calls outside any open DB transaction so a
+	// slow or unavailable terminology server never holds a REPEATABLE READ
+	// snapshot open.
+	if s.terminology != nil {
+		if lookups := collectTerminologyLookups(subs); len(lookups) > 0 {
+			_ = tx.Rollback(ctx)
+			tx = nil
+			if err := s.warmTerminologyLookups(ctx, lookups); err != nil {
+				return nil, err
+			}
+			tx, err = s.beginFallbackTx(ctx, tenantID)
+			if err != nil {
+				return nil, err
+			}
+			ok, err = checkFallbackResourceVersion(ctx, tx, tenantID, ev)
+			if err != nil || !ok {
+				return nil, err
+			}
 		}
-		var body map[string]any
-		if err := json.Unmarshal(raw, &body); err != nil {
-			slog.Warn("subscription fallback skipped malformed subscription", "id", id, "err", err)
-			continue
-		}
-		if status, _ := body["status"].(string); status != "active" {
-			continue
-		}
-		criteria, _ := body["criteria"].(string)
-		if criteria == "" {
-			continue
-		}
-		subs = append(subs, candidate{id: id, criteria: criteria})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read candidate subscriptions: %w", err)
 	}
 
 	var matched []string
@@ -165,20 +139,176 @@ func (s *Store) CheckSubscriptionFallback(ctx context.Context, ev subscription.M
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit subscription fallback tx: %w", err)
 	}
+	tx = nil
 	sort.Strings(matched)
 	return matched, nil
 }
 
-func (s *Store) evalSubscriptionInTx(ctx context.Context, tx pgx.Tx, resourceType, resourceID, subID, criteria string) (bool, error) {
-	c, err := subscription.ParseCriteria(criteria, s.registry)
+func (s *Store) beginFallbackTx(ctx context.Context, tenantID string) (pgx.Tx, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
 	if err != nil {
-		slog.Warn("subscription fallback skipped invalid criteria", "subscriptionId", subID, "err", err)
-		return false, nil
+		return nil, fmt.Errorf("begin subscription fallback tx: %w", err)
 	}
-	if c.ResourceType != resourceType {
-		return false, nil
+	if _, err := tx.Exec(ctx, setTenantLocalSQL, tenantID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, fmt.Errorf("set tenant for subscription fallback: %w", err)
 	}
+	return tx, nil
+}
 
+func checkFallbackResourceVersion(ctx context.Context, tx pgx.Tx, tenantID string, ev subscription.MatchEvent) (bool, error) {
+	var storedVersion int64
+	var isDeleted bool
+	err := tx.QueryRow(ctx,
+		`SELECT version_id, is_deleted FROM resources
+		 WHERE tenant_id = current_setting('app.current_tenant', true)
+		   AND resource_type = $1 AND fhir_id = $2`,
+		ev.ResourceType, ev.ID,
+	).Scan(&storedVersion, &isDeleted)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			slog.Info("subscription fallback skipped: resource not found",
+				"tenant", tenantID, "resourceType", ev.ResourceType, "id", ev.ID, "eventVersion", ev.VersionID)
+			return false, nil
+		}
+		return false, fmt.Errorf("check resource version for subscription fallback: %w", err)
+	}
+	if isDeleted {
+		slog.Info("subscription fallback skipped: resource is deleted",
+			"tenant", tenantID, "resourceType", ev.ResourceType, "id", ev.ID,
+			"eventVersion", ev.VersionID, "storedVersion", storedVersion)
+		return false, nil
+	}
+	if storedVersion != ev.VersionID {
+		slog.Info("subscription fallback skipped: resource version moved on",
+			"tenant", tenantID, "resourceType", ev.ResourceType, "id", ev.ID,
+			"eventVersion", ev.VersionID, "storedVersion", storedVersion)
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s *Store) loadParsedFallbackSubs(ctx context.Context, tx pgx.Tx, resourceType string, subscriptionIDs []string) ([]parsedFallbackSub, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT fhir_id, resource_json FROM resources
+		 WHERE tenant_id = current_setting('app.current_tenant', true)
+		   AND resource_type = $1 AND fhir_id = ANY($2) AND is_deleted = FALSE`,
+		subscriptionType, subscriptionIDs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load candidate subscriptions: %w", err)
+	}
+	var subs []parsedFallbackSub
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan candidate subscription: %w", err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			slog.Warn("subscription fallback skipped malformed subscription", "subscriptionId", id, "err", err)
+			continue
+		}
+		if status, _ := body["status"].(string); status != "active" {
+			slog.Info("subscription fallback skipped: subscription not active",
+				"subscriptionId", id, "status", status)
+			continue
+		}
+		rawCriteria, _ := body["criteria"].(string)
+		if rawCriteria == "" {
+			slog.Warn("subscription fallback skipped: empty criteria", "subscriptionId", id)
+			continue
+		}
+		c, err := subscription.ParseCriteria(rawCriteria, s.registry)
+		if err != nil {
+			slog.Warn("subscription fallback skipped invalid criteria", "subscriptionId", id, "err", err)
+			continue
+		}
+		if c.ResourceType != resourceType {
+			slog.Warn("subscription fallback skipped: resource type mismatch",
+				"subscriptionId", id, "criteriaType", c.ResourceType, "eventType", resourceType)
+			continue
+		}
+		subs = append(subs, parsedFallbackSub{id: id, criteria: c})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read candidate subscriptions: %w", err)
+	}
+	return subs, nil
+}
+
+func collectTerminologyLookups(subs []parsedFallbackSub) []terminologyLookup {
+	seen := map[terminologyLookup]struct{}{}
+	var out []terminologyLookup
+	for _, sub := range subs {
+		for rawKey, vals := range sub.criteria.Query {
+			param, mod := splitModifier(rawKey)
+			if param == "_has" || strings.Contains(param, ".") || strings.Contains(mod, ".") {
+				continue
+			}
+			if param == "_id" || sub.criteria.Types[param] != "token" {
+				continue
+			}
+			switch mod {
+			case "in", "not-in", "above", "below":
+				for _, v := range vals {
+					for _, part := range strings.Split(v, ",") {
+						part = strings.TrimSpace(part)
+						if part == "" {
+							continue
+						}
+						lk := terminologyLookup{modifier: mod, value: part}
+						if _, dup := seen[lk]; !dup {
+							seen[lk] = struct{}{}
+							out = append(out, lk)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Store) warmTerminologyLookups(ctx context.Context, lookups []terminologyLookup) error {
+	for _, lk := range lookups {
+		switch lk.modifier {
+		case "in", "not-in":
+			if _, err := s.terminology.Expand(ctx, lk.value); err != nil {
+				return &TerminologyError{
+					Msg: fmt.Sprintf("ValueSet $expand %s failed: %v", lk.value, err),
+					Err: err,
+				}
+			}
+		case "above", "below":
+			i := strings.Index(lk.value, "|")
+			if i <= 0 || i == len(lk.value)-1 {
+				// Malformed system|code; let buildTokenHierarchyExists reject it as UnsupportedParamError.
+				continue
+			}
+			sys, code := lk.value[:i], lk.value[i+1:]
+			op := "is-a"
+			if lk.modifier == "above" {
+				op = "generalizes"
+			}
+			if _, err := s.terminology.ExpandFilter(ctx, sys, op, code); err != nil {
+				return &TerminologyError{
+					Msg: fmt.Sprintf("terminology subsumption (:%s) for %s|%s failed: %v", lk.modifier, sys, code, err),
+					Err: err,
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) evalSubscriptionInTx(ctx context.Context, tx pgx.Tx, resourceType, resourceID, subID string, c subscription.Criteria) (bool, error) {
 	if listIDs, ok := c.Query["_list"]; ok && len(listIDs) > 0 {
 		ids, err := resolveListIDsInTx(ctx, tx, listIDs)
 		if err != nil {
@@ -213,8 +343,13 @@ func (s *Store) evalSubscriptionInTx(ctx context.Context, tx pgx.Tx, resourceTyp
 	b.applyParam("_id", resourceID)
 
 	if b.err != nil {
-		slog.Warn("subscription fallback skipped unsupported criteria", "subscriptionId", subID, "err", b.err)
-		return false, nil
+		var unsup *UnsupportedParamError
+		var invalid *InvalidParamError
+		if errors.As(b.err, &unsup) || errors.As(b.err, &invalid) {
+			slog.Warn("subscription fallback skipped unsupported criteria", "subscriptionId", subID, "err", b.err)
+			return false, nil
+		}
+		return false, b.err
 	}
 
 	n, err := b.count(ctx, tx)
