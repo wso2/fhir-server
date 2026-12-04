@@ -45,47 +45,63 @@ func (e SubscriptionCriteriaError) Error() string { return e.Msg }
 // (R4 subscription.html: the server activates a subscription it accepts). Any
 // other status (off, error) and deletes take it out of the tree.
 func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, oldBody, newBody map[string]any) error {
-	trees := map[string]*subscription.Tree{}
-	load := func(rt string) (*subscription.Tree, error) {
-		if t, ok := trees[rt]; ok {
-			return t, nil
-		}
-		t, err := lockSubscriptionTree(ctx, tx, rt)
-		if err != nil {
-			return nil, err
-		}
-		trees[rt] = t
-		return t, nil
-	}
-
-	if rt := criteriaType(oldBody); rt != "" {
-		t, err := load(rt)
-		if err != nil {
-			return err
-		}
-		t.Remove(id)
-	}
-
+	oldType := criteriaType(oldBody)
+	var c *subscription.Criteria
 	if newBody != nil {
 		switch status, _ := newBody["status"].(string); status {
 		case "requested", "active":
 			criteria, _ := newBody["criteria"].(string)
-			c, err := s.parseCriteria(ctx, criteria)
+			parsed, err := s.parseCriteria(ctx, criteria)
 			if err != nil {
 				return err
 			}
-			t, err := load(c.ResourceType)
-			if err != nil {
-				return err
-			}
-			t.Put(id, c)
-			newBody["status"] = "active"
+			c = &parsed
+		}
+	}
+	if oldType == "" && c == nil {
+		return nil
+	}
+
+	// Lock every tree this write touches in resource type order, so two writes
+	// moving subscriptions between the same types in opposite directions cannot
+	// deadlock.
+	types := []string{}
+	if oldType != "" {
+		types = append(types, oldType)
+	}
+	if c != nil && c.ResourceType != oldType {
+		types = append(types, c.ResourceType)
+	}
+	sort.Strings(types)
+	trees := map[string]*subscription.Tree{}
+	for _, rt := range types {
+		var t *subscription.Tree
+		var err error
+		if c != nil && rt == c.ResourceType {
+			t, err = lockOrCreateSubscriptionTree(ctx, tx, rt)
+		} else {
+			t, err = lockSubscriptionTree(ctx, tx, rt)
+		}
+		if err != nil {
+			return err
+		}
+		if t != nil {
+			trees[rt] = t
 		}
 	}
 
-	for rt, t := range trees {
-		if err := saveSubscriptionTree(ctx, tx, rt, t); err != nil {
-			return err
+	if t := trees[oldType]; t != nil {
+		t.Remove(id)
+	}
+	if c != nil {
+		trees[c.ResourceType].Put(id, *c)
+		newBody["status"] = "active"
+	}
+	for _, rt := range types {
+		if t := trees[rt]; t != nil {
+			if err := saveSubscriptionTree(ctx, tx, rt, t); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -130,14 +146,8 @@ func criteriaType(body map[string]any) string {
 
 // lockSubscriptionTree loads the tree for resourceType and holds its row lock
 // until the transaction ends, so concurrent Subscription writes on the same
-// tenant and type apply one after another instead of overwriting each other.
+// tenant and type apply one after another. It returns nil when there is no row.
 func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO subscription_trees (resource_type, tree) VALUES ($1, '\x'::bytea) ON CONFLICT DO NOTHING`,
-		resourceType,
-	); err != nil {
-		return nil, fmt.Errorf("lock subscription tree: %w", err)
-	}
 	var raw []byte
 	if err := tx.QueryRow(ctx,
 		`SELECT tree FROM subscription_trees
@@ -145,11 +155,37 @@ func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (
 		resourceType,
 	).Scan(&raw); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("lock subscription tree: row for %s not visible", resourceType)
+			return nil, nil
 		}
 		return nil, fmt.Errorf("lock subscription tree: %w", err)
 	}
 	return subscription.UnmarshalProto(resourceType, raw)
+}
+
+// lockOrCreateSubscriptionTree is lockSubscriptionTree for a write that puts a
+// subscription in: it creates the row when there is none. A concurrent write
+// can delete the row between the INSERT finding it and the SELECT locking it
+// (its last subscription left), so the pair is retried.
+func lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
+	for attempt := 0; attempt < 5; attempt++ {
+		var inserted bool
+		err := tx.QueryRow(ctx,
+			`INSERT INTO subscription_trees (resource_type, tree) VALUES ($1, '\x'::bytea)
+			 ON CONFLICT DO NOTHING RETURNING true`,
+			resourceType,
+		).Scan(&inserted)
+		switch {
+		case err == nil:
+			return subscription.New(resourceType), nil
+		case !errors.Is(err, pgx.ErrNoRows):
+			return nil, fmt.Errorf("lock subscription tree: %w", err)
+		}
+		t, err := lockSubscriptionTree(ctx, tx, resourceType)
+		if err != nil || t != nil {
+			return t, err
+		}
+	}
+	return nil, fmt.Errorf("lock subscription tree: row for %s kept disappearing", resourceType)
 }
 
 // saveSubscriptionTree writes t back, or deletes the row once no subscription
