@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -69,9 +70,9 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, 
 		switch status, _ := newBody["status"].(string); status {
 		case "requested", "active":
 			criteria, _ := newBody["criteria"].(string)
-			c, err := subscription.ParseCriteria(criteria, s.registry)
+			c, err := s.parseCriteria(ctx, criteria)
 			if err != nil {
-				return SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", err)}
+				return err
 			}
 			t, err := load(c.ResourceType)
 			if err != nil {
@@ -88,6 +89,32 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, 
 		}
 	}
 	return nil
+}
+
+// parseCriteria parses criteria into tree predicates and also builds it as a
+// search, so a Subscription is only accepted when search would accept the same
+// query.
+func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscription.Criteria, error) {
+	c, err := subscription.ParseCriteria(criteria, s.registry)
+	if err != nil {
+		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", err)}
+	}
+	b := s.newQueryBuilder(ctx, c.ResourceType)
+	b.writeBase()
+	keys := make([]string, 0, len(c.Query))
+	for k := range c.Query {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, v := range c.Query[k] {
+			b.applyParam(k, v)
+		}
+	}
+	if b.err != nil {
+		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", b.err)}
+	}
+	return c, nil
 }
 
 // criteriaType returns the resource type of a stored active Subscription's
