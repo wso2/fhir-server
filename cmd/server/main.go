@@ -168,6 +168,20 @@ func run() error {
 		storeOpts = append(storeOpts, store.WithTerminology(tc))
 		slog.Info("terminology server configured", "url", cfg.TerminologyURL)
 	}
+	if cfg.Subscriptions.Enabled {
+		b, err := openSubscriptionBroker(cfg.Subscriptions.Broker)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := b.Close(); err != nil {
+				slog.Error("close subscription broker", "err", err)
+			}
+		}()
+		storeOpts = append(storeOpts, store.WithSubscriptionPublisher(
+			b, nil, cfg.Subscriptions.Topics.Matching, cfg.Subscriptions.DeleteNotifications,
+		))
+	}
 	if cfg.Export.Enabled {
 		exportFiles, err := exportstore.NewLocal(cfg.Export.Dir)
 		if err != nil {
