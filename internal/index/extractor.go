@@ -24,6 +24,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -35,6 +36,11 @@ import (
 // Extractor extracts and persists search index rows for a resource.
 type Extractor struct {
 	registry *searchparam.Registry
+
+	compMu     sync.RWMutex
+	compGen    uint64
+	compLoaded bool
+	compCache  map[string]*resourceCompositeCache
 }
 
 func New(registry *searchparam.Registry) *Extractor {
@@ -434,17 +440,11 @@ func (e *Extractor) appendComposite(rs *RowSet, rt, rid string, d searchparam.De
 	if len(d.Components) < 2 {
 		return
 	}
-	type0 := e.componentType(rt, d.Components[0].Expression)
-	type1 := e.componentType(rt, d.Components[1].Expression)
-	var tokenExpr, qtyExpr string
-	switch {
-	case type0 == "token" && type1 == "quantity":
-		tokenExpr, qtyExpr = d.Components[0].Expression, d.Components[1].Expression
-	case type0 == "quantity" && type1 == "token":
-		tokenExpr, qtyExpr = d.Components[1].Expression, d.Components[0].Expression
-	default:
+	spec, ok := e.compositeCacheFor(rt).extract[d.ParamName]
+	if !ok {
 		return
 	}
+	tokenExpr, qtyExpr := spec.tokenExpr, spec.qtyExpr
 
 	for _, el := range elements {
 		// The token×quantity pairing below is the write path's one combinatorial
@@ -493,16 +493,15 @@ func (e *Extractor) appendComposite(rs *RowSet, rt, rid string, d searchparam.De
 	}
 }
 
-// componentType resolves a composite component expression (relative FHIRPath such
-// as "code" or "value.as(Quantity)") to the FHIR search param type it indexes,
-// using the registry. Mirrors the resolution in internal/store (resolveComponentName)
-// but returns only the type, which is all the indexer needs to route the pair.
-func (e *Extractor) componentType(rt, expr string) string {
-	if expr == "" || e.registry == nil {
+// componentTypeFromDefs resolves a composite component expression (relative
+// FHIRPath such as "code" or "value.as(Quantity)") to the FHIR search param
+// type it indexes, using a pre-fetched slice of resource definitions.
+func componentTypeFromDefs(defs []searchparam.Definition, expr string) string {
+	if expr == "" || len(defs) == 0 {
 		return ""
 	}
 	// Exact FHIRPath match.
-	for _, d := range e.registry.ForResource(rt) {
+	for _, d := range defs {
 		if d.FHIRPath == expr {
 			return d.ParamType
 		}
@@ -526,7 +525,7 @@ func (e *Extractor) componentType(rt, expr string) string {
 	if dot := strings.IndexByte(plain, '.'); dot >= 0 {
 		plain = plain[dot+1:]
 	}
-	for _, d := range e.registry.ForResource(rt) {
+	for _, d := range defs {
 		if d.ParamName == plain {
 			return d.ParamType
 		}
