@@ -366,7 +366,7 @@ func saveSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string, t
 	}
 	var version int64
 	if err := tx.QueryRow(ctx,
-		`UPDATE subscription_trees SET tree = $2, version = nextval('subscription_tree_version_seq'), updated_at = NOW()
+		`UPDATE subscription_trees SET tree = $2, version = version + 1, updated_at = NOW()
 		 WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 RETURNING version`,
 		resourceType, raw,
 	).Scan(&version); err != nil {

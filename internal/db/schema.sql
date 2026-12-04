@@ -141,7 +141,6 @@ CREATE TABLE IF NOT EXISTS subscription_trees (
     PRIMARY KEY (tenant_id, resource_type)
 );
 ALTER TABLE subscription_trees ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
-CREATE SEQUENCE IF NOT EXISTS subscription_tree_version_seq;
 
 -- ─── resource_history ────────────────────────────────────────────────────────
 -- Append-only log of every create, update, and delete. Each row is a full
