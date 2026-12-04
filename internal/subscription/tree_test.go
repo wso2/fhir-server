@@ -32,12 +32,16 @@ func testRegistry() *searchparam.Registry {
 		{ResourceType: "Observation", ParamName: "status", ParamType: "token"},
 		{ResourceType: "Observation", ParamName: "code", ParamType: "token"},
 		{ResourceType: "Observation", ParamName: "category", ParamType: "token"},
-		{ResourceType: "Observation", ParamName: "subject", ParamType: "reference"},
+		{ResourceType: "Observation", ParamName: "subject", ParamType: "reference", Targets: []string{"Patient", "Group"}},
 		{ResourceType: "Observation", ParamName: "date", ParamType: "date"},
 		{ResourceType: "Observation", ParamName: "value-quantity", ParamType: "quantity"},
 		{ResourceType: "Observation", ParamName: "code-value-quantity", ParamType: "composite"},
 		{ResourceType: "Patient", ParamName: "name", ParamType: "string"},
 		{ResourceType: "Patient", ParamName: "gender", ParamType: "token"},
+		{ResourceType: "Patient", ParamName: "organization", ParamType: "reference", Targets: []string{"Organization"}},
+		{ResourceType: "Organization", ParamName: "name", ParamType: "string"},
+		{ResourceType: "Provenance", ParamName: "target", ParamType: "reference"},
+		{ResourceType: "Provenance", ParamName: "agent", ParamType: "reference"},
 	} {
 		r.Upsert(d)
 	}
@@ -55,7 +59,7 @@ func mustParse(t testing.TB, reg *searchparam.Registry, criteria string) Criteri
 
 func TestParseCriteria(t *testing.T) {
 	reg := testRegistry()
-	c := mustParse(t, reg, "Observation?code=b,a&date=ge2020-01-01&date=le2021-01-01&status:not=final&subject.name=x&_has:Provenance:target:agent=y&_format=json")
+	c := mustParse(t, reg, "Observation?code=b,a&date=ge2020-01-01&date=le2021-01-01&status:not=final&subject:Patient.name=x&_has:Provenance:target:agent=y&_format=json")
 	if c.ResourceType != "Observation" {
 		t.Fatalf("resource type = %q", c.ResourceType)
 	}
@@ -68,7 +72,7 @@ func TestParseCriteria(t *testing.T) {
 	if got := c.Preds["status"]; len(got.Terms) != 1 || got.Terms[0].Modifier != "not" || got.Hashable {
 		t.Errorf("status = %+v, want modifier not, not hashable", got)
 	}
-	if _, ok := c.Preds["subject.name"]; !ok || c.Types["subject.name"] != "reference" {
+	if _, ok := c.Preds["subject:Patient.name"]; !ok || c.Types["subject:Patient.name"] != "reference" {
 		t.Errorf("chain not kept as its own reference level: %+v", c.Types)
 	}
 	if _, ok := c.Preds["_has:Provenance:target:agent"]; !ok {
@@ -101,9 +105,31 @@ func TestParseCriteria(t *testing.T) {
 	}
 }
 
+func TestParseCriteriaValidModifiersAndChains(t *testing.T) {
+	reg := testRegistry()
+	for _, c := range []string{
+		"Observation?code:not=x", "Observation?code:text=x", "Observation?code:missing=true",
+		"Observation?subject:Patient=Patient/1", "Observation?subject:identifier=a|b",
+		"Patient?name:exact=x", "Patient?name:contains=x",
+		"Observation?subject:Patient.organization.name=x", "Observation?subject:Patient.name:exact=x",
+		"Patient?_has:Observation:subject:code=x",
+	} {
+		mustParse(t, reg, c)
+	}
+}
+
 func TestParseCriteriaErrors(t *testing.T) {
 	reg := testRegistry()
-	for _, c := range []string{"", "?status=final", "Nope?status=final", "Observation?nope=1", "Observation?code=%zz"} {
+	for _, c := range []string{"", "?status=final", "Nope?status=final", "Observation?nope=1", "Observation?code=%zz",
+		// modifiers R4 does not define for the type
+		"Observation?code:bogus=x", "Observation?code:exact=x", "Observation?date:not=2020", "Patient?name:not=x",
+		// empty values
+		"Observation?code=", "Observation?code=a,,b", "Observation?code:missing=maybe",
+		// chains and _has naming params or targets that do not exist
+		"Observation?subject:Patient.foo=x", "Observation?subject:Organization.name=x", "Observation?subject.name=x",
+		"Observation?status.name=x", "Observation?subject:Patient.organization.foo=x",
+		"Observation?_has:Provenance:target:foo=x", "Observation?_has:Provenance:nope:agent=x", "Observation?_has:Nope:target:agent=x",
+		"Observation?_has:Provenance=x"} {
 		if _, err := ParseCriteria(c, reg); err == nil {
 			t.Errorf("ParseCriteria(%q): want error", c)
 		}
