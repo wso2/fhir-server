@@ -198,7 +198,7 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 		return nil, be
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
 	}
 
@@ -393,7 +393,7 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 			results[i] = batchFailure(storeErrToBundleErr(ferr))
 			continue
 		}
-		if cerr := tx.Commit(ctx); cerr != nil {
+		if cerr := s.commitAndPublishMatches(ctx, tx, w); cerr != nil {
 			results[i] = batchFailure(&BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: cerr.Error()})
 			continue
 		}
