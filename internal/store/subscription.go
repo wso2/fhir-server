@@ -355,18 +355,25 @@ func saveSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string, t
 		); err != nil {
 			return fmt.Errorf("delete subscription tree: %w", err)
 		}
+		if _, err := tx.Exec(ctx, `SELECT pg_notify('subscription_trees', current_setting('app.current_tenant', true) || '/' || $1 || '/-1')`, resourceType); err != nil {
+			return fmt.Errorf("notify deleted subscription tree: %w", err)
+		}
 		return nil
 	}
 	raw, err := subscription.MarshalProto(t)
 	if err != nil {
 		return fmt.Errorf("encode subscription tree: %w", err)
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE subscription_trees SET tree = $2, updated_at = NOW()
-		 WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1`,
+	var version int64
+	if err := tx.QueryRow(ctx,
+		`UPDATE subscription_trees SET tree = $2, version = nextval('subscription_tree_version_seq'), updated_at = NOW()
+		 WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 RETURNING version`,
 		resourceType, raw,
-	); err != nil {
+	).Scan(&version); err != nil {
 		return fmt.Errorf("save subscription tree: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_notify('subscription_trees', current_setting('app.current_tenant', true) || '/' || $1 || '/' || $2::bigint::text)`, resourceType, version); err != nil {
+		return fmt.Errorf("notify subscription tree: %w", err)
 	}
 	return nil
 }
