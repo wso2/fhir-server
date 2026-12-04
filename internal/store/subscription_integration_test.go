@@ -66,6 +66,17 @@ func treeSubs(t *testing.T, pool *pgxpool.Pool, tenantID, resourceType string) [
 	return ids
 }
 
+func treeRowExists(t *testing.T, pool *pgxpool.Pool, tenantID, resourceType string) bool {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM subscription_trees WHERE tenant_id = $1 AND resource_type = $2`,
+		tenantID, resourceType).Scan(&n); err != nil {
+		t.Fatalf("count tree rows: %v", err)
+	}
+	return n > 0
+}
+
 func TestSubscriptionTreeLifecycle(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
 	s := store.New(pool, testutil.MustRegistry(t, pool))
@@ -90,8 +101,8 @@ func TestSubscriptionTreeLifecycle(t *testing.T) {
 	if _, err := s.Update(ctx, "Subscription", id, newSubscription("active", "Condition?clinical-status=active"), -1); err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if got := treeSubs(t, pool, "tenant-a", "Observation"); len(got) != 0 {
-		t.Errorf("Observation tree after move = %v, want empty", got)
+	if treeRowExists(t, pool, "tenant-a", "Observation") {
+		t.Errorf("Observation tree row should be deleted once its last subscription moves away")
 	}
 	if got := treeSubs(t, pool, "tenant-a", "Condition"); len(got) != 1 {
 		t.Errorf("Condition tree = %v, want [%s]", got, id)
@@ -119,16 +130,16 @@ func TestSubscriptionTreeLifecycle(t *testing.T) {
 	if err := s.Delete(ctx, "Subscription", id); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if got := treeSubs(t, pool, "tenant-a", "Condition"); len(got) != 0 {
-		t.Errorf("Condition tree after delete = %v, want empty", got)
+	if treeRowExists(t, pool, "tenant-a", "Condition") {
+		t.Errorf("Condition tree row should be deleted after its last subscription is deleted")
 	}
 
 	// An off subscription is stored but never enters a tree.
 	if _, err := s.Create(ctx, "Subscription", newSubscription("off", "Patient?gender=male")); err != nil {
 		t.Fatalf("create off: %v", err)
 	}
-	if got := treeSubs(t, pool, "tenant-a", "Patient"); len(got) != 0 {
-		t.Errorf("Patient tree = %v, want no subscriptions", got)
+	if treeRowExists(t, pool, "tenant-a", "Patient") {
+		t.Errorf("an off subscription should not create a tree row")
 	}
 }
 

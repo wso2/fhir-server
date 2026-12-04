@@ -125,7 +125,19 @@ func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (
 	return subscription.UnmarshalProto(resourceType, raw)
 }
 
+// saveSubscriptionTree writes t back, or deletes the row once no subscription
+// is left in it.
 func saveSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string, t *subscription.Tree) error {
+	if len(t.Subs) == 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM subscription_trees
+			 WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1`,
+			resourceType,
+		); err != nil {
+			return fmt.Errorf("delete subscription tree: %w", err)
+		}
+		return nil
+	}
 	raw, err := subscription.MarshalProto(t)
 	if err != nil {
 		return fmt.Errorf("encode subscription tree: %w", err)
