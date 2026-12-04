@@ -17,8 +17,13 @@
 package treecache
 
 import (
+	"context"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wso2/fhir-server/internal/subscription"
 )
@@ -27,18 +32,23 @@ func TestInvalidation(t *testing.T) {
 	k := key{"tenant", "Observation"}
 	for _, tt := range []struct {
 		name, payload string
-		entry         entry
+		version       int64
 		remains       bool
 	}{
-		{"old version", "tenant/Observation/9", entry{tree: subscription.New("Observation"), version: 10, ok: true}, true},
-		{"new version", "tenant/Observation/11", entry{version: 10, ok: true}, false},
-		{"same version", "tenant/Observation/10", entry{version: 10, ok: true}, false},
-		{"delete", "tenant/Observation/-1", entry{version: 10, ok: true}, false},
-		{"negative entry", "tenant/Observation/1", entry{}, false},
-		{"malformed", "invalid", entry{version: 10, ok: true}, true},
+		{"old version", "tenant/Observation/9", 10, true},
+		{"new version", "tenant/Observation/11", 10, false},
+		{"same version", "tenant/Observation/10", 10, false},
+		{"migrated version", "tenant/Observation/0", 0, false},
+		{"delete", "tenant/Observation/-1", 10, false},
+		{"missing parts", "invalid", 10, true},
+		{"invalid tenant", "tenant /Observation/11", 10, true},
+		{"invalid resource type", "tenant/observation/11", 10, true},
+		{"invalid version", "tenant/Observation/-2", 10, true},
+		{"extra part", "tenant/Observation/11/extra", 10, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &Cache{entries: map[key]entry{k: tt.entry}}
+			c := New(nil)
+			c.put(k, entry{subscription.New("Observation"), tt.version}, time.Now().Add(maxAge))
 			c.invalidate(tt.payload)
 			_, got := c.entries[k]
 			if got != tt.remains {
@@ -48,18 +58,170 @@ func TestInvalidation(t *testing.T) {
 	}
 }
 
-func TestConcurrentInvalidationAndReset(t *testing.T) {
-	c := &Cache{entries: make(map[key]entry)}
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 100; j++ {
-				c.invalidate("tenant/Observation/1")
-				c.reset(true)
-			}
-		}()
+func TestGetValidation(t *testing.T) {
+	c := New(nil)
+	for _, tt := range []struct {
+		tenant, resourceType string
+	}{
+		{"", "Observation"},
+		{"bad/tenant", "Observation"},
+		{"tenant", ""},
+		{"tenant", "Observation/Patient"},
+		{"tenant", "observation"},
+		{"tenant", "Observation_"},
+		{"tenant", "Observation "},
+		{"tenant", "ÉpisodeOfCare"},
+		{"tenant", "A" + strings.Repeat("a", 100)},
+	} {
+		tree, version, ok, err := c.Get(t.Context(), tt.tenant, tt.resourceType)
+		if tree != nil || version != 0 || ok || err == nil {
+			t.Errorf("Get(%q, %q) = (%v, %d, %v, %v), want validation error", tt.tenant, tt.resourceType, tree, version, ok, err)
+		}
 	}
+}
+
+func TestLoadDoesNotOverwriteInvalidation(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		listening bool
+		change    func(*Cache)
+	}{
+		{"notification", true, func(c *Cache) { c.invalidate("tenant/Observation/2") }},
+		{"listener reset", true, func(c *Cache) { c.reset(false); c.reset(true) }},
+		{"load while disconnected", false, func(c *Cache) { c.reset(true) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			started := make(chan struct{})
+			resume := make(chan struct{}, 1)
+			var loads atomic.Int64
+			c := New(nil)
+			c.reset(tt.listening)
+			c.load = func(ctx context.Context, k key) (entry, error) {
+				tree := subscription.New(k.resourceType)
+				if k.resourceType == "Patient" {
+					return entry{tree, 1}, nil
+				}
+				version := loads.Add(1)
+				if version == 1 {
+					close(started)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return entry{}, ctx.Err()
+					}
+				}
+				return entry{tree, version}, nil
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _, _, _ = c.Get(ctx, "tenant", "Observation")
+			}()
+			defer func() { close(resume); <-done }()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			if _, _, ok, err := c.Get(ctx, "tenant", "Patient"); err != nil || !ok {
+				t.Fatalf("unrelated miss blocked: exists=%v, err=%v", ok, err)
+			}
+			tt.change(c)
+			requireVersion(t, ctx, c, 2)
+			resume <- struct{}{}
+			<-done
+			requireVersion(t, ctx, c, 2)
+			if n := loads.Load(); n != 2 {
+				t.Fatalf("loads = %d, want 2", n)
+			}
+		})
+	}
+}
+
+func requireVersion(t *testing.T, ctx context.Context, c *Cache, want int64) {
+	t.Helper()
+	_, got, ok, err := c.Get(ctx, "tenant", "Observation")
+	if !ok || err != nil || got != want {
+		t.Fatalf("tree version = %d, exists=%v, err=%v, want version %d", got, ok, err, want)
+	}
+}
+
+func TestConcurrentMissesShareTree(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c := New(nil)
+	c.reset(true)
+	var loads atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	c.load = func(ctx context.Context, k key) (entry, error) {
+		n := loads.Add(1)
+		if n == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			return entry{subscription.New(k.resourceType), n}, nil
+		case <-ctx.Done():
+			return entry{}, ctx.Err()
+		}
+	}
+
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			_, version, ok, err := c.Get(ctx, "tenant", "Observation")
+			if version != 1 || !ok || err != nil {
+				t.Errorf("tree version = %d, exists=%v, err=%v, want version 1", version, ok, err)
+			}
+		})
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Error(ctx.Err())
+	}
+	close(release)
 	wg.Wait()
+	if n := loads.Load(); n != 1 {
+		t.Fatalf("loads = %d, want 1", n)
+	}
+}
+
+func TestMissingTreeIsNotCached(t *testing.T) {
+	c := New(nil)
+	c.reset(true)
+	c.load = func(context.Context, key) (entry, error) { return entry{}, nil }
+	if ok, err := c.HasTree(t.Context(), "tenant", "Observation"); ok || err != nil {
+		t.Fatalf("missing tree: exists=%v, err=%v", ok, err)
+	}
+	c.load = func(context.Context, key) (entry, error) {
+		return entry{subscription.New("Observation"), 1}, nil
+	}
+	requireVersion(t, t.Context(), c, 1)
+}
+
+func TestCacheExpiryAndLRU(t *testing.T) {
+	c := New(nil)
+	expiresAt := time.Now().Add(maxAge)
+	e := entry{subscription.New("Observation"), 1}
+	expired := key{"expired", "Observation"}
+	c.put(expired, e, time.Now().Add(-time.Second))
+	if got, _ := c.snapshot(expired); got.tree != nil || len(c.entries) != 0 {
+		t.Fatalf("expired tree was returned or retained")
+	}
+
+	for i := range maxEntries {
+		c.put(key{strconv.Itoa(i), "Observation"}, e, expiresAt)
+	}
+	first := key{"0", "Observation"}
+	c.snapshot(first)
+	c.put(key{"new", "Observation"}, e, expiresAt)
+	if len(c.entries) != maxEntries || c.entries[first] == nil || c.entries[key{"1", "Observation"}] != nil {
+		t.Fatal("cache did not evict the least recently used tree at capacity")
+	}
 }
