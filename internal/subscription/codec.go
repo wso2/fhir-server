@@ -128,9 +128,13 @@ func nodeToPB(n *Node) *pb.Node {
 }
 
 func predToPB(p Predicate) *pb.Predicate {
-	m := &pb.Predicate{Modifier: p.Modifier, Hashable: p.Hashable}
-	for _, c := range p.Clauses {
-		m.Clauses = append(m.Clauses, &pb.Clause{Values: c})
+	m := &pb.Predicate{Hashable: p.Hashable}
+	for _, t := range p.Terms {
+		tm := &pb.Term{Modifier: t.Modifier}
+		for _, c := range t.Clauses {
+			tm.Clauses = append(tm.Clauses, &pb.Clause{Values: c})
+		}
+		m.Terms = append(m.Terms, tm)
 	}
 	return m
 }
@@ -194,9 +198,13 @@ func nodeFromPB(m *pb.Node) (*Node, error) {
 }
 
 func predFromPB(m *pb.Predicate) Predicate {
-	p := Predicate{Modifier: m.Modifier, Hashable: m.Hashable}
-	for _, c := range m.Clauses {
-		p.Clauses = append(p.Clauses, c.Values)
+	p := Predicate{Hashable: m.Hashable}
+	for _, tm := range m.Terms {
+		t := Term{Modifier: tm.Modifier}
+		for _, c := range tm.Clauses {
+			t.Clauses = append(t.Clauses, c.Values)
+		}
+		p.Terms = append(p.Terms, t)
 	}
 	return p
 }

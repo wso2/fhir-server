@@ -36,11 +36,16 @@ message Level {
   string type = 2;
 }
 
-// Clauses are AND-ed; the values inside one clause are OR-ed.
+// All terms must hold; there is one per modifier used on the parameter.
 message Predicate {
+  repeated Term terms = 1;
+  bool hashable = 2;
+}
+
+// Clauses are AND-ed; the values inside one clause are OR-ed.
+message Term {
   string modifier = 1;
   repeated Clause clauses = 2;
-  bool hashable = 3;
 }
 
 message Clause {
