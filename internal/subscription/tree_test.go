@@ -59,13 +59,13 @@ func TestParseCriteria(t *testing.T) {
 	if c.ResourceType != "Observation" {
 		t.Fatalf("resource type = %q", c.ResourceType)
 	}
-	if got := c.Preds["code"]; !reflect.DeepEqual(got.Clauses, [][]string{{"a", "b"}}) || got.Hashable {
+	if got := c.Preds["code"]; !reflect.DeepEqual(got.Terms, []Term{{Clauses: [][]string{{"a", "b"}}}}) || got.Hashable {
 		t.Errorf("code = %+v, want one OR clause [a b], not hashable", got)
 	}
-	if got := c.Preds["date"]; !reflect.DeepEqual(got.Clauses, [][]string{{"ge2020-01-01"}, {"le2021-01-01"}}) {
-		t.Errorf("date clauses = %v, want two AND clauses", got.Clauses)
+	if got := c.Preds["date"]; !reflect.DeepEqual(got.Terms, []Term{{Clauses: [][]string{{"ge2020-01-01"}, {"le2021-01-01"}}}}) {
+		t.Errorf("date = %+v, want two AND clauses", got)
 	}
-	if got := c.Preds["status"]; got.Modifier != "not" || got.Hashable {
+	if got := c.Preds["status"]; len(got.Terms) != 1 || got.Terms[0].Modifier != "not" || got.Hashable {
 		t.Errorf("status = %+v, want modifier not, not hashable", got)
 	}
 	if _, ok := c.Preds["subject.name"]; !ok || c.Types["subject.name"] != "reference" {
@@ -80,14 +80,30 @@ func TestParseCriteria(t *testing.T) {
 	if !mustParse(t, reg, "Observation?status=final").Preds["status"].Hashable {
 		t.Errorf("single exact token should be hashable")
 	}
-	if got := mustParse(t, reg, `Patient?name=a\,b`).Preds["name"].Clauses; !reflect.DeepEqual(got, [][]string{{`a\,b`}}) {
+	if got := mustParse(t, reg, `Patient?name=a\,b`).Preds["name"].Terms[0].Clauses; !reflect.DeepEqual(got, [][]string{{`a\,b`}}) {
 		t.Errorf("escaped comma split: %v", got)
+	}
+	// One param with two modifiers is one compound predicate on one level.
+	mixed := mustParse(t, reg, "Observation?code=a&code:not=b").Preds["code"]
+	if want := []Term{{Clauses: [][]string{{"a"}}}, {Modifier: "not", Clauses: [][]string{{"b"}}}}; !reflect.DeepEqual(mixed.Terms, want) || mixed.Hashable {
+		t.Errorf("code=a&code:not=b = %+v, want terms %+v", mixed, want)
+	}
+	// '+' stays literal, ';' is allowed, %XX is decoded.
+	q := mustParse(t, reg, "Observation?date=ge2020-01-01T00:00:00+10:00&code=a;b&subject=Patient%2F1")
+	if got := q.Preds["date"].Terms[0].Clauses[0][0]; got != "ge2020-01-01T00:00:00+10:00" {
+		t.Errorf("date = %q, want '+' kept", got)
+	}
+	if got := q.Preds["code"].Terms[0].Clauses[0][0]; got != "a;b" {
+		t.Errorf("code = %q, want 'a;b'", got)
+	}
+	if got := q.Preds["subject"].Terms[0].Clauses[0][0]; got != "Patient/1" {
+		t.Errorf("subject = %q, want decoded", got)
 	}
 }
 
 func TestParseCriteriaErrors(t *testing.T) {
 	reg := testRegistry()
-	for _, c := range []string{"", "?status=final", "Nope?status=final", "Observation?nope=1", "Observation?status=a&status:not=b"} {
+	for _, c := range []string{"", "?status=final", "Nope?status=final", "Observation?nope=1", "Observation?code=%zz"} {
 		if _, err := ParseCriteria(c, reg); err == nil {
 			t.Errorf("ParseCriteria(%q): want error", c)
 		}

@@ -168,12 +168,11 @@ func (x *Level) GetType() string {
 	return ""
 }
 
-// Clauses are AND-ed; the values inside one clause are OR-ed.
+// All terms must hold; there is one per modifier used on the parameter.
 type Predicate struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Modifier      string                 `protobuf:"bytes,1,opt,name=modifier,proto3" json:"modifier,omitempty"`
-	Clauses       []*Clause              `protobuf:"bytes,2,rep,name=clauses,proto3" json:"clauses,omitempty"`
-	Hashable      bool                   `protobuf:"varint,3,opt,name=hashable,proto3" json:"hashable,omitempty"`
+	Terms         []*Term                `protobuf:"bytes,1,rep,name=terms,proto3" json:"terms,omitempty"`
+	Hashable      bool                   `protobuf:"varint,2,opt,name=hashable,proto3" json:"hashable,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -208,16 +207,9 @@ func (*Predicate) Descriptor() ([]byte, []int) {
 	return file_tree_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *Predicate) GetModifier() string {
+func (x *Predicate) GetTerms() []*Term {
 	if x != nil {
-		return x.Modifier
-	}
-	return ""
-}
-
-func (x *Predicate) GetClauses() []*Clause {
-	if x != nil {
-		return x.Clauses
+		return x.Terms
 	}
 	return nil
 }
@@ -229,6 +221,59 @@ func (x *Predicate) GetHashable() bool {
 	return false
 }
 
+// Clauses are AND-ed; the values inside one clause are OR-ed.
+type Term struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Modifier      string                 `protobuf:"bytes,1,opt,name=modifier,proto3" json:"modifier,omitempty"`
+	Clauses       []*Clause              `protobuf:"bytes,2,rep,name=clauses,proto3" json:"clauses,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Term) Reset() {
+	*x = Term{}
+	mi := &file_tree_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Term) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Term) ProtoMessage() {}
+
+func (x *Term) ProtoReflect() protoreflect.Message {
+	mi := &file_tree_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Term.ProtoReflect.Descriptor instead.
+func (*Term) Descriptor() ([]byte, []int) {
+	return file_tree_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *Term) GetModifier() string {
+	if x != nil {
+		return x.Modifier
+	}
+	return ""
+}
+
+func (x *Term) GetClauses() []*Clause {
+	if x != nil {
+		return x.Clauses
+	}
+	return nil
+}
+
 type Clause struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Values        []string               `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
@@ -238,7 +283,7 @@ type Clause struct {
 
 func (x *Clause) Reset() {
 	*x = Clause{}
-	mi := &file_tree_proto_msgTypes[3]
+	mi := &file_tree_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -250,7 +295,7 @@ func (x *Clause) String() string {
 func (*Clause) ProtoMessage() {}
 
 func (x *Clause) ProtoReflect() protoreflect.Message {
-	mi := &file_tree_proto_msgTypes[3]
+	mi := &file_tree_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -263,7 +308,7 @@ func (x *Clause) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Clause.ProtoReflect.Descriptor instead.
 func (*Clause) Descriptor() ([]byte, []int) {
-	return file_tree_proto_rawDescGZIP(), []int{3}
+	return file_tree_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Clause) GetValues() []string {
@@ -286,7 +331,7 @@ type Node struct {
 
 func (x *Node) Reset() {
 	*x = Node{}
-	mi := &file_tree_proto_msgTypes[4]
+	mi := &file_tree_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -298,7 +343,7 @@ func (x *Node) String() string {
 func (*Node) ProtoMessage() {}
 
 func (x *Node) ProtoReflect() protoreflect.Message {
-	mi := &file_tree_proto_msgTypes[4]
+	mi := &file_tree_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -311,7 +356,7 @@ func (x *Node) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Node.ProtoReflect.Descriptor instead.
 func (*Node) Descriptor() ([]byte, []int) {
-	return file_tree_proto_rawDescGZIP(), []int{4}
+	return file_tree_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *Node) GetLevel() uint32 {
@@ -359,7 +404,7 @@ type Subscription struct {
 
 func (x *Subscription) Reset() {
 	*x = Subscription{}
-	mi := &file_tree_proto_msgTypes[5]
+	mi := &file_tree_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -371,7 +416,7 @@ func (x *Subscription) String() string {
 func (*Subscription) ProtoMessage() {}
 
 func (x *Subscription) ProtoReflect() protoreflect.Message {
-	mi := &file_tree_proto_msgTypes[5]
+	mi := &file_tree_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -384,7 +429,7 @@ func (x *Subscription) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Subscription.ProtoReflect.Descriptor instead.
 func (*Subscription) Descriptor() ([]byte, []int) {
-	return file_tree_proto_rawDescGZIP(), []int{5}
+	return file_tree_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Subscription) GetId() string {
@@ -412,7 +457,7 @@ type LevelPredicate struct {
 
 func (x *LevelPredicate) Reset() {
 	*x = LevelPredicate{}
-	mi := &file_tree_proto_msgTypes[6]
+	mi := &file_tree_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -424,7 +469,7 @@ func (x *LevelPredicate) String() string {
 func (*LevelPredicate) ProtoMessage() {}
 
 func (x *LevelPredicate) ProtoReflect() protoreflect.Message {
-	mi := &file_tree_proto_msgTypes[6]
+	mi := &file_tree_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -437,7 +482,7 @@ func (x *LevelPredicate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LevelPredicate.ProtoReflect.Descriptor instead.
 func (*LevelPredicate) Descriptor() ([]byte, []int) {
-	return file_tree_proto_rawDescGZIP(), []int{6}
+	return file_tree_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *LevelPredicate) GetLevelKey() string {
@@ -475,11 +520,13 @@ const file_tree_proto_rawDesc = "" +
 	"\rsubscriptions\x18\x05 \x03(\v2(.fhirserver.subscription.v1.SubscriptionR\rsubscriptions\"-\n" +
 	"\x05Level\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x12\n" +
-	"\x04type\x18\x02 \x01(\tR\x04type\"\x81\x01\n" +
-	"\tPredicate\x12\x1a\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\"_\n" +
+	"\tPredicate\x126\n" +
+	"\x05terms\x18\x01 \x03(\v2 .fhirserver.subscription.v1.TermR\x05terms\x12\x1a\n" +
+	"\bhashable\x18\x02 \x01(\bR\bhashable\"`\n" +
+	"\x04Term\x12\x1a\n" +
 	"\bmodifier\x18\x01 \x01(\tR\bmodifier\x12<\n" +
-	"\aclauses\x18\x02 \x03(\v2\".fhirserver.subscription.v1.ClauseR\aclauses\x12\x1a\n" +
-	"\bhashable\x18\x03 \x01(\bR\bhashable\" \n" +
+	"\aclauses\x18\x02 \x03(\v2\".fhirserver.subscription.v1.ClauseR\aclauses\" \n" +
 	"\x06Clause\x12\x16\n" +
 	"\x06values\x18\x01 \x03(\tR\x06values\"\x80\x02\n" +
 	"\x04Node\x12\x14\n" +
@@ -511,31 +558,33 @@ func file_tree_proto_rawDescGZIP() []byte {
 	return file_tree_proto_rawDescData
 }
 
-var file_tree_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_tree_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_tree_proto_goTypes = []any{
 	(*SubscriptionTree)(nil), // 0: fhirserver.subscription.v1.SubscriptionTree
 	(*Level)(nil),            // 1: fhirserver.subscription.v1.Level
 	(*Predicate)(nil),        // 2: fhirserver.subscription.v1.Predicate
-	(*Clause)(nil),           // 3: fhirserver.subscription.v1.Clause
-	(*Node)(nil),             // 4: fhirserver.subscription.v1.Node
-	(*Subscription)(nil),     // 5: fhirserver.subscription.v1.Subscription
-	(*LevelPredicate)(nil),   // 6: fhirserver.subscription.v1.LevelPredicate
+	(*Term)(nil),             // 3: fhirserver.subscription.v1.Term
+	(*Clause)(nil),           // 4: fhirserver.subscription.v1.Clause
+	(*Node)(nil),             // 5: fhirserver.subscription.v1.Node
+	(*Subscription)(nil),     // 6: fhirserver.subscription.v1.Subscription
+	(*LevelPredicate)(nil),   // 7: fhirserver.subscription.v1.LevelPredicate
 }
 var file_tree_proto_depIdxs = []int32{
-	1, // 0: fhirserver.subscription.v1.SubscriptionTree.levels:type_name -> fhirserver.subscription.v1.Level
-	4, // 1: fhirserver.subscription.v1.SubscriptionTree.root:type_name -> fhirserver.subscription.v1.Node
-	5, // 2: fhirserver.subscription.v1.SubscriptionTree.subscriptions:type_name -> fhirserver.subscription.v1.Subscription
-	3, // 3: fhirserver.subscription.v1.Predicate.clauses:type_name -> fhirserver.subscription.v1.Clause
-	2, // 4: fhirserver.subscription.v1.Node.predicate:type_name -> fhirserver.subscription.v1.Predicate
-	4, // 5: fhirserver.subscription.v1.Node.children:type_name -> fhirserver.subscription.v1.Node
-	4, // 6: fhirserver.subscription.v1.Node.star:type_name -> fhirserver.subscription.v1.Node
-	6, // 7: fhirserver.subscription.v1.Subscription.predicates:type_name -> fhirserver.subscription.v1.LevelPredicate
-	2, // 8: fhirserver.subscription.v1.LevelPredicate.predicate:type_name -> fhirserver.subscription.v1.Predicate
-	9, // [9:9] is the sub-list for method output_type
-	9, // [9:9] is the sub-list for method input_type
-	9, // [9:9] is the sub-list for extension type_name
-	9, // [9:9] is the sub-list for extension extendee
-	0, // [0:9] is the sub-list for field type_name
+	1,  // 0: fhirserver.subscription.v1.SubscriptionTree.levels:type_name -> fhirserver.subscription.v1.Level
+	5,  // 1: fhirserver.subscription.v1.SubscriptionTree.root:type_name -> fhirserver.subscription.v1.Node
+	6,  // 2: fhirserver.subscription.v1.SubscriptionTree.subscriptions:type_name -> fhirserver.subscription.v1.Subscription
+	3,  // 3: fhirserver.subscription.v1.Predicate.terms:type_name -> fhirserver.subscription.v1.Term
+	4,  // 4: fhirserver.subscription.v1.Term.clauses:type_name -> fhirserver.subscription.v1.Clause
+	2,  // 5: fhirserver.subscription.v1.Node.predicate:type_name -> fhirserver.subscription.v1.Predicate
+	5,  // 6: fhirserver.subscription.v1.Node.children:type_name -> fhirserver.subscription.v1.Node
+	5,  // 7: fhirserver.subscription.v1.Node.star:type_name -> fhirserver.subscription.v1.Node
+	7,  // 8: fhirserver.subscription.v1.Subscription.predicates:type_name -> fhirserver.subscription.v1.LevelPredicate
+	2,  // 9: fhirserver.subscription.v1.LevelPredicate.predicate:type_name -> fhirserver.subscription.v1.Predicate
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_tree_proto_init() }
@@ -549,7 +598,7 @@ func file_tree_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_tree_proto_rawDesc), len(file_tree_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
