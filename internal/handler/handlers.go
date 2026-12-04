@@ -1597,6 +1597,16 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		entry["searchParam"] = sps
+		// Bulk Data IG: the patient- and group-level exports are advertised on
+		// their resource; the system-level one under rest.operation.
+		if h.exportEnabled {
+			switch rt {
+			case "Patient":
+				entry["operation"] = []any{map[string]any{"name": "export", "definition": patientExportDefinitionURL}}
+			case "Group":
+				entry["operation"] = []any{map[string]any{"name": "export", "definition": groupExportDefinitionURL}}
+			}
+		}
 		resources = append(resources, entry)
 	}
 
@@ -1615,6 +1625,11 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 	if h.reindexEnabled {
 		operations = append([]any{
 			map[string]any{"name": "reindex", "definition": "https://wso2.github.io/fhir-server/OperationDefinition/reindex.json"},
+		}, operations...)
+	}
+	if h.exportEnabled {
+		operations = append([]any{
+			map[string]any{"name": "export", "definition": exportDefinitionURL},
 		}, operations...)
 	}
 
@@ -1646,6 +1661,9 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			},
 			"operation": operations,
 		}},
+	}
+	if h.exportEnabled {
+		cs["instantiates"] = []string{bulkDataCapabilityURL}
 	}
 	writeFHIR(w, r, http.StatusOK, cs)
 }

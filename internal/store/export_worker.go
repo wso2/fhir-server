@@ -1,0 +1,858 @@
+// Copyright (c) 2026, Choreo Labs LLC. (https://choreolabs.com).
+//
+// Choreo Labs licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package store
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/wso2/fhir-server/internal/compartment"
+	"github.com/wso2/fhir-server/internal/exportstore"
+	"github.com/wso2/fhir-server/internal/tenant"
+)
+
+const (
+	exportLeaseDuration   = 2 * time.Minute
+	exportHeartbeat       = 30 * time.Second
+	exportPollInterval    = time.Second
+	exportCleanupInterval = time.Minute
+	exportSettleTimeout   = 5 * time.Minute
+	exportMaxAttempts     = 5
+	exportRetryBaseDelay  = 2 * time.Second
+	exportRetryMaxDelay   = 30 * time.Second
+	exportPageSize        = 1000
+	exportWriteBuffer     = 1 << 20
+)
+
+// exportExcludedTypes are left out of a system export unless asked for: a
+// Binary can be large and, tied to a patient, must be exported as a
+// DocumentReference instead (Bulk Data IG).
+var exportExcludedTypes = map[string]bool{"Binary": true}
+
+// ExportTuning holds the export worker settings.
+type ExportTuning struct {
+	Workers          int           // concurrent task workers per replica
+	MaxFileResources int           // resources per NDJSON file before starting a new one
+	Retention        time.Duration // how long completed output stays downloadable
+}
+
+func defaultExportTuning() ExportTuning {
+	return ExportTuning{Workers: 2, MaxFileResources: 100_000, Retention: 24 * time.Hour}
+}
+
+// WithExport enables export jobs, writing files to st.
+func WithExport(st exportstore.Storage, tuning ExportTuning) func(*Store) {
+	return func(s *Store) {
+		s.exportStorage = st
+		def := defaultExportTuning()
+		if tuning.Workers <= 0 {
+			tuning.Workers = def.Workers
+		}
+		if tuning.MaxFileResources <= 0 {
+			tuning.MaxFileResources = def.MaxFileResources
+		}
+		if tuning.Retention <= 0 {
+			tuning.Retention = def.Retention
+		}
+		s.exportTuning = tuning
+	}
+}
+
+var (
+	// errExportLeaseLost means the task was taken over, or the job cancelled.
+	errExportLeaseLost = errors.New("export task lease lost")
+	// errExportNotSettled means writes older than the transaction time may
+	// still commit, so planning has to wait.
+	errExportNotSettled = errors.New("export waiting for in-flight writes")
+)
+
+// execer is satisfied by *pgxpool.Pool and pgx.Tx.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+type exportTask struct {
+	id           string
+	jobID        string
+	tenantID     string
+	kind         string
+	resourceType string
+	attempts     int
+	owner        string
+}
+
+// RunExportJobs runs the export task workers and the cleanup loop until ctx is
+// done. Every replica may run it: tasks are leased, so each is worked on by one
+// worker at a time, and a crashed worker's task is taken over when its lease
+// expires.
+func (s *Store) RunExportJobs(ctx context.Context) {
+	var wg sync.WaitGroup
+	for i := 0; i < s.exportTuning.Workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				worked, err := s.runExportTask(ctx)
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("export task failed", "err", err)
+				}
+				if !worked {
+					sleepCtx(ctx, exportPollInterval)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			for {
+				done, err := s.cleanupExportJob(ctx)
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("export cleanup failed", "err", err)
+				}
+				if !done {
+					break
+				}
+			}
+			sleepCtx(ctx, exportCleanupInterval)
+		}
+	}()
+	wg.Wait()
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+// runExportTask claims and runs one task. It reports whether a task was found.
+func (s *Store) runExportTask(ctx context.Context) (bool, error) {
+	task, err := s.claimExportTask(ctx)
+	if err != nil || task == nil {
+		return false, err
+	}
+	ctx = tenant.WithTenant(ctx, task.tenantID)
+	switch task.kind {
+	case "plan":
+		err = s.planExport(ctx, task)
+	case "type":
+		err = s.exportResourceType(ctx, task)
+	default:
+		err = fmt.Errorf("unknown export task kind %q", task.kind)
+	}
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, errExportLeaseLost) {
+		slog.Debug("export task dropped", "task_id", task.id, "job_id", task.jobID, "resource_type", task.resourceType, "reason", err)
+		return true, nil
+	}
+	// Record the outcome even when the worker is shutting down.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if errors.Is(err, errExportNotSettled) {
+		return true, s.releaseExportTask(rctx, task, exportPollInterval, false)
+	}
+	if ctx.Err() != nil {
+		// Shutdown, not a failure of the task: hand it back without counting.
+		return true, s.releaseExportTask(rctx, task, 0, false)
+	}
+	if task.attempts >= exportMaxAttempts {
+		slog.Warn("export job failed", "job_id", task.jobID, "attempts", task.attempts, "err", err)
+		return true, errors.Join(err, s.failExportJob(rctx, task, err))
+	}
+	return true, errors.Join(err, s.releaseExportTask(rctx, task, exportBackoff(task.attempts), true))
+}
+
+func exportBackoff(attempts int) time.Duration {
+	d := exportRetryBaseDelay
+	for i := 1; i < attempts && d < exportRetryMaxDelay; i++ {
+		d *= 2
+	}
+	return min(d, exportRetryMaxDelay)
+}
+
+// claimExportTask leases the next due task: one that is pending, or whose
+// worker's lease ran out.
+//
+// The candidate is picked by an uncorrelated scalar subquery, which Postgres
+// runs once, so the UPDATE leases at most one task. Joining the same subquery
+// in a FROM clause instead lets the planner re-run it per joined row: each run
+// skips the rows this statement already updated and returns the next one, so
+// one claim can lease several tasks while the worker only learns of the first,
+// and the rest sit unworked until their leases expire.
+func (s *Store) claimExportTask(ctx context.Context) (*exportTask, error) {
+	t := &exportTask{owner: uuid.NewString()}
+	rows, err := s.pool.Query(ctx, `UPDATE export_tasks
+		SET status = 'running', owner = $1, attempts = attempts + 1,
+		    lease_until = clock_timestamp() + make_interval(secs => $2)
+		WHERE task_id = (SELECT task_id FROM export_tasks
+		                 WHERE scheduled_at <= clock_timestamp()
+		                   AND (status = 'pending' OR lease_until < clock_timestamp())
+		                 ORDER BY scheduled_at, task_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+		RETURNING task_id::text, job_id::text, tenant_id, kind, resource_type, attempts`,
+		t.owner, exportLeaseDuration.Seconds())
+	if err != nil {
+		return nil, fmt.Errorf("claim export task: %w", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		if n == 0 {
+			if err := rows.Scan(&t.id, &t.jobID, &t.tenantID, &t.kind, &t.resourceType, &t.attempts); err != nil {
+				return nil, fmt.Errorf("claim export task: %w", err)
+			}
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("claim export task: %w", err)
+	}
+	if n > 1 {
+		// Cannot happen with the scalar subquery; if it ever does, the extra
+		// tasks are recovered when their leases expire.
+		slog.Error("export claim leased more than one task", "tasks", n)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	return t, nil
+}
+
+// heartbeat extends the task's lease, failing with errExportLeaseLost when the
+// task was taken over or deleted (the job was cancelled or failed).
+func (s *Store) heartbeat(ctx context.Context, q execer, task *exportTask) error {
+	ct, err := q.Exec(ctx, `UPDATE export_tasks SET lease_until = clock_timestamp() + make_interval(secs => $3)
+		WHERE task_id = $1 AND owner = $2`, task.id, task.owner, exportLeaseDuration.Seconds())
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return fmt.Errorf("%w: task no longer held", errExportLeaseLost)
+	}
+	return nil
+}
+
+// releaseExportTask hands a task back to the queue after delay. countAttempt
+// false undoes the claim's attempt increment (a wait, not a failure).
+func (s *Store) releaseExportTask(ctx context.Context, task *exportTask, delay time.Duration, countAttempt bool) error {
+	undo := 1
+	if countAttempt {
+		undo = 0
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE export_tasks SET status = 'pending', owner = NULL, lease_until = NULL,
+		attempts = attempts - $3, scheduled_at = clock_timestamp() + make_interval(secs => $4)
+		WHERE task_id = $1 AND owner = $2`, task.id, task.owner, undo, delay.Seconds())
+	if err != nil {
+		return fmt.Errorf("release export task: %w", err)
+	}
+	return nil
+}
+
+// failExportJob marks the job failed, drops its remaining tasks, and keeps the
+// files written so far until the retention period ends.
+func (s *Store) failExportJob(ctx context.Context, task *exportTask, cause error) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := setTenantTx(ctx, tx); err != nil {
+		return err
+	}
+	// Only the task's current owner may fail the job: a worker whose lease
+	// expired has been replaced by one that may well be succeeding.
+	ct, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE task_id = $1 AND owner = $2`, task.id, task.owner)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE export_jobs SET status = 'failed', error = $2, ended_at = NOW()
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1 AND status IN ('queued', 'running')`,
+		task.jobID, fmt.Sprintf("export failed after %d attempts: %v", task.attempts, cause)); err != nil {
+		return fmt.Errorf("record export failure: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE job_id = $1`, task.jobID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE export_queue SET cleanup_after = clock_timestamp() + make_interval(secs => $2)
+		WHERE job_id = $1`, task.jobID, s.exportTuning.Retention.Seconds()); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+type exportJobState struct {
+	status          string
+	level           string
+	transactionTime time.Time // FHIR server clock
+	dbKickoffTime   time.Time // database clock, same moment
+	params          exportParams
+}
+
+func (s *Store) loadExportJobState(ctx context.Context, q pgx.Tx, jobID string, lock bool) (exportJobState, error) {
+	var st exportJobState
+	var raw []byte
+	sql := `SELECT status, level, transaction_time, db_kickoff_time, params FROM export_jobs
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`
+	if lock {
+		sql += ` FOR UPDATE`
+	}
+	if err := q.QueryRow(ctx, sql, jobID).Scan(&st.status, &st.level, &st.transactionTime, &st.dbKickoffTime, &raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return st, fmt.Errorf("%w: job not found", errExportLeaseLost)
+		}
+		return st, fmt.Errorf("read export job: %w", err)
+	}
+	if err := json.Unmarshal(raw, &st.params); err != nil {
+		return st, fmt.Errorf("read export params: %w", err)
+	}
+	return st, nil
+}
+
+// planExport turns a queued job into one task per resource type.
+//
+// It first waits until no transaction that began before the job's transaction
+// time is still open. A write stamps last_updated before it commits, so a
+// write still in flight at that time could otherwise commit afterwards with an
+// earlier last_updated: invisible to this export, and skipped by a follow-up
+// export that uses this one's transactionTime as _since. pg_stat_activity is on
+// the database's clock, so it is compared with the kick-off time taken on that
+// clock. Transactions of other database roles are only visible here with
+// pg_read_all_stats.
+func (s *Store) planExport(ctx context.Context, task *exportTask) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := setTenantTx(ctx, tx); err != nil {
+		return err
+	}
+	job, err := s.loadExportJobState(ctx, tx, task.jobID, true)
+	if err != nil {
+		return err
+	}
+	if job.status != ExportQueued {
+		return s.dropTask(ctx, tx, task)
+	}
+
+	var settled bool
+	if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity
+		WHERE datname = current_database() AND pid <> pg_backend_pid()
+		  AND xact_start IS NOT NULL AND xact_start < $1)`, job.dbKickoffTime).Scan(&settled); err != nil {
+		return fmt.Errorf("check in-flight writes: %w", err)
+	}
+	if !settled {
+		if time.Since(job.transactionTime) < exportSettleTimeout {
+			return errExportNotSettled
+		}
+		slog.Warn("export proceeding while transactions older than its transaction time are still open",
+			"job_id", task.jobID, "waited", exportSettleTimeout)
+	}
+
+	types, err := exportResourceTypes(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if job.level != ExportLevelSystem {
+		types = exportCompartmentTypes(types)
+	}
+	if err := s.heartbeat(ctx, tx, task); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE export_jobs SET status = 'running', started_at = NOW()
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`, task.jobID); err != nil {
+		return fmt.Errorf("start export job: %w", err)
+	}
+	if len(job.params.Ignored) > 0 {
+		if err := s.writeIgnoredParamsFile(ctx, tx, task.jobID, job.params.Ignored); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO export_tasks (task_id, job_id, tenant_id, kind, resource_type, status)
+		SELECT gen_random_uuid(), $1, $2, 'type', rt, 'pending' FROM unnest($3::text[]) AS rt`,
+		task.jobID, task.tenantID, types); err != nil {
+		return fmt.Errorf("queue export types: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE task_id = $1`, task.id); err != nil {
+		return err
+	}
+	if len(types) == 0 {
+		if err := s.completeExportJob(ctx, tx, task.jobID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// dropTask removes a task whose job is no longer active.
+func (s *Store) dropTask(ctx context.Context, tx pgx.Tx, task *exportTask) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE task_id = $1 AND owner = $2`, task.id, task.owner); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// exportResourceTypes lists the resource types the tenant has rows for, with
+// a loose index scan over the primary key (one probe per type, not a scan of
+// every resource).
+func exportResourceTypes(ctx context.Context, tx pgx.Tx) ([]string, error) {
+	rows, err := tx.Query(ctx, `WITH RECURSIVE t(rt) AS (
+		  SELECT min(resource_type) FROM resources WHERE tenant_id = current_setting('app.current_tenant', true)
+		  UNION ALL
+		  SELECT (SELECT min(resource_type) FROM resources
+		          WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type > t.rt)
+		  FROM t WHERE t.rt IS NOT NULL)
+		SELECT rt FROM t WHERE rt IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("list export resource types: %w", err)
+	}
+	types, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("list export resource types: %w", err)
+	}
+	out := types[:0]
+	for _, rt := range types {
+		if !exportExcludedTypes[rt] {
+			out = append(out, rt)
+		}
+	}
+	return out, nil
+}
+
+// writeIgnoredParamsFile writes one OperationOutcome warning per parameter the
+// job skipped under lenient handling, as the IG asks.
+func (s *Store) writeIgnoredParamsFile(ctx context.Context, tx pgx.Tx, jobID string, ignored []string) error {
+	fileID := newExportFileID()
+	key := exportstore.Key(tenant.From(ctx), jobID, fileID)
+	w, err := s.exportStorage.Create(ctx, key)
+	if err != nil {
+		return err
+	}
+	var size int64
+	for _, p := range ignored {
+		line, err := json.Marshal(map[string]any{
+			"resourceType": "OperationOutcome",
+			"issue": []any{map[string]any{
+				"severity": "warning", "code": "not-supported",
+				"diagnostics": fmt.Sprintf("parameter %s is not supported and was ignored", p),
+			}},
+		})
+		if err != nil {
+			_ = w.Abort()
+			return err
+		}
+		n, err := w.Write(append(line, '\n'))
+		if err != nil {
+			_ = w.Abort()
+			return err
+		}
+		size += int64(n)
+	}
+	if err := w.Commit(); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO export_files
+		(tenant_id, job_id, file_id, kind, resource_type, storage_key, resource_count, byte_size)
+		VALUES ($1, $2, $3, 'error', 'OperationOutcome', $4, $5, $6)`,
+		tenant.From(ctx), jobID, fileID, key, len(ignored), size)
+	return err
+}
+
+// completeExportJob marks a job whose tasks are all done as completed.
+func (s *Store) completeExportJob(ctx context.Context, tx pgx.Tx, jobID string) error {
+	var expires time.Time
+	if err := tx.QueryRow(ctx, `UPDATE export_jobs SET status = 'completed', ended_at = NOW(),
+		expires_at = NOW() + make_interval(secs => $2)
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1 RETURNING expires_at`,
+		jobID, s.exportTuning.Retention.Seconds()).Scan(&expires); err != nil {
+		return fmt.Errorf("complete export job: %w", err)
+	}
+	_, err := tx.Exec(ctx, `UPDATE export_queue SET cleanup_after = $2 WHERE job_id = $1`, jobID, expires)
+	return err
+}
+
+// exportRow is one resources row read for export.
+type exportRow struct {
+	id          string
+	lastUpdated time.Time
+	deleted     bool
+	json        []byte
+}
+
+// exportResourceType streams every resource of one type, as of the job's
+// transaction time, into NDJSON files of at most MaxFileResources lines. Rows
+// come in fhir_id order; a crash or retry resumes after the last id of the
+// last file recorded for the type.
+func (s *Store) exportResourceType(ctx context.Context, task *exportTask) error {
+	c, err := s.tenantConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Release()
+
+	var status string
+	var txTime time.Time
+	var cursor string
+	scope := exportScope{jobID: task.jobID, resourceType: task.resourceType}
+	err = c.QueryRow(ctx, `SELECT j.status, j.transaction_time, j.level, j.patient_set,
+		  COALESCE((SELECT max(last_id) FROM export_files f WHERE f.tenant_id = j.tenant_id
+		            AND f.job_id = j.job_id AND f.kind = 'output' AND f.resource_type = $2), '')
+		FROM export_jobs j WHERE j.tenant_id = current_setting('app.current_tenant', true) AND j.job_id = $1`,
+		task.jobID, task.resourceType).Scan(&status, &txTime, &scope.level, &scope.patientSet, &cursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: job not found", errExportLeaseLost)
+	}
+	if err != nil {
+		return fmt.Errorf("read export job: %w", err)
+	}
+	if status != ExportRunning {
+		return fmt.Errorf("%w: job is %s", errExportLeaseLost, status)
+	}
+
+	out := &exportFileWriter{s: s, task: task}
+	defer out.abort()
+	lastBeat := time.Now()
+	for {
+		page, err := readExportPage(ctx, c, scope, cursor)
+		if err != nil {
+			return err
+		}
+		lines, err := resolveExportPage(ctx, c, task.resourceType, page, txTime)
+		if err != nil {
+			return err
+		}
+		for i, row := range page {
+			if lines[i] == nil {
+				continue
+			}
+			if err := out.write(ctx, row.id, lines[i]); err != nil {
+				return err
+			}
+		}
+		if len(page) < exportPageSize {
+			break
+		}
+		cursor = page[len(page)-1].id
+		if time.Since(lastBeat) >= exportHeartbeat {
+			if err := s.heartbeat(ctx, s.pool, task); err != nil {
+				return err
+			}
+			lastBeat = time.Now()
+		}
+	}
+	if err := out.flush(ctx); err != nil {
+		return err
+	}
+	return s.finishExportTask(ctx, task)
+}
+
+// exportScope is what one task exports: a resource type of a job, narrowed to
+// the Patient compartment for patient- and group-level jobs.
+type exportScope struct {
+	jobID        string
+	resourceType string
+	level        string
+	patientSet   bool // the job covers the patients in export_job_patients, not all patients
+}
+
+// readExportPage reads the next page of the task's rows after cursor, in
+// fhir_id order.
+//
+// For a patient- or group-level job, a Patient row is exported when it is one
+// of the job's patients (or any patient), and any other row when it references
+// one of them through the type's Patient-compartment parameters, as recorded
+// in sp_reference for its current version. For a patient set, the candidates
+// come from the reference index's target side, so a small group does not scan
+// the whole type.
+func readExportPage(ctx context.Context, q querier, scope exportScope, cursor string) ([]exportRow, error) {
+	sql := `SELECT fhir_id, last_updated, is_deleted, resource_json FROM resources
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 AND fhir_id > $2`
+	args := []any{scope.resourceType, cursor, exportPageSize}
+	if scope.level != ExportLevelSystem {
+		switch {
+		case scope.resourceType == "Patient" && scope.patientSet:
+			sql += ` AND fhir_id IN (SELECT patient_id FROM export_job_patients
+				WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $4)`
+			args = append(args, scope.jobID)
+		case scope.resourceType == "Patient":
+			// Every patient.
+		case scope.patientSet:
+			sql += ` AND fhir_id IN (SELECT s.resource_id FROM sp_reference s
+				JOIN export_job_patients p ON p.tenant_id = s.tenant_id AND p.patient_id = s.target_id
+				WHERE s.tenant_id = current_setting('app.current_tenant', true) AND p.job_id = $4
+				  AND s.target_type = 'Patient' AND s.resource_type = $1 AND s.param_name = ANY($5)
+				  AND s.resource_id > $2)`
+			args = append(args, scope.jobID, compartment.PatientCompartment.ParamsFor(scope.resourceType))
+		default:
+			sql += ` AND EXISTS (SELECT 1 FROM sp_reference s
+				WHERE s.tenant_id = resources.tenant_id AND s.resource_id = resources.fhir_id
+				  AND s.resource_type = resources.resource_type AND s.param_name = ANY($4)
+				  AND s.target_type = 'Patient')`
+			args = append(args, compartment.PatientCompartment.ParamsFor(scope.resourceType))
+		}
+	}
+	rows, err := q.Query(ctx, sql+` ORDER BY fhir_id LIMIT $3`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read %s for export: %w", scope.resourceType, err)
+	}
+	defer rows.Close()
+	page := make([]exportRow, 0, exportPageSize)
+	for rows.Next() {
+		var r exportRow
+		if err := rows.Scan(&r.id, &r.lastUpdated, &r.deleted, &r.json); err != nil {
+			return nil, err
+		}
+		page = append(page, r)
+	}
+	return page, rows.Err()
+}
+
+// resolveExportPage returns the NDJSON line for each row as of txTime, or nil
+// where the resource did not exist then (or was deleted). A row changed after
+// txTime is replaced by its last version at or before txTime from
+// resource_history, so a resource edited during the export is still included
+// in the state the manifest's transactionTime promises. The stored JSON
+// already carries meta.versionId and meta.lastUpdated, so it is written as is.
+func resolveExportPage(ctx context.Context, q querier, resourceType string, page []exportRow, txTime time.Time) ([][]byte, error) {
+	lines := make([][]byte, len(page))
+	var late []string
+	for i, r := range page {
+		switch {
+		case r.lastUpdated.After(txTime):
+			late = append(late, r.id)
+		case !r.deleted:
+			lines[i] = r.json
+		}
+	}
+	if len(late) == 0 {
+		return lines, nil
+	}
+	rows, err := q.Query(ctx, `SELECT DISTINCT ON (fhir_id) fhir_id, operation, resource_json FROM resource_history
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1
+		  AND fhir_id = ANY($2) AND recorded_at <= $3
+		ORDER BY fhir_id, version_id DESC`, resourceType, late, txTime)
+	if err != nil {
+		return nil, fmt.Errorf("read %s history for export: %w", resourceType, err)
+	}
+	defer rows.Close()
+	asOf := make(map[string][]byte, len(late))
+	for rows.Next() {
+		var id, op string
+		var raw []byte
+		if err := rows.Scan(&id, &op, &raw); err != nil {
+			return nil, err
+		}
+		if op != "DELETE" && len(raw) > 0 {
+			asOf[id] = raw
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, r := range page {
+		if r.lastUpdated.After(txTime) {
+			lines[i] = asOf[r.id]
+		}
+	}
+	return lines, nil
+}
+
+// finishExportTask removes a done task and completes the job when it was the
+// last one. The job row lock serializes the last two tasks finishing at once.
+func (s *Store) finishExportTask(ctx context.Context, task *exportTask) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := setTenantTx(ctx, tx); err != nil {
+		return err
+	}
+	ct, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE task_id = $1 AND owner = $2`, task.id, task.owner)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return fmt.Errorf("%w: task no longer held at finish", errExportLeaseLost)
+	}
+	job, err := s.loadExportJobState(ctx, tx, task.jobID, true)
+	if err != nil {
+		return err
+	}
+	if job.status == ExportRunning {
+		var remaining int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM export_tasks WHERE job_id = $1`, task.jobID).Scan(&remaining); err != nil {
+			return err
+		}
+		if remaining == 0 {
+			if err := s.completeExportJob(ctx, tx, task.jobID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// exportFileWriter writes one task's lines into a sequence of files.
+type exportFileWriter struct {
+	s      *Store
+	task   *exportTask
+	w      exportstore.Writer
+	buf    *bufio.Writer
+	fileID string
+	key    string
+	count  int64
+	size   int64
+	lastID string
+}
+
+func (o *exportFileWriter) write(ctx context.Context, id string, line []byte) error {
+	if o.w == nil {
+		// A cancelled job's task is gone: check before creating a file the
+		// cleanup loop may already have run for.
+		if err := o.s.heartbeat(ctx, o.s.pool, o.task); err != nil {
+			return err
+		}
+		o.fileID = newExportFileID()
+		o.key = exportstore.Key(o.task.tenantID, o.task.jobID, o.fileID)
+		w, err := o.s.exportStorage.Create(ctx, o.key)
+		if err != nil {
+			return err
+		}
+		o.w, o.count, o.size = w, 0, 0
+		if o.buf == nil {
+			o.buf = bufio.NewWriterSize(w, exportWriteBuffer)
+		} else {
+			o.buf.Reset(w)
+		}
+	}
+	if _, err := o.buf.Write(line); err != nil {
+		return err
+	}
+	if err := o.buf.WriteByte('\n'); err != nil {
+		return err
+	}
+	o.count++
+	o.size += int64(len(line)) + 1
+	o.lastID = id
+	if o.count >= int64(o.s.exportTuning.MaxFileResources) {
+		return o.flush(ctx)
+	}
+	return nil
+}
+
+// flush commits the open file, if any, and records it with the task's cursor.
+func (o *exportFileWriter) flush(ctx context.Context) error {
+	if o.w == nil {
+		return nil
+	}
+	if err := o.buf.Flush(); err != nil {
+		return err
+	}
+	if err := o.w.Commit(); err != nil {
+		return err
+	}
+	o.w = nil
+	tx, err := o.s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := setTenantTx(ctx, tx); err != nil {
+		return err
+	}
+	// A file committed by a worker that lost its lease is not recorded; it
+	// is never in a manifest, and the job's cleanup removes it.
+	if err := o.s.heartbeat(ctx, tx, o.task); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO export_files
+		(tenant_id, job_id, file_id, kind, resource_type, storage_key, resource_count, byte_size, last_id)
+		VALUES ($1, $2, $3, 'output', $4, $5, $6, $7, $8)`,
+		o.task.tenantID, o.task.jobID, o.fileID, o.task.resourceType, o.key, o.count, o.size, o.lastID); err != nil {
+		return fmt.Errorf("record export file: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE export_jobs SET resources_exported = resources_exported + $2
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`, o.task.jobID, o.count); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (o *exportFileWriter) abort() {
+	if o.w != nil {
+		_ = o.w.Abort() // best effort: the job's cleanup removes leftovers
+		o.w = nil
+	}
+}
+
+func newExportFileID() string {
+	return uuid.NewString()
+}
+
+// cleanupExportJob removes the files and rows of one job past its
+// cleanup_after (expired, failed, or cancelled). It reports whether it found one.
+func (s *Store) cleanupExportJob(ctx context.Context) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var jobID, tenantID string
+	err = tx.QueryRow(ctx, `SELECT job_id::text, tenant_id FROM export_queue
+		WHERE cleanup_after <= clock_timestamp()
+		ORDER BY cleanup_after LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&jobID, &tenantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("claim export cleanup: %w", err)
+	}
+	ctx = tenant.WithTenant(ctx, tenantID)
+	if err := setTenantTx(ctx, tx); err != nil {
+		return true, err
+	}
+	if err := s.exportStorage.DeleteJob(ctx, tenantID, jobID); err != nil {
+		if _, uerr := tx.Exec(ctx, `UPDATE export_queue SET cleanup_after = clock_timestamp() + interval '5 minutes'
+			WHERE job_id = $1`, jobID); uerr != nil {
+			return true, errors.Join(err, uerr)
+		}
+		return true, errors.Join(fmt.Errorf("delete export files of job %s: %w", jobID, err), tx.Commit(ctx))
+	}
+	// Cascades to export_queue, export_tasks and export_files.
+	if _, err := tx.Exec(ctx, `DELETE FROM export_jobs
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`, jobID); err != nil {
+		return true, fmt.Errorf("delete export job: %w", err)
+	}
+	return true, tx.Commit(ctx)
+}
