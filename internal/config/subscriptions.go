@@ -257,7 +257,7 @@ func resolveKafka(f fileKafka) (KafkaConfig, error) {
 		return k, err
 	}
 	if k.TLS.Enabled && (k.TLS.CertFile == "") != (k.TLS.KeyFile == "") {
-		return k, fmt.Errorf("Kafka TLS requires both certFile and keyFile (SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE and SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE)")
+		return k, fmt.Errorf("configure both certFile and keyFile for Kafka TLS (SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE and SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE)")
 	}
 
 	k.SASL.Mechanism, err = resolveEnumTunable("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM", "subscriptions.broker.kafka.sasl.mechanism",
@@ -266,7 +266,7 @@ func resolveKafka(f fileKafka) (KafkaConfig, error) {
 		return k, err
 	}
 	if k.SASL.Mechanism != "" && (k.SASL.Username == "" || k.SASL.Password == "") {
-		return k, fmt.Errorf("Kafka SASL requires username and password (SUBSCRIPTIONS_KAFKA_SASL_USERNAME and SUBSCRIPTIONS_KAFKA_SASL_PASSWORD)")
+		return k, fmt.Errorf("configure both username and password for Kafka SASL (SUBSCRIPTIONS_KAFKA_SASL_USERNAME and SUBSCRIPTIONS_KAFKA_SASL_PASSWORD)")
 	}
 	k.MetadataRefresh, err = subscriptionDuration("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "subscriptions.broker.kafka.metadataRefresh", f.MetadataRefresh, time.Minute)
 	if err != nil {
