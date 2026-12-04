@@ -424,3 +424,44 @@ func TestSubscriptionTreeBundleNoDeadlock(t *testing.T) {
 		}
 	}
 }
+
+// TestSubscriptionTreeSingleVsBundleNoDeadlock writes the same Subscription
+// with a single update and a transaction Bundle at the same time. Both paths
+// must lock the Subscription row before the tree rows.
+func TestSubscriptionTreeSingleVsBundleNoDeadlock(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	created, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?code=seed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created["id"].(string)
+	for i := 0; i < 60; i++ {
+		var wg sync.WaitGroup
+		var singleErr, txErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			switch i % 3 {
+			case 0:
+				_, singleErr = s.Update(ctx, "Subscription", id, newSubscription("active", fmt.Sprintf("Observation?code=single-%d", i)), -1)
+			case 1:
+				_, singleErr = s.Patch(ctx, "Subscription", id, map[string]any{"criteria": fmt.Sprintf("Condition?code=single-%d", i)})
+			default:
+				_, singleErr = s.Update(ctx, "Subscription", id, newSubscription("off", "Observation?code=off"), -1)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			body := newSubscription("active", fmt.Sprintf("Observation?code=tx-%d", i))
+			body["id"] = id
+			_, txErr = s.ExecuteBundle(ctx, "transaction", "http://test/fhir/r4",
+				[]store.BundleEntryRequest{{Method: "PUT", URL: "Subscription/" + id, Resource: body}})
+		}()
+		wg.Wait()
+		if singleErr != nil || txErr != nil {
+			t.Fatalf("round %d: single err = %v, tx err = %v", i, singleErr, txErr)
+		}
+	}
+}

@@ -123,13 +123,16 @@ func (s *Store) subscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter
 	return st, nil
 }
 
-// lockBundleSubscriptionTrees locks, in resource type order, every tree the
-// Subscription entries of a transaction Bundle will touch (each entry's new
-// criteria type and its stored active criteria type), before any entry runs.
-// Entries then find their trees already locked, so two Bundles touching the
-// same types in different entry orders cannot deadlock.
+// lockBundleSubscriptionTrees locks, before any entry of a transaction Bundle
+// runs, everything its Subscription entries will lock: first the stored
+// Subscription rows they update or delete (by id), then every tree they touch
+// (each entry's new criteria type and stored active criteria type), each set
+// in sorted order. A single write locks its Subscription row and then its trees,
+// so every path takes Subscription rows before tree rows and none can deadlock
+// another. Locks stay per Subscription row and per tenant and resource type.
 func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter, ops []bundleOp) error {
 	seen := map[string]bool{}
+	var ids []string
 	for _, op := range ops {
 		if op.skip || op.resourceType != subscriptionType {
 			continue
@@ -139,20 +142,39 @@ func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *b
 			seen[criteriaResourceType(criteria)] = true
 		}
 		if op.id != "" && (op.method == "PUT" || op.method == "PATCH" || op.method == "DELETE") {
+			ids = append(ids, op.id)
+		}
+	}
+	if len(seen) == 0 && len(ids) == 0 {
+		return nil
+	}
+	if len(ids) > 0 {
+		sort.Strings(ids)
+		rows, err := tx.Query(ctx,
+			`SELECT resource_json, is_deleted FROM resources
+			 WHERE tenant_id = current_setting('app.current_tenant', true)
+			   AND resource_type = $1 AND fhir_id = ANY($2)
+			 ORDER BY fhir_id FOR UPDATE`,
+			subscriptionType, ids,
+		)
+		if err != nil {
+			return fmt.Errorf("lock subscriptions: %w", err)
+		}
+		for rows.Next() {
 			var raw []byte
-			err := tx.QueryRow(ctx,
-				`SELECT resource_json FROM resources
-				 WHERE tenant_id = current_setting('app.current_tenant', true)
-				   AND resource_type = $1 AND fhir_id = $2 AND is_deleted = FALSE`,
-				subscriptionType, op.id,
-			).Scan(&raw)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("lock subscription trees: %w", err)
+			var deleted bool
+			if err := rows.Scan(&raw, &deleted); err != nil {
+				rows.Close()
+				return fmt.Errorf("lock subscriptions: %w", err)
 			}
 			var body map[string]any
-			if err == nil && json.Unmarshal(raw, &body) == nil {
+			if !deleted && json.Unmarshal(raw, &body) == nil {
 				seen[criteriaType(body)] = true
 			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("lock subscriptions: %w", err)
 		}
 	}
 	types := make([]string, 0, len(seen))
