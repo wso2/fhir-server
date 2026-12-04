@@ -1,0 +1,190 @@
+//go:build integration
+
+// Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package store_test
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"sync"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/wso2/fhir-server/internal/store"
+	"github.com/wso2/fhir-server/internal/subscription"
+	"github.com/wso2/fhir-server/internal/tenant"
+	"github.com/wso2/fhir-server/internal/testutil"
+)
+
+func newSubscription(status, criteria string) map[string]any {
+	return map[string]any{
+		"resourceType": "Subscription",
+		"status":       status,
+		"reason":       "test",
+		"criteria":     criteria,
+		"channel":      map[string]any{"type": "rest-hook", "endpoint": "https://example.org/hook"},
+	}
+}
+
+// treeSubs returns the subscription ids stored in the tree of one tenant and
+// resource type, or nil when there is no row.
+func treeSubs(t *testing.T, pool *pgxpool.Pool, tenantID, resourceType string) []string {
+	t.Helper()
+	var raw []byte
+	err := pool.QueryRow(context.Background(),
+		`SELECT tree FROM subscription_trees WHERE tenant_id = $1 AND resource_type = $2`,
+		tenantID, resourceType).Scan(&raw)
+	if err != nil {
+		return nil
+	}
+	tr, err := subscription.UnmarshalProto(resourceType, raw)
+	if err != nil {
+		t.Fatalf("decode stored tree: %v", err)
+	}
+	ids := make([]string, 0, len(tr.Subs))
+	for id := range tr.Subs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func TestSubscriptionTreeLifecycle(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+
+	created, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?code=http://loinc.org|1975-2&status=final"))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	id := created["id"].(string)
+	if created["status"] != "active" {
+		t.Errorf("status = %v, want active", created["status"])
+	}
+	if got, _ := s.Read(ctx, "Subscription", id); got["status"] != "active" {
+		t.Errorf("stored status = %v, want active", got["status"])
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Observation"); len(got) != 1 || got[0] != id {
+		t.Fatalf("Observation tree = %v, want [%s]", got, id)
+	}
+
+	// Moving the criteria to another resource type moves it between trees.
+	if _, err := s.Update(ctx, "Subscription", id, newSubscription("active", "Condition?clinical-status=active"), -1); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Observation"); len(got) != 0 {
+		t.Errorf("Observation tree after move = %v, want empty", got)
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Condition"); len(got) != 1 {
+		t.Errorf("Condition tree = %v, want [%s]", got, id)
+	}
+
+	// The client turns it off: it leaves the tree and keeps status off.
+	off, err := s.Patch(ctx, "Subscription", id, map[string]any{"status": "off"})
+	if err != nil {
+		t.Fatalf("patch off: %v", err)
+	}
+	if off["status"] != "off" {
+		t.Errorf("status = %v, want off", off["status"])
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Condition"); len(got) != 0 {
+		t.Errorf("Condition tree after off = %v, want empty", got)
+	}
+
+	// Requested again: back in, then deleted: out.
+	if _, err := s.Patch(ctx, "Subscription", id, map[string]any{"status": "requested"}); err != nil {
+		t.Fatalf("patch requested: %v", err)
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Condition"); len(got) != 1 {
+		t.Errorf("Condition tree after re-request = %v", got)
+	}
+	if err := s.Delete(ctx, "Subscription", id); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Condition"); len(got) != 0 {
+		t.Errorf("Condition tree after delete = %v, want empty", got)
+	}
+
+	// An off subscription is stored but never enters a tree.
+	if _, err := s.Create(ctx, "Subscription", newSubscription("off", "Patient?gender=male")); err != nil {
+		t.Fatalf("create off: %v", err)
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Patient"); len(got) != 0 {
+		t.Errorf("Patient tree = %v, want no subscriptions", got)
+	}
+}
+
+func TestSubscriptionTreeRejectsBadCriteria(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	for _, c := range []string{"", "NotAType?x=1", "Observation?no-such-param=1"} {
+		_, err := s.Create(ctx, "Subscription", newSubscription("requested", c))
+		var ce store.SubscriptionCriteriaError
+		if !errors.As(err, &ce) {
+			t.Errorf("criteria %q: err = %v, want SubscriptionCriteriaError", c, err)
+		}
+	}
+}
+
+func TestSubscriptionTreePerTenant(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	for _, tn := range []string{"tenant-a", "tenant-b"} {
+		ctx := tenant.WithTenant(context.Background(), tn)
+		if _, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?status=final")); err != nil {
+			t.Fatalf("create in %s: %v", tn, err)
+		}
+	}
+	if a, b := treeSubs(t, pool, "tenant-a", "Observation"), treeSubs(t, pool, "tenant-b", "Observation"); len(a) != 1 || len(b) != 1 || a[0] == b[0] {
+		t.Fatalf("each tenant should hold its own tree: a=%v b=%v", a, b)
+	}
+}
+
+// TestSubscriptionTreeConcurrentWrites checks the row lock: parallel creates
+// on one tenant and type must all land in the tree.
+func TestSubscriptionTreeConcurrentWrites(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	const n = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			code := []string{"final", "amended", "preliminary", "registered"}[i%4]
+			_, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?status="+code))
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+	if got := treeSubs(t, pool, "tenant-a", "Observation"); len(got) != n {
+		t.Fatalf("tree holds %d subscriptions, want %d", len(got), n)
+	}
+}

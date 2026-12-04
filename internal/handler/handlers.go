@@ -2063,6 +2063,11 @@ func handleError(w http.ResponseWriter, r *http.Request, err error) {
 		operationOutcome(w, http.StatusConflict, "error", "conflict", err.Error())
 		return
 	}
+	var criteria store.SubscriptionCriteriaError
+	if errors.As(err, &criteria) {
+		operationOutcome(w, http.StatusBadRequest, "error", "invalid", err.Error())
+		return
+	}
 	internalError(w, r, err)
 }
 
