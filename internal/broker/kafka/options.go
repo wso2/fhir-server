@@ -68,10 +68,7 @@ func kafkaTLS(cfg config.KafkaTLSConfig) (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read Kafka TLS CA file: %w", err)
 		}
-		roots, err := x509.SystemCertPool()
-		if err != nil {
-			return nil, fmt.Errorf("load system CA certificates for Kafka TLS: %w", err)
-		}
+		roots := x509.NewCertPool()
 		if !roots.AppendCertsFromPEM(cert) {
 			return nil, fmt.Errorf("load Kafka TLS CA file: %q contains no PEM certificates", cfg.CAFile)
 		}

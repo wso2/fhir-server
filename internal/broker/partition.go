@@ -18,8 +18,11 @@ package broker
 
 import "encoding/binary"
 
-// Murmur2Partition returns Kafka's partition for a key and a positive partition count.
+// Murmur2Partition returns Kafka's partition for a key, or -1 when there are no partitions.
 func Murmur2Partition(key []byte, n int32) int32 {
+	if n <= 0 {
+		return -1
+	}
 	const seed, mix uint32 = 0x9747b28c, 0x5bd1e995
 	hash := seed ^ uint32(len(key))
 	for len(key) >= 4 {

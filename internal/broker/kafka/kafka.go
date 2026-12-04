@@ -17,6 +17,7 @@
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -63,11 +64,20 @@ func New(cfg config.KafkaConfig) (*Broker, error) {
 }
 
 func (b *Broker) Publish(ctx context.Context, topic, key string, value []byte, headers map[string]string) error {
-	record := &kgo.Record{Topic: topic, Key: []byte(key), Value: value}
-	for name, value := range headers {
-		record.Headers = append(record.Headers, kgo.RecordHeader{Key: name, Value: []byte(value)})
+	record := &kgo.Record{Topic: topic, Key: []byte(key), Value: bytes.Clone(value)}
+	for name, header := range headers {
+		record.Headers = append(record.Headers, kgo.RecordHeader{Key: name, Value: []byte(header)})
 	}
-	if err := b.producer.ProduceSync(ctx, record).FirstErr(); err != nil {
+	// An idempotent in-flight produce can complete after the caller's deadline.
+	ack := make(chan error, 1)
+	b.producer.Produce(ctx, record, func(_ *kgo.Record, err error) { ack <- err })
+	var err error
+	select {
+	case err = <-ack:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if err != nil {
 		return fmt.Errorf("publish Kafka record to %q: %w", topic, err)
 	}
 	return nil

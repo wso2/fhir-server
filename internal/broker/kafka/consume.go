@@ -23,6 +23,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
@@ -30,11 +32,14 @@ import (
 )
 
 const (
-	pollBatchSize  = 256
-	initialBackoff = 250 * time.Millisecond
-	maxBackoff     = 5 * time.Second
-	revokeTimeout  = 5 * time.Second
+	pollBatchSize = 256
+	revokeTimeout = 5 * time.Second
 )
+
+var stuckPartitions = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "fhir_subscription_kafka_stuck_partitions",
+	Help: "Number of Kafka consumer partitions waiting for a failed handler to succeed.",
+})
 
 type partitionConsumer struct {
 	cancel context.CancelFunc
@@ -103,15 +108,10 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 
 func (c *groupConsumer) dispatch(cl *kgo.Client, fetches kgo.Fetches) error {
 	for _, failure := range fetches.Errors() {
-		var session *kgo.ErrGroupSession
-		if errors.As(failure.Err, &session) && kerr.IsRetriable(session.Err) {
-			slog.Warn("retrying Kafka group session", "err", session)
-			continue
+		if fatalFetchError(failure.Err) {
+			return fmt.Errorf("fetch partition %d: %w", failure.Partition, failure.Err)
 		}
-		if kerr.IsRetriable(failure.Err) {
-			continue
-		}
-		return fmt.Errorf("fetch partition %d: %w", failure.Partition, failure.Err)
+		slog.WarnContext(c.ctx, "Kafka fetch will retry", "topic", failure.Topic, "partition", failure.Partition, "err", failure.Err)
 	}
 
 	// Pausing each dispatched partition bounds its queue while other partitions continue polling.
@@ -123,6 +123,23 @@ func (c *groupConsumer) dispatch(cl *kgo.Client, fetches kgo.Fetches) error {
 		c.partitions[p.Partition].work <- p.Records
 	})
 	return nil
+}
+
+func fatalFetchError(err error) bool {
+	var session *kgo.ErrGroupSession
+	if !errors.As(err, &session) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return true
+	}
+	for _, fatal := range []error{
+		kgo.ErrClientClosed,
+		kerr.GroupAuthorizationFailed, kerr.TopicAuthorizationFailed, kerr.ClusterAuthorizationFailed,
+		kerr.InvalidGroupID, kerr.UnsupportedSaslMechanism, kerr.IllegalSaslState, kerr.SaslAuthenticationFailed,
+	} {
+		if errors.Is(err, fatal) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *groupConsumer) assigned(_ context.Context, cl *kgo.Client, assigned map[string][]int32) {
@@ -195,22 +212,18 @@ func handleRecord(ctx context.Context, h broker.Handler, record *kgo.Record) boo
 			msg.Headers[header.Key] = string(header.Value)
 		}
 	}
-	for delay := initialBackoff; ctx.Err() == nil; delay = min(delay*2, maxBackoff) {
+	stuck := false
+	defer func() {
+		if stuck {
+			stuckPartitions.Dec()
+		}
+	}()
+	return broker.HandleWithRetry(ctx, func(ctx context.Context, msg broker.Message) error {
 		err := h(ctx, msg)
-		if err == nil {
-			return true
+		if err != nil && ctx.Err() == nil && !stuck {
+			stuckPartitions.Inc()
+			stuck = true
 		}
-		if ctx.Err() != nil {
-			return false
-		}
-		slog.WarnContext(ctx, "retrying Kafka record", "topic", msg.Topic, "partition", msg.Partition, "offset", msg.Offset, "err", err)
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return false
-		case <-timer.C:
-		}
-	}
-	return false
+		return err
+	}, msg) == nil
 }

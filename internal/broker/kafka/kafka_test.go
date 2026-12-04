@@ -17,14 +17,28 @@
 package kafka
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl"
 
+	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/config"
 )
 
@@ -66,5 +80,126 @@ func TestKafkaNewRejectsMissingCA(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected missing TLS CA to fail startup")
+	}
+}
+
+func TestKafkaFetchErrors(t *testing.T) {
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
+		if !fatalFetchError(err) || fatalFetchError(&kgo.ErrGroupSession{Err: err}) {
+			t.Errorf("group session and poll cancellation both classified alike: %v", err)
+		}
+	}
+	for _, err := range []error{kerr.UnknownMemberID, kerr.IllegalGeneration, &kgo.ErrDataLoss{}, io.EOF,
+		&net.OpError{Op: "read", Err: io.ErrUnexpectedEOF}, kerr.NotCoordinator} {
+		if fatalFetchError(err) || fatalFetchError(&kgo.ErrGroupSession{Err: err}) {
+			t.Errorf("should continue on %v", err)
+		}
+	}
+	for _, err := range []error{kgo.ErrClientClosed, kerr.SaslAuthenticationFailed,
+		kerr.GroupAuthorizationFailed, kerr.TopicAuthorizationFailed, kerr.ClusterAuthorizationFailed, kerr.InvalidGroupID, kerr.UnsupportedSaslMechanism, kerr.IllegalSaslState} {
+		if !fatalFetchError(err) || !fatalFetchError(&kgo.ErrGroupSession{Err: err}) {
+			t.Errorf("should stop on %v", err)
+		}
+	}
+}
+
+func TestKafkaTLS(t *testing.T) {
+	makePair := func(n int64) (string, string) {
+		t.Helper()
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert := &x509.Certificate{SerialNumber: big.NewInt(n), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		write := func(kind string, der []byte) string {
+			path := filepath.Join(dir, fmt.Sprintf("%d-%s.pem", n, kind))
+			if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+		return write("CERTIFICATE", der), write("PRIVATE KEY", keyDER)
+	}
+	cert, key := makePair(1)
+	_, otherKey := makePair(2)
+	cfg := config.KafkaTLSConfig{CAFile: cert, CertFile: cert, KeyFile: key, InsecureSkipVerify: true}
+	got, err := kafkaTLS(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, err := os.ReadFile(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(certPEM)
+	if !got.RootCAs.Equal(roots) || len(got.Certificates) != 1 || !got.InsecureSkipVerify {
+		t.Fatal("unexpected Kafka trust roots, client identity, or verification mode")
+	}
+	cfg.KeyFile = otherKey
+	if _, err := kafkaTLS(cfg); err == nil {
+		t.Fatal("accepted mismatched client key")
+	}
+	if _, err := kafkaTLS(config.KafkaTLSConfig{CAFile: key}); err == nil {
+		t.Fatal("accepted a CA file without certificates")
+	}
+}
+
+func TestKafkaStuckPartitionGauge(t *testing.T) {
+	read := func() float64 {
+		t.Helper()
+		var metric dto.Metric
+		if err := stuckPartitions.Write(&metric); err != nil {
+			t.Fatal(err)
+		}
+		return metric.GetGauge().GetValue()
+	}
+	before := read()
+	first := true
+	var during float64
+	ok := handleRecord(t.Context(), func(_ context.Context, _ broker.Message) error {
+		if first {
+			first = false
+			return io.ErrUnexpectedEOF
+		}
+		during = read()
+		return nil
+	}, &kgo.Record{})
+	if !ok || during != before+1 || read() != before {
+		t.Fatalf("stuck partitions before/during/after retry = %g/%g/%g", before, during, read())
+	}
+}
+
+func TestKafkaPublishDeadline(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	b, err := New(config.KafkaConfig{Brokers: []string{listener.Addr().String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- b.Publish(ctx, "matching", "key", nil, nil) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("publish: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("publish kept waiting for an acknowledgement after the deadline")
 	}
 }

@@ -44,3 +44,31 @@ func TestMurmur2Partition(t *testing.T) {
 		}
 	}
 }
+
+func TestMurmur2PartitionTails(t *testing.T) {
+	cases := []struct {
+		key   []byte
+		mod6  int32
+		mod13 int32
+		mod31 int32
+	}{
+		{[]byte(""), 3, 11, 13},
+		{[]byte("a"), 4, 5, 28},
+		{[]byte("ab"), 2, 10, 12},
+		{[]byte("abc"), 3, 12, 20},
+		{[]byte("abcd"), 2, 11, 17},
+		{[]byte("abcde"), 1, 12, 13},
+		{[]byte{0x80}, 2, 9, 7},
+		{[]byte{0xff, 0xfe}, 3, 7, 27},
+		{[]byte{0xff, 0xfe, 0xfd}, 2, 11, 23},
+		{[]byte{0x80, 0x81, 0x82, 0x83, 0xff}, 3, 12, 16},
+		{[]byte("ténant/Patient"), 2, 8, 6},
+	}
+	for _, tc := range cases {
+		for n, want := range map[int32]int32{6: tc.mod6, 13: tc.mod13, 31: tc.mod31, 0: -1, -1: -1} {
+			if got := broker.Murmur2Partition(tc.key, n); got != want {
+				t.Errorf("key %x, n %d: got %d, want %d", tc.key, n, got, want)
+			}
+		}
+	}
+}
