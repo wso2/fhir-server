@@ -117,7 +117,12 @@ The `$reindex` definition is published at [`https://wso2.github.io/fhir-server/O
 enabled, the CapabilityStatement also declares
 `"instantiates": ["http://hl7.org/fhir/uv/bulkdata/CapabilityStatement/bulk-data"]`, and the
 `export` operation points to the Bulk Data IG's
-[`OperationDefinition/export`](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/export).
+[`OperationDefinition/export`](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/export). The
+patient- and group-level exports are advertised on their resources, as the IG specifies:
+`rest[0].resource[type=Patient].operation` points to
+[`patient-export`](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/patient-export) and
+`rest[0].resource[type=Group].operation` to
+[`group-export`](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/group-export).
 
 Verify which Implementation Guides loaded successfully:
 

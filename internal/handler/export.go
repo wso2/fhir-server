@@ -37,9 +37,11 @@ import (
 )
 
 const (
-	bulkDataCapabilityURL = "http://hl7.org/fhir/uv/bulkdata/CapabilityStatement/bulk-data"
-	exportDefinitionURL   = "http://hl7.org/fhir/uv/bulkdata/OperationDefinition/export"
-	ndjsonContentType     = "application/fhir+ndjson"
+	bulkDataCapabilityURL      = "http://hl7.org/fhir/uv/bulkdata/CapabilityStatement/bulk-data"
+	exportDefinitionURL        = "http://hl7.org/fhir/uv/bulkdata/OperationDefinition/export"
+	patientExportDefinitionURL = "http://hl7.org/fhir/uv/bulkdata/OperationDefinition/patient-export"
+	groupExportDefinitionURL   = "http://hl7.org/fhir/uv/bulkdata/OperationDefinition/group-export"
+	ndjsonContentType          = "application/fhir+ndjson"
 	// exportRetryAfter is the polling interval suggested to clients, in seconds.
 	exportRetryAfter = "3"
 	// exportBusyRetryAfter is suggested when a tenant already has an export.
@@ -75,6 +77,42 @@ func (h *fhirHandler) exportClient(w http.ResponseWriter, r *http.Request) (stri
 
 // exportKickoff handles GET and POST [base]/$export.
 func (h *fhirHandler) exportKickoff(w http.ResponseWriter, r *http.Request) {
+	h.startExport(w, r, store.ExportOptions{Level: store.ExportLevelSystem}, "/$export")
+}
+
+// exportTypeKickoff handles [base]/{type}/$export, defined for Patient only:
+// the Patient compartment of all patients.
+func (h *fhirHandler) exportTypeKickoff(w http.ResponseWriter, r *http.Request) {
+	rt := chi.URLParam(r, "resourceType")
+	if rt != "Patient" {
+		operationOutcome(w, http.StatusBadRequest, "error", "not-supported",
+			"Operation $export is not supported on "+rt+"; use [base]/$export, Patient/$export, or Group/[id]/$export")
+		return
+	}
+	h.startExport(w, r, store.ExportOptions{Level: store.ExportLevelPatient}, "/Patient/$export")
+}
+
+// exportInstanceKickoff handles [base]/Group/{id}/$export (the Patient
+// compartment of the group's members) and [base]/Patient/{id}/$export (one
+// patient's compartment).
+func (h *fhirHandler) exportInstanceKickoff(w http.ResponseWriter, r *http.Request) {
+	rt, id := chi.URLParam(r, "resourceType"), chi.URLParam(r, "id")
+	switch rt {
+	case "Group":
+		h.startExport(w, r, store.ExportOptions{Level: store.ExportLevelGroup, GroupID: id}, "/Group/"+id+"/$export")
+	case "Patient":
+		h.startExport(w, r, store.ExportOptions{
+			Level: store.ExportLevelPatient, PatientIDs: []string{id}, PatientInstance: true,
+		}, "/Patient/"+id+"/$export")
+	default:
+		operationOutcome(w, http.StatusBadRequest, "error", "not-supported",
+			"Operation $export is not supported on "+rt+"/"+id+"; use Group/[id]/$export or Patient/[id]/$export")
+	}
+}
+
+// startExport validates a kick-off request and records the job. path is the
+// operation path under the base URL, for the manifest's "request".
+func (h *fhirHandler) startExport(w http.ResponseWriter, r *http.Request, opts store.ExportOptions, path string) {
 	client, ok := h.exportClient(w, r)
 	if !ok {
 		return
@@ -91,22 +129,35 @@ func (h *fhirHandler) exportKickoff(w http.ResponseWriter, r *http.Request) {
 		operationOutcome(w, http.StatusBadRequest, "error", "invalid", err.Error())
 		return
 	}
-	ignored, err := checkExportParams(params, preferLenient(r))
+	// The IG defines "patient" for POST at the patient and group levels only;
+	// Patient/[id]/$export already names its patient.
+	allowPatient := r.Method == http.MethodPost && opts.Level != store.ExportLevelSystem && !opts.PatientInstance
+	ignored, patients, err := checkExportParams(params, preferLenient(r), allowPatient)
 	if err != nil {
 		operationOutcome(w, http.StatusBadRequest, "error", "not-supported", err.Error())
 		return
 	}
+	if len(patients) > 0 {
+		opts.PatientIDs = patients
+	}
 
 	base := h.tenantBaseURL(r.Context())
-	request := base + "/$export"
+	request := base + path
 	if r.Method == http.MethodGet && r.URL.RawQuery != "" {
 		request += "?" + r.URL.RawQuery
 	}
-	job, err := h.store.StartExport(r.Context(), store.ExportOptions{RequestURL: request, Ignored: ignored, ClientID: client})
+	opts.RequestURL, opts.Ignored, opts.ClientID = request, ignored, client
+	job, err := h.store.StartExport(r.Context(), opts)
 	if err != nil {
 		if errors.As(err, &store.ExportInProgressError{}) {
 			w.Header().Set("Retry-After", exportBusyRetryAfter)
 			operationOutcome(w, http.StatusTooManyRequests, "error", "too-costly", err.Error())
+			return
+		}
+		// An unknown or non-member patient in the patient parameter.
+		var invalid *store.InvalidParamError
+		if errors.As(err, &invalid) {
+			operationOutcome(w, http.StatusBadRequest, "error", "invalid", invalid.Msg)
 			return
 		}
 		handleError(w, err)
@@ -178,11 +229,11 @@ func (h *fhirHandler) exportParams(r *http.Request) (map[string][]string, error)
 	return params, nil
 }
 
-// checkExportParams validates the kick-off parameters. An unsupported
-// parameter or value is an error unless the client asked for lenient handling,
-// in which case it is ignored and returned so the job can report it.
-func checkExportParams(params map[string][]string, lenient bool) ([]string, error) {
-	var ignored []string
+// checkExportParams validates the kick-off parameters and returns the patient
+// ids of a "patient" parameter (when allowPatient). An unsupported parameter
+// or value is an error unless the client asked for lenient handling, in which
+// case it is ignored and returned so the job can report it.
+func checkExportParams(params map[string][]string, lenient, allowPatient bool) (ignored, patients []string, err error) {
 	names := make([]string, 0, len(params))
 	for name := range params {
 		names = append(names, name)
@@ -196,21 +247,36 @@ func checkExportParams(params map[string][]string, lenient bool) ([]string, erro
 				v = strings.ReplaceAll(v, " ", "+")
 				if !slices.Contains(exportOutputFormats, v) {
 					if !lenient {
-						return nil, fmt.Errorf("_outputFormat %q is not supported; use application/fhir+ndjson", v)
+						return nil, nil, fmt.Errorf("_outputFormat %q is not supported; use application/fhir+ndjson", v)
 					}
 					ignored = append(ignored, "_outputFormat="+v)
 				}
 			}
 		case "_format":
 			// The kick-off response format; the 202 is always FHIR JSON.
+		case "patient":
+			if !allowPatient {
+				if !lenient {
+					return nil, nil, errors.New("the patient parameter is only supported in a POST to Patient/$export or Group/[id]/$export")
+				}
+				ignored = append(ignored, name)
+				continue
+			}
+			for _, v := range params[name] {
+				id, ok := strings.CutPrefix(v, "Patient/")
+				if !ok || id == "" || strings.Contains(id, "/") {
+					return nil, nil, fmt.Errorf("patient %q must be a reference to a Patient (Patient/[id])", v)
+				}
+				patients = append(patients, id)
+			}
 		default:
 			if !lenient {
-				return nil, fmt.Errorf("$export parameter %s is not supported", name)
+				return nil, nil, fmt.Errorf("$export parameter %s is not supported", name)
 			}
 			ignored = append(ignored, name)
 		}
 	}
-	return ignored, nil
+	return ignored, patients, nil
 }
 
 // preferLenient reports whether the request carries Prefer: handling=lenient.

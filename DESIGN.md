@@ -419,9 +419,19 @@ existing external authorization model, without an internal admin role. See the
 
 ### Bulk Data export
 
-`GET|POST [base]/$export` (FHIR Bulk Data Access IG, system level) records a job and returns `202`
-with a status URL; background workers write NDJSON files and the status URL answers `202` until it
-returns the manifest. Off by default (`EXPORT_ENABLED`).
+`GET|POST [base]/$export` (FHIR Bulk Data Access IG, system level), `Patient/$export`,
+`Group/[id]/$export`, and `Patient/[id]/$export` record a job and return `202` with a status URL;
+background workers write NDJSON files and the status URL answers `202` until it returns the
+manifest. Off by default (`EXPORT_ENABLED`).
+
+- **Patient and group levels.** The patients are fixed at kick-off: a Group's current Patient
+  members (not `inactive`, `period` covering now), the POST `patient` list, or the one patient of
+  the instance form, stored in tenant-protected `export_job_patients`; `Patient/$export` without
+  `patient` covers every patient. Each task exports one Patient-compartment type: Patient rows by
+  id, and other rows that reference a covered patient through the type's compartment parameters in
+  `sp_reference`. A patient set is driven from the reference index's target side, so a small group
+  never scans a whole type. `Group` and `List` are left out (they can name other patients), as are
+  referenced resources outside the compartment.
 
 - **Tables.** `export_jobs` (status, `transaction_time`, counts) and `export_files` (one row per
   finished file, with the task's resume cursor) are tenant-protected. `export_queue` (per-job

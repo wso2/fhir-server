@@ -154,3 +154,102 @@ func TestIntegration_ExportHTTPFlow(t *testing.T) {
 		t.Errorf("poll after DELETE: %d %v", gone.StatusCode, body)
 	}
 }
+
+// TestIntegration_ExportGroupAndPatientLevels runs Group/[id]/$export and
+// Patient/[id]/$export end to end, and checks the CapabilityStatement
+// advertises them on their resources.
+func TestIntegration_ExportGroupAndPatientLevels(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	registry := testutil.MustRegistry(t, pool)
+	files, err := exportstore.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(pool, registry, store.WithExport(files, store.ExportTuning{}))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.RunExportJobs(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	var ready atomic.Int32
+	ready.Store(1)
+	const publicBase = "http://test-server"
+	srv := httptest.NewServer(handler.NewRouter(s, pool, registry, publicBase+"/fhir/r4", &ready,
+		handler.Options{DisableBaseValidation: true, ExportEnabled: true}))
+	t.Cleanup(srv.Close)
+
+	create := func(rt string, body map[string]any) string {
+		body["resourceType"] = rt
+		resp := iDo(t, srv, http.MethodPost, "/fhir/r4/"+rt, body)
+		m := iJSON(t, resp)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s: %d %v", rt, resp.StatusCode, m)
+		}
+		return m["id"].(string)
+	}
+	a, b := create("Patient", map[string]any{}), create("Patient", map[string]any{})
+	for _, p := range []string{a, b} {
+		create("Observation", map[string]any{"status": "final", "code": map[string]any{"text": "x"},
+			"subject": map[string]any{"reference": "Patient/" + p}})
+	}
+	group := create("Group", map[string]any{"type": "person", "actual": true,
+		"member": []any{map[string]any{"entity": map[string]any{"reference": "Patient/" + a}}}})
+
+	// export runs one export to completion and returns resource counts by type.
+	export := func(path string) map[string]float64 {
+		kick := iDo(t, srv, http.MethodGet, path, nil, "Prefer", "respond-async")
+		kick.Body.Close()
+		status := strings.TrimPrefix(kick.Header.Get("Content-Location"), publicBase)
+		if kick.StatusCode != http.StatusAccepted || status == "" {
+			t.Fatalf("%s kick-off: %d", path, kick.StatusCode)
+		}
+		for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); {
+			resp := iDo(t, srv, http.MethodGet, status, nil)
+			if resp.StatusCode == http.StatusAccepted {
+				resp.Body.Close()
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+			m := iJSON(t, resp)
+			counts := map[string]float64{}
+			for _, o := range m["output"].([]any) {
+				item := o.(map[string]any)
+				counts[item["type"].(string)] += item["count"].(float64)
+			}
+			del := iDo(t, srv, http.MethodDelete, status, nil)
+			del.Body.Close()
+			return counts
+		}
+		t.Fatalf("%s did not complete", path)
+		return nil
+	}
+
+	if got := export("/fhir/r4/Group/" + group + "/$export"); got["Patient"] != 1 || got["Observation"] != 1 || len(got) != 2 {
+		t.Errorf("Group export counts = %v, want 1 Patient and 1 Observation", got)
+	}
+	if got := export("/fhir/r4/Patient/" + b + "/$export"); got["Patient"] != 1 || got["Observation"] != 1 || len(got) != 2 {
+		t.Errorf("Patient instance export counts = %v, want 1 Patient and 1 Observation", got)
+	}
+	if got := export("/fhir/r4/Patient/$export"); got["Patient"] != 2 || got["Observation"] != 2 || got["Group"] != 0 {
+		t.Errorf("Patient export counts = %v, want 2 Patients, 2 Observations, no Group", got)
+	}
+	if resp := iDo(t, srv, http.MethodGet, "/fhir/r4/Group/missing/$export", nil); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown Group: status %d, want 404", resp.StatusCode)
+	}
+
+	cs := iJSON(t, iDo(t, srv, http.MethodGet, "/fhir/r4/metadata", nil))
+	defs := map[string]string{}
+	for _, r := range cs["rest"].([]any)[0].(map[string]any)["resource"].([]any) {
+		rm := r.(map[string]any)
+		if ops, ok := rm["operation"].([]any); ok {
+			for _, op := range ops {
+				om := op.(map[string]any)
+				if om["name"] == "export" {
+					defs[rm["type"].(string)] = om["definition"].(string)
+				}
+			}
+		}
+	}
+	if !strings.HasSuffix(defs["Patient"], "/patient-export") || !strings.HasSuffix(defs["Group"], "/group-export") {
+		t.Errorf("resource-level export operations = %v", defs)
+	}
+}

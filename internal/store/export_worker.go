@@ -29,6 +29,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/wso2/fhir-server/internal/compartment"
 	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/tenant"
 )
@@ -311,6 +312,7 @@ func (s *Store) failExportJob(ctx context.Context, task *exportTask, cause error
 
 type exportJobState struct {
 	status          string
+	level           string
 	transactionTime time.Time // FHIR server clock
 	dbKickoffTime   time.Time // database clock, same moment
 	params          exportParams
@@ -319,12 +321,12 @@ type exportJobState struct {
 func (s *Store) loadExportJobState(ctx context.Context, q pgx.Tx, jobID string, lock bool) (exportJobState, error) {
 	var st exportJobState
 	var raw []byte
-	sql := `SELECT status, transaction_time, db_kickoff_time, params FROM export_jobs
+	sql := `SELECT status, level, transaction_time, db_kickoff_time, params FROM export_jobs
 		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`
 	if lock {
 		sql += ` FOR UPDATE`
 	}
-	if err := q.QueryRow(ctx, sql, jobID).Scan(&st.status, &st.transactionTime, &st.dbKickoffTime, &raw); err != nil {
+	if err := q.QueryRow(ctx, sql, jobID).Scan(&st.status, &st.level, &st.transactionTime, &st.dbKickoffTime, &raw); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return st, fmt.Errorf("%w: job not found", errExportLeaseLost)
 		}
@@ -380,6 +382,9 @@ func (s *Store) planExport(ctx context.Context, task *exportTask) error {
 	types, err := exportResourceTypes(ctx, tx)
 	if err != nil {
 		return err
+	}
+	if job.level != ExportLevelSystem {
+		types = exportCompartmentTypes(types)
 	}
 	if err := s.heartbeat(ctx, tx, task); err != nil {
 		return err
@@ -518,11 +523,12 @@ func (s *Store) exportResourceType(ctx context.Context, task *exportTask) error 
 	var status string
 	var txTime time.Time
 	var cursor string
-	err = c.QueryRow(ctx, `SELECT j.status, j.transaction_time,
+	scope := exportScope{jobID: task.jobID, resourceType: task.resourceType}
+	err = c.QueryRow(ctx, `SELECT j.status, j.transaction_time, j.level, j.patient_set,
 		  COALESCE((SELECT max(last_id) FROM export_files f WHERE f.tenant_id = j.tenant_id
 		            AND f.job_id = j.job_id AND f.kind = 'output' AND f.resource_type = $2), '')
 		FROM export_jobs j WHERE j.tenant_id = current_setting('app.current_tenant', true) AND j.job_id = $1`,
-		task.jobID, task.resourceType).Scan(&status, &txTime, &cursor)
+		task.jobID, task.resourceType).Scan(&status, &txTime, &scope.level, &scope.patientSet, &cursor)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: job not found", errExportLeaseLost)
 	}
@@ -537,7 +543,7 @@ func (s *Store) exportResourceType(ctx context.Context, task *exportTask) error 
 	defer out.abort()
 	lastBeat := time.Now()
 	for {
-		page, err := readExportPage(ctx, c, task.resourceType, cursor)
+		page, err := readExportPage(ctx, c, scope, cursor)
 		if err != nil {
 			return err
 		}
@@ -570,12 +576,54 @@ func (s *Store) exportResourceType(ctx context.Context, task *exportTask) error 
 	return s.finishExportTask(ctx, task)
 }
 
-func readExportPage(ctx context.Context, q querier, resourceType, cursor string) ([]exportRow, error) {
-	rows, err := q.Query(ctx, `SELECT fhir_id, last_updated, is_deleted, resource_json FROM resources
-		WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 AND fhir_id > $2
-		ORDER BY fhir_id LIMIT $3`, resourceType, cursor, exportPageSize)
+// exportScope is what one task exports: a resource type of a job, narrowed to
+// the Patient compartment for patient- and group-level jobs.
+type exportScope struct {
+	jobID        string
+	resourceType string
+	level        string
+	patientSet   bool // the job covers the patients in export_job_patients, not all patients
+}
+
+// readExportPage reads the next page of the task's rows after cursor, in
+// fhir_id order.
+//
+// For a patient- or group-level job, a Patient row is exported when it is one
+// of the job's patients (or any patient), and any other row when it references
+// one of them through the type's Patient-compartment parameters, as recorded
+// in sp_reference for its current version. For a patient set, the candidates
+// come from the reference index's target side, so a small group does not scan
+// the whole type.
+func readExportPage(ctx context.Context, q querier, scope exportScope, cursor string) ([]exportRow, error) {
+	sql := `SELECT fhir_id, last_updated, is_deleted, resource_json FROM resources
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 AND fhir_id > $2`
+	args := []any{scope.resourceType, cursor, exportPageSize}
+	if scope.level != ExportLevelSystem {
+		switch {
+		case scope.resourceType == "Patient" && scope.patientSet:
+			sql += ` AND fhir_id IN (SELECT patient_id FROM export_job_patients
+				WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $4)`
+			args = append(args, scope.jobID)
+		case scope.resourceType == "Patient":
+			// Every patient.
+		case scope.patientSet:
+			sql += ` AND fhir_id IN (SELECT s.resource_id FROM sp_reference s
+				JOIN export_job_patients p ON p.tenant_id = s.tenant_id AND p.patient_id = s.target_id
+				WHERE s.tenant_id = current_setting('app.current_tenant', true) AND p.job_id = $4
+				  AND s.target_type = 'Patient' AND s.resource_type = $1 AND s.param_name = ANY($5)
+				  AND s.resource_id > $2)`
+			args = append(args, scope.jobID, compartment.PatientCompartment.ParamsFor(scope.resourceType))
+		default:
+			sql += ` AND EXISTS (SELECT 1 FROM sp_reference s
+				WHERE s.tenant_id = resources.tenant_id AND s.resource_id = resources.fhir_id
+				  AND s.resource_type = resources.resource_type AND s.param_name = ANY($4)
+				  AND s.target_type = 'Patient')`
+			args = append(args, compartment.PatientCompartment.ParamsFor(scope.resourceType))
+		}
+	}
+	rows, err := q.Query(ctx, sql+` ORDER BY fhir_id LIMIT $3`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("read %s for export: %w", resourceType, err)
+		return nil, fmt.Errorf("read %s for export: %w", scope.resourceType, err)
 	}
 	defer rows.Close()
 	page := make([]exportRow, 0, exportPageSize)

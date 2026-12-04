@@ -31,12 +31,15 @@ Only the method shown is registered for each path; another method on the same pa
 [OperationDefinition](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/export) ·
 [Bulk Data Access IG](https://hl7.org/fhir/uv/bulkdata/export.html).
 
-Export every resource of a tenant as NDJSON files, asynchronously. A client starts a job, polls its
+Export a tenant's resources as NDJSON files, asynchronously. A client starts a job, polls its
 status URL until the server publishes a manifest of files, then downloads each file.
 
 | Request | Path |
 | --- | --- |
-| Start a job | `GET` or `POST /t/{tenant}/fhir/r4/$export` |
+| Start a job: every resource | `GET` or `POST /t/{tenant}/fhir/r4/$export` |
+| Start a job: all patients' data | `GET` or `POST /t/{tenant}/fhir/r4/Patient/$export` ([definition](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/patient-export)) |
+| Start a job: a group's patients | `GET` or `POST /t/{tenant}/fhir/r4/Group/{id}/$export` ([definition](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/group-export)) |
+| Start a job: one patient's data | `GET` or `POST /t/{tenant}/fhir/r4/Patient/{id}/$export` |
 | Poll its status, or read the manifest | `GET /t/{tenant}/fhir/r4/_operations/export/{jobId}` |
 | Download a file | `GET /t/{tenant}/fhir/r4/_operations/export/{jobId}/files/{fileId}` |
 | Cancel the job, or release its files | `DELETE /t/{tenant}/fhir/r4/_operations/export/{jobId}` |
@@ -65,7 +68,8 @@ the same parameters in a FHIR `Parameters` body.
 | Parameter | Support |
 | --- | --- |
 | `_outputFormat` | `application/fhir+ndjson` (default), `application/ndjson`, or `ndjson` |
-| `_since`, `_type`, `_until`, `_elements`, `_typeFilter`, `patient`, `includeAssociatedData`, `organizeOutputBy`, `allowPartialManifests` | Not supported yet |
+| `patient` | `POST` to `Patient/$export` or `Group/{id}/$export` only, as `valueReference` `Patient/{id}` (repeatable). Restricts the export to those patients. An unknown patient, or one not in the group, returns `400`. |
+| `_since`, `_type`, `_until`, `_elements`, `_typeFilter`, `includeAssociatedData`, `organizeOutputBy`, `allowPartialManifests` | Not supported yet |
 
 An unsupported parameter or value returns `400` with an OperationOutcome. With
 `Prefer: handling=lenient` the server ignores it instead and reports each ignored parameter as a
@@ -104,6 +108,21 @@ limit applies per client rather than per tenant.
   file, as of `transactionTime`. A resource changed or deleted after that time is exported as it
   was at that time, and one created after it is not exported. Deleted resources are left out.
   `Binary` resources are left out.
+- **Patient, group, and patient-instance exports** contain the [Patient
+  compartment](https://hl7.org/fhir/R4/compartmentdefinition-patient.html) of their patients: the
+  Patient resources, plus every resource that references one of them through its compartment
+  parameters (for example `Observation.subject` or `Encounter.subject`).
+  - `Patient/$export` covers every patient; `Patient/{id}/$export` covers one, and returns `404`
+    if it does not exist.
+  - `Group/{id}/$export` covers the group's members at kick-off. A member counts unless it is
+    `inactive` or its `period` has not started or has ended. Only `Patient` members are followed,
+    not other types or nested groups. An unknown group returns `404`.
+  - `Group` and `List` resources are left out, since they can name other patients. So are resources
+    outside the compartment that the data refers to (`Organization`, `Practitioner`, `Medication`, …),
+    which the IG makes optional.
+  - Compartment membership comes from each resource's current references. A resource that was
+    deleted after `transactionTime`, or that pointed to a patient only in an earlier version, is not
+    included.
 - **Files.** Each line is one resource, including `meta.versionId` and `meta.lastUpdated`. A type
   with more than `export.maxFileResources` resources (default 100,000) is split across several
   files. `count` is the number of resources in each file.

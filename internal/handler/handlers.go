@@ -1597,6 +1597,16 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		entry["searchParam"] = sps
+		// Bulk Data IG: the patient- and group-level exports are advertised on
+		// their resource; the system-level one under rest.operation.
+		if h.exportEnabled {
+			switch rt {
+			case "Patient":
+				entry["operation"] = []any{map[string]any{"name": "export", "definition": patientExportDefinitionURL}}
+			case "Group":
+				entry["operation"] = []any{map[string]any{"name": "export", "definition": groupExportDefinitionURL}}
+			}
+		}
 		resources = append(resources, entry)
 	}
 

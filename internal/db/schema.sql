@@ -134,7 +134,13 @@ CREATE INDEX IF NOT EXISTS idx_reindex_queue_scheduled ON reindex_queue (schedul
 CREATE TABLE IF NOT EXISTS export_jobs (
     tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant', true),
     job_id UUID NOT NULL,
-    level TEXT NOT NULL CHECK (level IN ('system')),
+    -- system: every resource. patient / group: the Patient compartment of the
+    -- job's patients — all patients, or the set in export_job_patients when
+    -- patient_set is true (a Group's members, a POST patient list, or one
+    -- patient for Patient/[id]/$export).
+    level TEXT NOT NULL CHECK (level IN ('system', 'patient', 'group')),
+    group_id TEXT NOT NULL DEFAULT '',
+    patient_set BOOLEAN NOT NULL DEFAULT FALSE,
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
     -- The client that started the job, from export.clientIdHeader; '' when
     -- client binding is off. Status, cancel, and file requests must match it.
@@ -158,6 +164,15 @@ CREATE TABLE IF NOT EXISTS export_jobs (
 -- One active export per client of a tenant (per tenant when binding is off).
 CREATE UNIQUE INDEX IF NOT EXISTS idx_export_active_client ON export_jobs (tenant_id, client_id)
     WHERE status IN ('queued', 'running');
+
+-- The patients a patient- or group-level job covers, fixed at kick-off.
+CREATE TABLE IF NOT EXISTS export_job_patients (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant', true),
+    job_id UUID NOT NULL,
+    patient_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, job_id, patient_id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES export_jobs (tenant_id, job_id) ON DELETE CASCADE
+);
 
 -- One row per output file, written when the file is complete, so cleanup and
 -- the manifest never depend on a final report. last_id is the resume cursor
@@ -842,7 +857,7 @@ ALTER TABLE sp_composite_token_quantity SET (autovacuum_vacuum_scale_factor = 0.
 DO $rls$
 DECLARE
     t             text;
-    tenant_tables text[] := ARRAY['resources','resource_history','reindex_jobs','export_jobs','export_files','sp_string','sp_token',
+    tenant_tables text[] := ARRAY['resources','resource_history','reindex_jobs','export_jobs','export_files','export_job_patients','sp_string','sp_token',
                                   'sp_date','sp_number','sp_quantity','sp_uri',
                                   'sp_reference','sp_coords','sp_composite_token_quantity'];
 BEGIN

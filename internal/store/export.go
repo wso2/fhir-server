@@ -39,9 +39,30 @@ const (
 	ExportCancelled = "cancelled"
 )
 
+// Export levels (Bulk Data IG kick-off endpoints).
+const (
+	ExportLevelSystem  = "system"  // [base]/$export
+	ExportLevelPatient = "patient" // [base]/Patient/$export and [base]/Patient/[id]/$export
+	ExportLevelGroup   = "group"   // [base]/Group/[id]/$export
+)
+
 // ExportOptions describes a Bulk Data export request, already validated by the
 // HTTP layer.
 type ExportOptions struct {
+	// Level is ExportLevelSystem (the default), ExportLevelPatient, or
+	// ExportLevelGroup.
+	Level string
+	// GroupID is the Group whose members a group-level job exports.
+	GroupID string
+	// PatientIDs restricts a patient- or group-level job to these patients:
+	// the POST "patient" parameter, or the one patient of Patient/[id]/$export.
+	// Each must exist, and for a group be a current member; otherwise the
+	// kick-off fails. Empty means all patients (patient level) or all members
+	// (group level).
+	PatientIDs []string
+	// PatientInstance marks Patient/[id]/$export: a missing patient is then
+	// NotFoundError rather than InvalidParamError.
+	PatientInstance bool
 	// RequestURL is the kick-off URL, echoed as the manifest's "request".
 	RequestURL string
 	// Ignored lists parameters the client asked for that were skipped under
@@ -95,11 +116,15 @@ func (ExportInProgressError) Error() string {
 // errExportStorage is returned when the store was built without export storage.
 var errExportStorage = errors.New("export storage is not configured")
 
-// StartExport records a new system-level export and queues it. The job's
-// transaction time is fixed here; the worker exports the data as of that time.
+// StartExport records a new export and queues it. The job's transaction time is
+// fixed here; the worker exports the data as of that time. For a patient- or
+// group-level job the patients it covers are resolved and fixed here too.
 func (s *Store) StartExport(ctx context.Context, opts ExportOptions) (ExportJob, error) {
 	if s.exportStorage == nil {
 		return ExportJob{}, errExportStorage
+	}
+	if opts.Level == "" {
+		opts.Level = ExportLevelSystem
 	}
 	params, err := json.Marshal(exportParams{Ignored: opts.Ignored})
 	if err != nil {
@@ -113,20 +138,32 @@ func (s *Store) StartExport(ctx context.Context, opts ExportOptions) (ExportJob,
 	if err := setTenantTx(ctx, tx); err != nil {
 		return ExportJob{}, err
 	}
+	patients, patientSet, err := exportPatients(ctx, tx, opts)
+	if err != nil {
+		return ExportJob{}, err
+	}
 	jobID := uuid.NewString()
 	// The transaction time comes from this server's clock, the clock that
 	// stamps last_updated on every write; the database's clock may differ.
 	job, err := scanExportJob(tx.QueryRow(ctx, `INSERT INTO export_jobs
-		(tenant_id, job_id, level, status, client_id, request_url, params, transaction_time, db_kickoff_time)
-		VALUES ($1, $2, 'system', 'queued', $3, $4, $5, $6, clock_timestamp())
+		(tenant_id, job_id, level, group_id, patient_set, status, client_id, request_url, params,
+		 transaction_time, db_kickoff_time)
+		VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, $8, $9, clock_timestamp())
 		RETURNING `+exportJobColumns,
-		tenant.From(ctx), jobID, opts.ClientID, opts.RequestURL, params, time.Now().UTC()))
+		tenant.From(ctx), jobID, opts.Level, opts.GroupID, patientSet, opts.ClientID, opts.RequestURL, params,
+		time.Now().UTC()))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.ConstraintName == "idx_export_active_client" {
 			return ExportJob{}, ExportInProgressError{}
 		}
 		return ExportJob{}, fmt.Errorf("create export job: %w", err)
+	}
+	if len(patients) > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO export_job_patients (tenant_id, job_id, patient_id)
+			SELECT $1, $2, p FROM unnest($3::text[]) AS p`, tenant.From(ctx), jobID, patients); err != nil {
+			return ExportJob{}, fmt.Errorf("record export patients: %w", err)
+		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO export_queue (job_id, tenant_id) VALUES ($1, $2)`,
 		jobID, tenant.From(ctx)); err != nil {

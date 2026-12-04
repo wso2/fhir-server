@@ -149,11 +149,13 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 				r.Post("/$reindex", h.reindexDisabled)
 				r.Get("/_operations/reindex/{jobId}", h.reindexDisabled)
 			}
-			// Bulk Data $export (system level): kick-off, status/manifest,
-			// cancel, and file download.
+			// Bulk Data $export: system, Patient, Group, and Patient-instance
+			// kick-off, then status/manifest, cancel, and file download.
 			exportKickoff, exportStatus, exportCancel, exportFile := h.exportKickoff, h.exportStatus, h.exportCancel, h.exportFile
+			exportTypeKickoff, exportInstanceKickoff := h.exportTypeKickoff, h.exportInstanceKickoff
 			if !h.exportEnabled {
 				exportKickoff, exportStatus, exportCancel, exportFile = h.exportDisabled, h.exportDisabled, h.exportDisabled, h.exportDisabled
+				exportTypeKickoff, exportInstanceKickoff = h.exportDisabled, h.exportDisabled
 			}
 			r.Get("/$export", exportKickoff)
 			r.Post("/$export", exportKickoff)
@@ -175,6 +177,8 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 				r.Get("/$meta", h.metaType)             // GET /{type}/$meta
 				r.Get("/$everything", h.everythingType) // type-level $everything
 				r.Get("/$lastn", h.lastN)               // GET /Observation/$lastn
+				r.Get("/$export", exportTypeKickoff)    // [base]/Patient/$export
+				r.Post("/$export", exportTypeKickoff)
 				r.Get("/_history", h.typeHistory)
 
 				r.Route("/{id}", func(r chi.Router) {
@@ -190,6 +194,8 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 					r.Post("/$meta-add", h.metaAdd)          // POST /{type}/{id}/$meta-add
 					r.Post("/$meta-delete", h.metaDelete)    // POST /{type}/{id}/$meta-delete
 					r.Get("/$document", h.document)          // GET /Composition/{id}/$document
+					r.Get("/$export", exportInstanceKickoff) // [base]/Group/{id}/$export, [base]/Patient/{id}/$export
+					r.Post("/$export", exportInstanceKickoff)
 
 					// Compartment search: /Patient/{id}/Observation etc.
 					// Determined at runtime by checking if the URL's resourceType

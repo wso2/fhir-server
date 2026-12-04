@@ -46,6 +46,9 @@ func TestExport_DisabledRoutesAre404(t *testing.T) {
 		{http.MethodGet, "/fhir/r4/_operations/export/" + exportJobID},
 		{http.MethodDelete, "/fhir/r4/_operations/export/" + exportJobID},
 		{http.MethodGet, "/fhir/r4/_operations/export/" + exportJobID + "/files/f1"},
+		{http.MethodGet, "/fhir/r4/Patient/$export"},
+		{http.MethodGet, "/fhir/r4/Group/g1/$export"},
+		{http.MethodGet, "/fhir/r4/Patient/p1/$export"},
 	} {
 		if w := do(t, h, req.method, req.path, nil); w.Code != http.StatusNotFound {
 			t.Errorf("%s %s: status = %d, want 404", req.method, req.path, w.Code)
@@ -367,6 +370,109 @@ func TestExport_CapabilityStatement(t *testing.T) {
 		}
 		if enabled != (len(instantiates) == 1 && hasOp) {
 			t.Errorf("enabled=%v: instantiates = %v, export operation = %v", enabled, instantiates, hasOp)
+		}
+	}
+}
+
+// Patient/$export, Group/[id]/$export, and Patient/[id]/$export reach the
+// store with the right level and scope; other types are not supported.
+func TestExportKickoff_Levels(t *testing.T) {
+	var got store.ExportOptions
+	ms := &mockStore{startExportFn: func(_ context.Context, o store.ExportOptions) (store.ExportJob, error) {
+		got = o
+		return store.ExportJob{ID: exportJobID}, nil
+	}}
+	h := exportRouter(ms)
+	for _, tc := range []struct {
+		path string
+		want store.ExportOptions
+	}{
+		{"/fhir/r4/Patient/$export", store.ExportOptions{Level: store.ExportLevelPatient,
+			RequestURL: "http://localhost:9090/fhir/r4/Patient/$export"}},
+		{"/fhir/r4/Group/g1/$export", store.ExportOptions{Level: store.ExportLevelGroup, GroupID: "g1",
+			RequestURL: "http://localhost:9090/fhir/r4/Group/g1/$export"}},
+		{"/fhir/r4/Patient/p1/$export", store.ExportOptions{Level: store.ExportLevelPatient, PatientIDs: []string{"p1"},
+			PatientInstance: true, RequestURL: "http://localhost:9090/fhir/r4/Patient/p1/$export"}},
+		{"/t/acme/fhir/r4/Group/g1/$export", store.ExportOptions{Level: store.ExportLevelGroup, GroupID: "g1",
+			RequestURL: "http://localhost:9090/t/acme/fhir/r4/Group/g1/$export"}},
+	} {
+		got = store.ExportOptions{}
+		w := do(t, h, http.MethodGet, tc.path, nil)
+		if w.Code != http.StatusAccepted {
+			t.Errorf("GET %s: status = %d, want 202: %s", tc.path, w.Code, w.Body.String())
+			continue
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("GET %s: options = %+v, want %+v", tc.path, got, tc.want)
+		}
+	}
+	for _, path := range []string{"/fhir/r4/Observation/$export", "/fhir/r4/Observation/o1/$export"} {
+		w := do(t, h, http.MethodGet, path, nil)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("GET %s: status = %d, want 400", path, w.Code)
+		}
+		if body := decodeJSON(t, w); body["resourceType"] != "OperationOutcome" {
+			t.Errorf("GET %s: body is not an OperationOutcome", path)
+		}
+	}
+}
+
+// The patient parameter is accepted only in a POST to Patient/$export or
+// Group/[id]/$export, and must reference Patients.
+func TestExportKickoff_PatientParameter(t *testing.T) {
+	var got store.ExportOptions
+	ms := &mockStore{startExportFn: func(_ context.Context, o store.ExportOptions) (store.ExportJob, error) {
+		got = o
+		return store.ExportJob{ID: exportJobID}, nil
+	}}
+	h := exportRouter(ms)
+	params := func(refs ...string) map[string]any {
+		var ps []any
+		for _, ref := range refs {
+			ps = append(ps, map[string]any{"name": "patient", "valueReference": map[string]any{"reference": ref}})
+		}
+		return map[string]any{"resourceType": "Parameters", "parameter": ps}
+	}
+
+	for _, path := range []string{"/fhir/r4/Patient/$export", "/fhir/r4/Group/g1/$export"} {
+		got = store.ExportOptions{}
+		w := do(t, h, http.MethodPost, path, params("Patient/a", "Patient/b"))
+		if w.Code != http.StatusAccepted || !reflect.DeepEqual(got.PatientIDs, []string{"a", "b"}) {
+			t.Errorf("POST %s: status = %d, PatientIDs = %v; want 202 and [a b]", path, w.Code, got.PatientIDs)
+		}
+	}
+	for name, req := range map[string]struct {
+		method, path string
+		body         any
+	}{
+		"GET query":          {http.MethodGet, "/fhir/r4/Patient/$export?patient=Patient/a", nil},
+		"system level":       {http.MethodPost, "/fhir/r4/$export", params("Patient/a")},
+		"patient instance":   {http.MethodPost, "/fhir/r4/Patient/p1/$export", params("Patient/a")},
+		"not a Patient":      {http.MethodPost, "/fhir/r4/Patient/$export", params("Observation/1")},
+		"not a reference":    {http.MethodPost, "/fhir/r4/Patient/$export", params("a")},
+		"absolute or nested": {http.MethodPost, "/fhir/r4/Patient/$export", params("Patient/a/_history/1")},
+	} {
+		if w := do(t, h, req.method, req.path, req.body); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", name, w.Code)
+		}
+	}
+}
+
+// A missing Group or patient is reported as the store says: 404 for an
+// unknown Group or Patient/[id], 400 for a bad patient parameter.
+func TestExportKickoff_StoreErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{store.NotFoundError{ResourceType: "Group", ResourceID: "g1"}, http.StatusNotFound},
+		{&store.InvalidParamError{Msg: "Patient/x is not a member of Group/g1"}, http.StatusBadRequest},
+	} {
+		ms := &mockStore{startExportFn: func(context.Context, store.ExportOptions) (store.ExportJob, error) {
+			return store.ExportJob{}, tc.err
+		}}
+		if w := do(t, exportRouter(ms), http.MethodGet, "/fhir/r4/Group/g1/$export", nil); w.Code != tc.want {
+			t.Errorf("%v: status = %d, want %d", tc.err, w.Code, tc.want)
 		}
 	}
 }
