@@ -163,7 +163,7 @@ subscriptions:
     retry:
       maxRetries: 5                 # SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES
       initialDelay: 1s              # SUBSCRIPTIONS_DELIVERY_RETRY_INITIAL_DELAY
-      multiplier: 2                # SUBSCRIPTIONS_DELIVERY_RETRY_MULTIPLIER
+      multiplier: 2                 # SUBSCRIPTIONS_DELIVERY_RETRY_MULTIPLIER
       maxDelay: 16s                 # SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY
       jitter: 0.2                   # SUBSCRIPTIONS_DELIVERY_RETRY_JITTER
   audit:
