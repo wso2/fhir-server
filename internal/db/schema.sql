@@ -126,6 +126,20 @@ CREATE TABLE IF NOT EXISTS reindex_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_reindex_queue_scheduled ON reindex_queue (scheduled_at, job_id);
 
+-- ─── subscription_trees ──────────────────────────────────────────────────────
+-- One matching tree per tenant and resource type, built from the tenant's active
+-- Subscriptions and stored whole as protobuf (internal/subscription/subscriptionpb).
+-- Subscription writes lock the row (SELECT ... FOR UPDATE) and rewrite it in the
+-- same transaction, so concurrent writes to the same type apply one at a time.
+
+CREATE TABLE IF NOT EXISTS subscription_trees (
+    tenant_id     TEXT         NOT NULL DEFAULT current_setting('app.current_tenant', true),
+    resource_type VARCHAR(100) NOT NULL,
+    tree          BYTEA        NOT NULL,
+    updated_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, resource_type)
+);
+
 -- ─── resource_history ────────────────────────────────────────────────────────
 -- Append-only log of every create, update, and delete. Each row is a full
 -- snapshot of resource_json at that version, enabling vread and audit trails.
@@ -744,7 +758,7 @@ ALTER TABLE sp_composite_token_quantity SET (autovacuum_vacuum_scale_factor = 0.
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 7. Multi-tenancy: Row-Level Security
 -- ═══════════════════════════════════════════════════════════════════════════
--- Every PHI-bearing table (resources, resource_history, sp_*) carries a tenant_id
+-- Every PHI-bearing table (resources, resource_history, subscription_trees, sp_*) carries a tenant_id
 -- column that defaults to the app.current_tenant runtime setting the server applies
 -- per request. Their primary / foreign keys and the resource_history version-
 -- uniqueness all lead with tenant_id, so two tenants may hold resources with the
@@ -762,7 +776,7 @@ ALTER TABLE sp_composite_token_quantity SET (autovacuum_vacuum_scale_factor = 0.
 DO $rls$
 DECLARE
     t             text;
-    tenant_tables text[] := ARRAY['resources','resource_history','reindex_jobs','sp_string','sp_token',
+    tenant_tables text[] := ARRAY['resources','resource_history','reindex_jobs','subscription_trees','sp_string','sp_token',
                                   'sp_date','sp_number','sp_quantity','sp_uri',
                                   'sp_reference','sp_coords','sp_composite_token_quantity'];
 BEGIN

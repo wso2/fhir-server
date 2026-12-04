@@ -1,0 +1,141 @@
+// Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/wso2/fhir-server/internal/subscription"
+)
+
+const subscriptionType = "Subscription"
+
+// SubscriptionCriteriaError is returned when a Subscription asks to be active
+// but its criteria cannot be parsed.
+type SubscriptionCriteriaError struct{ Msg string }
+
+func (e SubscriptionCriteriaError) Error() string { return e.Msg }
+
+// syncSubscriptionTree keeps the tenant's matching trees in line with one
+// Subscription write, inside the write's transaction. oldBody is the stored
+// version (nil on create), newBody the incoming one (nil on delete).
+//
+// A requested or active Subscription is put into the tree of its criteria's
+// resource type and newBody's status is set to active before it is stored
+// (R4 subscription.html: the server activates a subscription it accepts). Any
+// other status (off, error) and deletes take it out of the tree.
+func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, oldBody, newBody map[string]any) error {
+	trees := map[string]*subscription.Tree{}
+	load := func(rt string) (*subscription.Tree, error) {
+		if t, ok := trees[rt]; ok {
+			return t, nil
+		}
+		t, err := lockSubscriptionTree(ctx, tx, rt)
+		if err != nil {
+			return nil, err
+		}
+		trees[rt] = t
+		return t, nil
+	}
+
+	if rt := criteriaType(oldBody); rt != "" {
+		t, err := load(rt)
+		if err != nil {
+			return err
+		}
+		t.Remove(id)
+	}
+
+	if newBody != nil {
+		switch status, _ := newBody["status"].(string); status {
+		case "requested", "active":
+			criteria, _ := newBody["criteria"].(string)
+			c, err := subscription.ParseCriteria(criteria, s.registry)
+			if err != nil {
+				return SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", err)}
+			}
+			t, err := load(c.ResourceType)
+			if err != nil {
+				return err
+			}
+			t.Put(id, c)
+			newBody["status"] = "active"
+		}
+	}
+
+	for rt, t := range trees {
+		if err := saveSubscriptionTree(ctx, tx, rt, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// criteriaType returns the resource type of a stored active Subscription's
+// criteria, or "" when it is not in any tree.
+func criteriaType(body map[string]any) string {
+	if status, _ := body["status"].(string); status != "active" {
+		return ""
+	}
+	criteria, _ := body["criteria"].(string)
+	rt, _, _ := strings.Cut(strings.TrimSpace(criteria), "?")
+	return rt
+}
+
+// lockSubscriptionTree loads the tree for resourceType and holds its row lock
+// until the transaction ends, so concurrent Subscription writes on the same
+// tenant and type apply one after another instead of overwriting each other.
+func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO subscription_trees (resource_type, tree) VALUES ($1, '\x'::bytea) ON CONFLICT DO NOTHING`,
+		resourceType,
+	); err != nil {
+		return nil, fmt.Errorf("lock subscription tree: %w", err)
+	}
+	var raw []byte
+	if err := tx.QueryRow(ctx,
+		`SELECT tree FROM subscription_trees
+		 WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 FOR UPDATE`,
+		resourceType,
+	).Scan(&raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("lock subscription tree: row for %s not visible", resourceType)
+		}
+		return nil, fmt.Errorf("lock subscription tree: %w", err)
+	}
+	return subscription.UnmarshalProto(resourceType, raw)
+}
+
+func saveSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string, t *subscription.Tree) error {
+	raw, err := subscription.MarshalProto(t)
+	if err != nil {
+		return fmt.Errorf("encode subscription tree: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE subscription_trees SET tree = $2, updated_at = NOW()
+		 WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1`,
+		resourceType, raw,
+	); err != nil {
+		return fmt.Errorf("save subscription tree: %w", err)
+	}
+	return nil
+}
