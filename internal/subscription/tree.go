@@ -50,7 +50,7 @@ type Sub struct {
 type Node struct {
 	Level int
 	Pred  *Predicate
-	Eq    map[string]*Node // hashable predicate children, by Predicate.Key
+	Eq    map[string]*Node // hashable predicate children, by Predicate.EqKey
 	Scan  []*Node          // non-hashable predicate children, sorted by key
 	Star  *Node
 	Subs  []string // leaf only, sorted
@@ -106,7 +106,7 @@ func (t *Tree) Order() []Level {
 			if distinct[k] == nil {
 				distinct[k] = map[string]struct{}{}
 			}
-			distinct[k][p.Key()] = struct{}{}
+			distinct[k][p.EqKey(k, s.Types[k])] = struct{}{}
 			types[k] = s.Types[k]
 		}
 	}
@@ -209,8 +209,9 @@ func (t *Tree) insert(n *Node, from int, s *Sub) *Node {
 			return &Node{Level: leaf, Subs: []string{s.ID}}
 		}
 		x := &Node{Level: k}
-		p := s.Preds[t.Levels[k].Key]
-		x.setChild(p, t.insert(nil, k+1, s))
+		level := t.Levels[k]
+		p := s.Preds[level.Key]
+		x.setChild(level, p, t.insert(nil, k+1, s))
 		return x
 	}
 	switch {
@@ -219,8 +220,9 @@ func (t *Tree) insert(n *Node, from int, s *Sub) *Node {
 			n.Subs = insertSorted(n.Subs, s.ID)
 			return n
 		}
-		p := s.Preds[t.Levels[k].Key]
-		n.setChild(p, t.insert(n.child(p), k+1, s))
+		level := t.Levels[k]
+		p := s.Preds[level.Key]
+		n.setChild(level, p, t.insert(n.child(level, p), k+1, s))
 		return n
 	case n.Level < k:
 		// s does not constrain n's level, so it follows the * edge.
@@ -230,8 +232,9 @@ func (t *Tree) insert(n *Node, from int, s *Sub) *Node {
 		// Every subscription below this slot skipped level k (its * chain was
 		// collapsed); s constrains it, so a node for k is spliced in.
 		x := &Node{Level: k, Star: unlabel(n)}
-		p := s.Preds[t.Levels[k].Key]
-		x.setChild(p, t.insert(nil, k+1, s))
+		level := t.Levels[k]
+		p := s.Preds[level.Key]
+		x.setChild(level, p, t.insert(nil, k+1, s))
 		return x
 	}
 }
@@ -251,8 +254,9 @@ func (t *Tree) remove(n *Node, from int, s *Sub) *Node {
 		}
 		return n
 	case n.Level == k:
-		p := s.Preds[t.Levels[k].Key]
-		n.setChild(p, t.remove(n.child(p), k+1, s))
+		level := t.Levels[k]
+		p := s.Preds[level.Key]
+		n.setChild(level, p, t.remove(n.child(level, p), k+1, s))
 	case n.Level < k:
 		n.Star = unlabel(t.remove(n.Star, n.Level+1, s))
 	default:
@@ -264,9 +268,9 @@ func (t *Tree) remove(n *Node, from int, s *Sub) *Node {
 	return n
 }
 
-func (n *Node) child(p Predicate) *Node {
+func (n *Node) child(level Level, p Predicate) *Node {
 	if p.Hashable {
-		return n.Eq[p.Key()]
+		return n.Eq[p.EqKey(level.Key, level.Type)]
 	}
 	key := p.Key()
 	i := sort.Search(len(n.Scan), func(i int) bool { return n.Scan[i].key >= key })
@@ -277,8 +281,11 @@ func (n *Node) child(p Predicate) *Node {
 }
 
 // setChild stores c under p, or removes the child when c is nil.
-func (n *Node) setChild(p Predicate, c *Node) {
+func (n *Node) setChild(level Level, p Predicate, c *Node) {
 	key := p.Key()
+	if p.Hashable {
+		key = p.EqKey(level.Key, level.Type)
+	}
 	if c != nil {
 		pc := p
 		c.Pred = &pc

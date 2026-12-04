@@ -58,6 +58,33 @@ func (p Predicate) Key() string {
 	return strings.Join(terms, "\x1c")
 }
 
+// EqKey returns the canonical Node.Eq map key for a hashable predicate on the
+// given parameter. Token predicates (other than _id) use distinct prefixes per
+// syntactic form (bare code, |code, system|, system|code) so a code containing
+// '|' cannot collide with a system|code predicate.
+func (p Predicate) EqKey(paramName, paramType string) string {
+	if p.Hashable && paramName != "_id" && paramType == "token" &&
+		len(p.Terms) == 1 && len(p.Terms[0].Clauses) == 1 && len(p.Terms[0].Clauses[0]) == 1 {
+		return tokenEqKey(p.Terms[0].Clauses[0][0])
+	}
+	return p.Key()
+}
+
+func tokenEqKey(val string) string {
+	if parts := strings.SplitN(val, "|", 2); len(parts) == 2 {
+		sys, code := parts[0], parts[1]
+		switch {
+		case sys == "":
+			return "\x1ep" + code
+		case code == "":
+			return "\x1es" + sys
+		default:
+			return "\x1eb" + sys + "|" + code
+		}
+	}
+	return "\x1ec" + val
+}
+
 // Criteria is a parsed Subscription.criteria: the resource type it watches and
 // one predicate per level key.
 type Criteria struct {
@@ -125,14 +152,31 @@ func ParseCriteria(criteria string, reg *searchparam.Registry) (Criteria, error)
 			clauses[key] = map[string][][]string{}
 		}
 		for _, v := range vals {
-			ors := splitOr(v)
-			for _, o := range ors {
-				if o == "" {
-					return Criteria{}, &CriteriaError{Msg: fmt.Sprintf("criteria parameter %q has an empty value", rawKey)}
-				}
-			}
 			if mod == "missing" && v != "true" && v != "false" {
 				return Criteria{}, &CriteriaError{Msg: fmt.Sprintf("criteria parameter %q must be true or false", rawKey)}
+			}
+			var ors []string
+			if ptype == "special" || key == "_lastUpdated" {
+				if strings.TrimSpace(v) == "" {
+					return Criteria{}, &CriteriaError{Msg: fmt.Sprintf("criteria parameter %q has an empty value", rawKey)}
+				}
+				ors = []string{v}
+			} else {
+				// Split on every comma (including "\,") to match store/search.go's combinedExists.
+				rawOrs := strings.Split(v, ",")
+				ors = make([]string, len(rawOrs))
+				normRef := ptype == "reference" && !isChainOrHas(key) &&
+					mod != "identifier" && mod != "missing" && mod != "above" && mod != "below"
+				for i, o := range rawOrs {
+					o = strings.TrimSpace(o)
+					if o == "" {
+						return Criteria{}, &CriteriaError{Msg: fmt.Sprintf("criteria parameter %q has an empty value", rawKey)}
+					}
+					if normRef {
+						o = normalizeReferenceValue(o)
+					}
+					ors[i] = o
+				}
 			}
 			sort.Strings(ors)
 			clauses[key][mod] = append(clauses[key][mod], ors)
@@ -152,27 +196,15 @@ func ParseCriteria(criteria string, reg *searchparam.Registry) (Criteria, error)
 	return c, nil
 }
 
-// parseQuery splits a criteria query on '&' and percent-decodes keys and
-// values. Unlike url.ParseQuery it keeps '+' literal, so timezone offsets such as
-// date=ge2020-01-01T00:00:00+10:00 work as written, and it allows ';' in values.
+// parseQuery decodes a criteria query with Go's url.ParseQuery so
+// Subscription.criteria matches the HTTP search endpoint ('+' -> space,
+// %2B -> '+', invalid escapes and bare ';' rejected).
 func parseQuery(query string) (map[string][]string, error) {
-	out := map[string][]string{}
-	for _, part := range strings.Split(query, "&") {
-		if part == "" {
-			continue
-		}
-		k, v, _ := strings.Cut(part, "=")
-		key, err := url.PathUnescape(k)
-		if err != nil {
-			return nil, &CriteriaError{Msg: fmt.Sprintf("criteria query is invalid: %v", err)}
-		}
-		val, err := url.PathUnescape(v)
-		if err != nil {
-			return nil, &CriteriaError{Msg: fmt.Sprintf("criteria query is invalid: %v", err)}
-		}
-		out[key] = append(out[key], val)
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return nil, &CriteriaError{Msg: fmt.Sprintf("criteria query is invalid: %v", err)}
 	}
-	return out, nil
+	return values, nil
 }
 
 // classify returns the level key, param type and modifier for one query key.
@@ -338,26 +370,12 @@ func knownType(reg *searchparam.Registry, rt string) bool {
 	return false
 }
 
-// splitOr splits a search value on unescaped commas (FHIR escapes a literal
-// comma as "\,").
-func splitOr(v string) []string {
-	var out []string
-	var cur strings.Builder
-	for i := 0; i < len(v); i++ {
-		if v[i] == '\\' && i+1 < len(v) {
-			cur.WriteByte(v[i])
-			cur.WriteByte(v[i+1])
-			i++
-			continue
-		}
-		if v[i] == ',' {
-			out = append(out, cur.String())
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(v[i])
+func normalizeReferenceValue(v string) string {
+	typ, id := parseSearchReference(v)
+	if typ != "" {
+		return typ + "/" + id
 	}
-	return append(out, cur.String())
+	return id
 }
 
 func hashableType(t string) bool {

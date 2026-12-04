@@ -85,24 +85,31 @@ func TestParseCriteria(t *testing.T) {
 	if !mustParse(t, reg, "Observation?status=final").Preds["status"].Hashable {
 		t.Errorf("single exact token should be hashable")
 	}
-	if got := mustParse(t, reg, `Patient?name=a\,b`).Preds["name"].Terms[0].Clauses; !reflect.DeepEqual(got, [][]string{{`a\,b`}}) {
-		t.Errorf("escaped comma split: %v", got)
+	// Comma always splits OR values (parity with store/search.go combinedExists).
+	if got := mustParse(t, reg, `Patient?name=a\,b`).Preds["name"].Terms[0].Clauses; !reflect.DeepEqual(got, [][]string{{`a\`, "b"}}) {
+		t.Errorf("comma split: %v", got)
 	}
 	// One param with two modifiers is one compound predicate on one level.
 	mixed := mustParse(t, reg, "Observation?code=a&code:not=b").Preds["code"]
 	if want := []Term{{Clauses: [][]string{{"a"}}}, {Modifier: "not", Clauses: [][]string{{"b"}}}}; !reflect.DeepEqual(mixed.Terms, want) || mixed.Hashable {
 		t.Errorf("code=a&code:not=b = %+v, want terms %+v", mixed, want)
 	}
-	// '+' stays literal, ';' is allowed, %XX is decoded.
-	q := mustParse(t, reg, "Observation?date=ge2020-01-01T00:00:00+10:00&code=a;b&subject=Patient%2F1")
+	// Query decoding matches HTTP url.ParseQuery: '+' is space, %2B is '+', %3B is ';'.
+	q := mustParse(t, reg, "Observation?date=ge2020-01-01T00:00:00%2B10:00&code=a%3Bb&subject=https://example.org/fhir/Patient/1/_history/2&status=%20final%20")
 	if got := q.Preds["date"].Terms[0].Clauses[0][0]; got != "ge2020-01-01T00:00:00+10:00" {
-		t.Errorf("date = %q, want '+' kept", got)
+		t.Errorf("date = %q, want %%2B decoded to '+'", got)
 	}
 	if got := q.Preds["code"].Terms[0].Clauses[0][0]; got != "a;b" {
 		t.Errorf("code = %q, want 'a;b'", got)
 	}
 	if got := q.Preds["subject"].Terms[0].Clauses[0][0]; got != "Patient/1" {
-		t.Errorf("subject = %q, want decoded", got)
+		t.Errorf("subject = %q, want normalized Patient/1", got)
+	}
+	if got := q.Preds["status"].Terms[0].Clauses[0][0]; got != "final" {
+		t.Errorf("status = %q, want trimmed 'final'", got)
+	}
+	if got := mustParse(t, reg, "Patient?name=de+Souza").Preds["name"].Terms[0].Clauses[0][0]; got != "de Souza" {
+		t.Errorf("name = %q, want '+' decoded as space", got)
 	}
 }
 
@@ -123,11 +130,11 @@ func TestParseCriteriaValidModifiersAndChains(t *testing.T) {
 
 func TestParseCriteriaErrors(t *testing.T) {
 	reg := testRegistry()
-	for _, c := range []string{"", "?status=final", "Nope?status=final", "Observation?nope=1", "Observation?code=%zz",
+	for _, c := range []string{"", "?status=final", "Nope?status=final", "Observation?nope=1", "Observation?code=%zz", "Observation?code=a;b",
 		// modifiers R4 does not define for the type
 		"Observation?code:bogus=x", "Observation?code:exact=x", "Observation?date:not=2020", "Patient?name:not=x",
 		// empty values
-		"Observation?code=", "Observation?code=a,,b", "Observation?code:missing=maybe",
+		"Observation?code=", "Observation?code=%20", "Observation?code=a,,b", "Observation?code:missing=maybe",
 		// chains and _has naming params or targets that do not exist
 		"Observation?subject:Patient.foo=x", "Observation?subject:Organization.name=x", "Observation?subject.name=x",
 		"Observation?status.name=x", "Observation?subject:Patient.organization.foo=x",
@@ -170,13 +177,13 @@ func TestCollapse(t *testing.T) {
 	if tr.Levels[tr.Root.Level].Key != "code" {
 		t.Fatalf("root should test code, got %s", tr.Levels[tr.Root.Level].Key)
 	}
-	x := tr.Root.Eq[mustParse(t, reg, "Observation?code=x").Preds["code"].Key()]
+	x := tr.Root.Eq[mustParse(t, reg, "Observation?code=x").Preds["code"].EqKey("code", "token")]
 	if x == nil || tr.Levels[x.Level].Key != "subject" || x.Star == nil || tr.Levels[x.Star.Level].Key != "date" {
 		t.Fatalf("unexpected shape under code=x: %+v", x)
 	}
 	tr.Remove("b")
 	checkInvariants(t, tr)
-	x = tr.Root.Eq[mustParse(t, reg, "Observation?code=x").Preds["code"].Key()]
+	x = tr.Root.Eq[mustParse(t, reg, "Observation?code=x").Preds["code"].EqKey("code", "token")]
 	if x == nil || tr.Levels[x.Level].Key != "date" {
 		t.Fatalf("subject node should be collapsed away after removing b: %+v", x)
 	}
