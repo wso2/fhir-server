@@ -102,7 +102,7 @@ podDisruptionBudget:
 
 # NetworkPolicy is off by default. If enabled, remember the server needs egress
 # to reach its PostgreSQL database (and, if configured, the IG package registry
-# and/or the terminology server) -- add those via extraEgress.
+# and/or the terminology server or subscription broker) -- add those via extraEgress.
 networkPolicy:
   enabled: false
   extraIngress: []
@@ -171,6 +171,8 @@ config:
   # per setting.
   env:
     LOG_LEVEL: info
+    SUBSCRIPTIONS_ENABLED: "false"
+    # SUBSCRIPTIONS_KAFKA_BROKERS: kafka:9092
 
 # -- Additional environment variables as raw {name, value|valueFrom} entries.
 extraEnv: []
