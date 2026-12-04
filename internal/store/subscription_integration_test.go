@@ -199,3 +199,85 @@ func TestSubscriptionTreeConcurrentWrites(t *testing.T) {
 		t.Fatalf("tree holds %d subscriptions, want %d", len(got), n)
 	}
 }
+
+// TestSubscriptionTreeLastRemovalRace removes the only subscription of a type
+// (which deletes the tree row) while another write adds one to that type.
+func TestSubscriptionTreeLastRemovalRace(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	for i := 0; i < 40; i++ {
+		first, err := s.Create(ctx, "Subscription", newSubscription("requested", "Patient?gender=male"))
+		if err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		var wg sync.WaitGroup
+		var delErr, createErr error
+		var created map[string]any
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				delErr = s.Delete(ctx, "Subscription", first["id"].(string))
+			} else {
+				_, delErr = s.Patch(ctx, "Subscription", first["id"].(string), map[string]any{"status": "off"})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			created, createErr = s.Create(ctx, "Subscription", newSubscription("requested", "Patient?gender=female"))
+		}()
+		wg.Wait()
+		if delErr != nil || createErr != nil {
+			t.Fatalf("round %d: remove err = %v, create err = %v", i, delErr, createErr)
+		}
+		if got := treeSubs(t, pool, "tenant-a", "Patient"); len(got) != 1 || got[0] != created["id"] {
+			t.Fatalf("round %d: Patient tree = %v, want only %v", i, got, created["id"])
+		}
+		if err := s.Delete(ctx, "Subscription", created["id"].(string)); err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+	}
+}
+
+// TestSubscriptionTreeCrossMoveNoDeadlock moves two subscriptions between the
+// same two types in opposite directions at the same time.
+func TestSubscriptionTreeCrossMoveNoDeadlock(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	obs := "Observation?status=final"
+	cond := "Condition?clinical-status=active"
+	a, err := s.Create(ctx, "Subscription", newSubscription("requested", obs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Create(ctx, "Subscription", newSubscription("requested", cond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 60; i++ {
+		ca, cb := cond, obs
+		if i%2 == 1 {
+			ca, cb = obs, cond
+		}
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, errs[0] = s.Update(ctx, "Subscription", a["id"].(string), newSubscription("active", ca), -1)
+		}()
+		go func() {
+			defer wg.Done()
+			_, errs[1] = s.Update(ctx, "Subscription", b["id"].(string), newSubscription("active", cb), -1)
+		}()
+		wg.Wait()
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("round %d: %v / %v", i, errs[0], errs[1])
+		}
+	}
+	if o, c := treeSubs(t, pool, "tenant-a", "Observation"), treeSubs(t, pool, "tenant-a", "Condition"); len(o) != 1 || len(c) != 1 {
+		t.Fatalf("trees after moves: Observation=%v Condition=%v", o, c)
+	}
+}
