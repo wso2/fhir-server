@@ -52,6 +52,7 @@ type Config struct {
 	Reindex        ReindexConfig
 	Export         ExportConfig
 	Metrics        MetricsConfig
+	Subscriptions  SubscriptionsConfig
 	TerminologyURL string // base URL of the FHIR terminology server for :in/:not-in (empty = disabled)
 	CreateTables   bool   // create database tables on startup (requires a DB role with DDL privileges; default off)
 
@@ -249,6 +250,7 @@ type FileConfig struct {
 		Retention        string `yaml:"retention"`
 		ClientIDHeader   string `yaml:"clientIdHeader"`
 	} `yaml:"export"`
+	Subscriptions fileSubscriptions `yaml:"subscriptions"`
 }
 
 // Load reads configuration using the env-var-based discovery path. The
@@ -424,6 +426,11 @@ func resolve(fc *FileConfig) (*Config, error) {
 		return nil, err
 	}
 
+	subscriptions, err := resolveSubscriptions(fc.Subscriptions)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
 		DatabaseURL:         dbURL,
 		Port:                serverPort,
@@ -438,6 +445,7 @@ func resolve(fc *FileConfig) (*Config, error) {
 		Reindex:             ReindexConfig{Enabled: reindexEnabled},
 		Export:              export,
 		Metrics:             MetricsConfig{Enabled: metricsEnabled},
+		Subscriptions:       subscriptions,
 		TerminologyURL:      terminologyURL,
 		CreateTables:        createTables,
 		ReadTimeout:         readTimeout,
