@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/testcontainers/testcontainers-go"
 	tckafka "github.com/testcontainers/testcontainers-go/modules/kafka"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -35,7 +36,7 @@ func MustKafka(t *testing.T, partitions int32, topics ...string) []string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	container, err := tckafka.Run(ctx, kafkaImage)
+	container, err := tckafka.Run(ctx, kafkaImage, testcontainers.WithEnv(map[string]string{"KAFKA_AUTO_CREATE_TOPICS_ENABLE": "false"}))
 	if container != nil {
 		t.Cleanup(func() {
 			if err := container.Terminate(context.Background()); err != nil {
@@ -50,6 +51,9 @@ func MustKafka(t *testing.T, partitions int32, topics ...string) []string {
 	brokers, err := container.Brokers(ctx)
 	if err != nil {
 		t.Fatalf("get Kafka brokers: %v", err)
+	}
+	if len(topics) == 0 {
+		return brokers
 	}
 	admin, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 	if err != nil {
