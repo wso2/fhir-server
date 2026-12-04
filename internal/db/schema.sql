@@ -126,6 +126,86 @@ CREATE TABLE IF NOT EXISTS reindex_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_reindex_queue_scheduled ON reindex_queue (scheduled_at, job_id);
 
+-- ─── Bulk Data $export ───────────────────────────────────────────────────────
+-- export_jobs and export_files are tenant-protected (RLS). export_queue and
+-- export_tasks are shared scheduling metadata, as reindex_queue is: they carry
+-- no resource data, so workers can find work across tenants without bypassing
+-- RLS, and set the job's tenant before touching the protected tables.
+CREATE TABLE IF NOT EXISTS export_jobs (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant', true),
+    job_id UUID NOT NULL,
+    level TEXT NOT NULL CHECK (level IN ('system')),
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    -- The client that started the job, from export.clientIdHeader; '' when
+    -- client binding is off. Status, cancel, and file requests must match it.
+    client_id TEXT NOT NULL DEFAULT '',
+    request_url TEXT NOT NULL,
+    params JSONB NOT NULL DEFAULT '{}',
+    -- transaction_time is on the FHIR server's clock, like resources.last_updated
+    -- (stamped by the server, not the database), so the two compare correctly
+    -- even when the hosts' clocks disagree. db_kickoff_time is the same moment
+    -- on the database's clock, for comparing with pg_stat_activity.
+    transaction_time TIMESTAMPTZ NOT NULL,
+    db_kickoff_time TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    resources_exported BIGINT NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ,
+    ended_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ,
+    PRIMARY KEY (tenant_id, job_id)
+);
+-- One active export per client of a tenant (per tenant when binding is off).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_export_active_client ON export_jobs (tenant_id, client_id)
+    WHERE status IN ('queued', 'running');
+
+-- One row per output file, written when the file is complete, so cleanup and
+-- the manifest never depend on a final report. last_id is the resume cursor
+-- of the task that wrote it.
+CREATE TABLE IF NOT EXISTS export_files (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant', true),
+    job_id UUID NOT NULL,
+    file_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('output', 'error')),
+    resource_type TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    resource_count BIGINT NOT NULL,
+    byte_size BIGINT NOT NULL,
+    last_id TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, job_id, file_id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES export_jobs (tenant_id, job_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_export_files_type ON export_files (tenant_id, job_id, resource_type, kind);
+
+-- cleanup_after is set when the job ends (expiry, failure, or cancel); the
+-- cleanup loop removes the job's files and rows once it passes.
+CREATE TABLE IF NOT EXISTS export_queue (
+    job_id UUID PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    cleanup_after TIMESTAMPTZ,
+    FOREIGN KEY (tenant_id, job_id) REFERENCES export_jobs (tenant_id, job_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_export_queue_cleanup ON export_queue (cleanup_after) WHERE cleanup_after IS NOT NULL;
+
+-- Units of work. A worker leases a task (lease_until, owner) instead of holding
+-- a row lock, so no transaction stays open while it streams; an expired lease
+-- lets another worker take the task over.
+CREATE TABLE IF NOT EXISTS export_tasks (
+    task_id UUID PRIMARY KEY,
+    job_id UUID NOT NULL REFERENCES export_queue (job_id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('plan', 'type')),
+    resource_type TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running')),
+    attempts INT NOT NULL DEFAULT 0,
+    scheduled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    lease_until TIMESTAMPTZ,
+    owner UUID
+);
+CREATE INDEX IF NOT EXISTS idx_export_tasks_claim ON export_tasks (scheduled_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_export_tasks_job ON export_tasks (job_id);
+
 -- ─── resource_history ────────────────────────────────────────────────────────
 -- Append-only log of every create, update, and delete. Each row is a full
 -- snapshot of resource_json at that version, enabling vread and audit trails.
@@ -762,7 +842,7 @@ ALTER TABLE sp_composite_token_quantity SET (autovacuum_vacuum_scale_factor = 0.
 DO $rls$
 DECLARE
     t             text;
-    tenant_tables text[] := ARRAY['resources','resource_history','reindex_jobs','sp_string','sp_token',
+    tenant_tables text[] := ARRAY['resources','resource_history','reindex_jobs','export_jobs','export_files','sp_string','sp_token',
                                   'sp_date','sp_number','sp_quantity','sp_uri',
                                   'sp_reference','sp_coords','sp_composite_token_quantity'];
 BEGIN

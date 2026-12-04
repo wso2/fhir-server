@@ -51,6 +51,13 @@ resource data. Grant the runtime role access to the new tables; earlier
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE reindex_jobs, reindex_queue TO fhir_app;
 ```
 
+Likewise, a version with `$export` adds `export_jobs`, `export_files`, `export_queue`, and
+`export_tasks`:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE export_jobs, export_files, export_queue, export_tasks TO fhir_app;
+```
+
 ## Network and identity boundary
 
 The FHIR server handles FHIR resources and tenant-scoped storage. Deploy an API gateway, service mesh, or equivalent enforcement point for:
@@ -122,6 +129,39 @@ once the definitions have settled. A failed batch rolls back, while prior commit
 Job status reports committed resource counts without a total or percentage. Include `reindex_jobs`
 and `reindex_queue` in database backups alongside resource and index tables so restore preserves
 job progress.
+
+## Bulk Data export
+
+Export is off by default. Set `EXPORT_ENABLED=true` to expose the
+[`$export` routes](../api/operations.md#export) and start the export workers; the
+CapabilityStatement advertises the operation, and `instantiates` the Bulk Data CapabilityStatement,
+only when it is enabled. An export returns every resource of a tenant and its files are downloaded
+from this server, so restrict the `$export`, status, and file routes in the external authorization
+layer described in the deployment checklist.
+
+- **Client binding.** By default a job is visible to every client of its tenant that knows its URL.
+  To restrict a job to the client that started it, have the gateway set a header from the
+  validated token (for example the `client_id` or `sub` claim) and name it in
+  `EXPORT_CLIENT_ID_HEADER`, for example `X-Client-Id`. The gateway must also strip any value the
+  caller sends in that header. Every export request must then carry it: a request without it gets
+  `401`, and another client's job, status, or file is not found (`404`). Each client can then run
+  its own export; the one-at-a-time limit applies per client.
+- **Storage.** Files are written under `EXPORT_DIR`. With several replicas, mount the same volume on
+  every replica: any replica may write a file, and any replica may serve its download. Size the
+  volume for the largest export you expect, times the number of tenants exporting within one
+  retention period.
+- **Workers.** Each replica runs `EXPORT_WORKERS` tasks at once (one resource type each), and
+  replicas share the work through PostgreSQL. A task holds no long transaction: it reads in pages
+  and renews a lease, so a replica that stops mid-export has its tasks taken over after two minutes.
+- **Consistency.** Before exporting, a job waits until no database transaction that started before
+  its `transactionTime` is still open (at most five minutes), so a write in flight at that moment is
+  not missed. The check reads `pg_stat_activity`, which shows other roles' transactions only to a
+  role with `pg_read_all_stats`. If other roles write FHIR data, grant it to the runtime role.
+  `transactionTime` is taken from the clock of the replica that receives the kick-off, the same
+  clock family that stamps `meta.lastUpdated` on writes, so keep replica clocks synchronized (NTP).
+- **Retention.** Completed files are deleted after `EXPORT_RETENTION` (default 24 hours), or shortly
+  after a client sends `DELETE` to the status URL. Files of a failed job are kept for the same period
+  for inspection.
 
 ## After bulk loading
 

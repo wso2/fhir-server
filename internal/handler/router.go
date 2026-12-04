@@ -57,6 +57,14 @@ type Options struct {
 	// Controlled by REINDEX_ENABLED; default off. Reindexing should be an
 	// administrator-only operation, so enable it deliberately.
 	ReindexEnabled bool
+	// ExportEnabled exposes the Bulk Data $export routes and advertises the
+	// operation. Controlled by EXPORT_ENABLED; default off. An export returns
+	// every resource of a tenant, so enable it only behind access control.
+	ExportEnabled bool
+	// ExportClientIDHeader names the gateway-set header that identifies the
+	// client; when set, export requests must carry it and jobs are visible only
+	// to the client that started them. Empty scopes jobs by tenant only.
+	ExportClientIDHeader string
 }
 
 // NewRouter constructs the chi router. An optional Options controls validation
@@ -94,6 +102,8 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 		maxBodyBytes:    maxBodyBytes,
 		serverVersion:   version.Current(),
 		reindexEnabled:  opt.ReindexEnabled,
+		exportEnabled:   opt.ExportEnabled,
+		exportClientHdr: opt.ExportClientIDHeader,
 	}
 
 	// Health probes
@@ -139,6 +149,17 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 				r.Post("/$reindex", h.reindexDisabled)
 				r.Get("/_operations/reindex/{jobId}", h.reindexDisabled)
 			}
+			// Bulk Data $export (system level): kick-off, status/manifest,
+			// cancel, and file download.
+			exportKickoff, exportStatus, exportCancel, exportFile := h.exportKickoff, h.exportStatus, h.exportCancel, h.exportFile
+			if !h.exportEnabled {
+				exportKickoff, exportStatus, exportCancel, exportFile = h.exportDisabled, h.exportDisabled, h.exportDisabled, h.exportDisabled
+			}
+			r.Get("/$export", exportKickoff)
+			r.Post("/$export", exportKickoff)
+			r.Get("/_operations/export/{jobId}", exportStatus)
+			r.Delete("/_operations/export/{jobId}", exportCancel)
+			r.Get("/_operations/export/{jobId}/files/{fileId}", exportFile)
 
 			// System-level transaction / batch Bundle (trailing-slash form)
 			r.Post("/", h.bundle)
@@ -243,6 +264,8 @@ type fhirHandler struct {
 	maxBodyBytes    int64          // request body cap in bytes (413 on overflow)
 	serverVersion   string         // server release version for CapabilityStatement.software
 	reindexEnabled  bool           // expose $reindex routes and advertise the operation when true
+	exportEnabled   bool           // expose $export routes and advertise Bulk Data export when true
+	exportClientHdr string         // header identifying the client for export job binding ("" = off)
 }
 
 type dbPinger interface {

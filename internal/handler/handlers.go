@@ -1617,6 +1617,11 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"name": "reindex", "definition": "https://wso2.github.io/fhir-server/OperationDefinition/reindex.json"},
 		}, operations...)
 	}
+	if h.exportEnabled {
+		operations = append([]any{
+			map[string]any{"name": "export", "definition": exportDefinitionURL},
+		}, operations...)
+	}
 
 	cs := map[string]any{
 		"resourceType": "CapabilityStatement",
@@ -1646,6 +1651,9 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			},
 			"operation": operations,
 		}},
+	}
+	if h.exportEnabled {
+		cs["instantiates"] = []string{bulkDataCapabilityURL}
 	}
 	writeFHIR(w, r, http.StatusOK, cs)
 }

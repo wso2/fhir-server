@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 
+	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/store"
 )
 
@@ -27,6 +28,10 @@ import (
 type StoreAPI interface {
 	StartReindex(ctx context.Context, options store.ReindexOptions) (store.ReindexJob, error)
 	GetReindex(ctx context.Context, id string) (store.ReindexJob, error)
+	StartExport(ctx context.Context, options store.ExportOptions) (store.ExportJob, error)
+	GetExport(ctx context.Context, id, clientID string) (store.ExportJob, error)
+	CancelExport(ctx context.Context, id, clientID string) error
+	OpenExportFile(ctx context.Context, jobID, fileID, clientID string) (exportstore.File, error)
 	Read(ctx context.Context, resourceType, resourceID string) (map[string]any, error)
 	GetVersion(ctx context.Context, resourceType, resourceID string, versionID int) (map[string]any, error)
 	Create(ctx context.Context, resourceType string, body map[string]any) (map[string]any, error)
