@@ -55,6 +55,12 @@ lint: ## Run golangci-lint (install: https://golangci-lint.run)
 tidy: ## Tidy go.mod / go.sum
 	go mod tidy
 
+.PHONY: proto
+proto: ## Regenerate protobuf code (needs protoc and protoc-gen-go v1.36.8 on PATH)
+	protoc -I internal/subscription/subscriptionpb \
+		--go_out=internal/subscription/subscriptionpb --go_opt=paths=source_relative \
+		internal/subscription/subscriptionpb/tree.proto
+
 .PHONY: docker
 docker: ## Build the Docker image
 	docker build -t $(DOCKER_IMAGE) .

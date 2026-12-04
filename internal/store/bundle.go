@@ -797,6 +797,8 @@ func storeErrToBundleErr(err error) *BundleError {
 		return &BundleError{HTTPStatus: 422, Code: "processing", Diagnostics: e.Error()}
 	case ReferencedByError:
 		return &BundleError{HTTPStatus: 409, Code: "conflict", Diagnostics: e.Error()}
+	case SubscriptionCriteriaError:
+		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	default:
 		return &BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: err.Error()}
 	}
