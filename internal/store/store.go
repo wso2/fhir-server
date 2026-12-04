@@ -827,7 +827,7 @@ func (s *Store) deleteInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 		return err
 	}
 	// Match _lastUpdated against the live version that the delete event carries.
-	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, deleteVersion, subscription.OpDelete, raw, lastUpdated})
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, deleteVersion, subscription.OpDelete, raw, lastUpdated.UTC()})
 	return nil
 }
 

@@ -31,7 +31,7 @@ const (
 )
 
 // MatchEvent is published to the matching topic after a write commits, keyed
-// by Tenant. For a delete, Resource is the last version before the delete.
+// by Tenant. For deletes, VersionID identifies the tombstone and Resource contains the prior version.
 type MatchEvent struct {
 	Tenant       string          `json:"tenant"`
 	ResourceType string          `json:"resourceType"`

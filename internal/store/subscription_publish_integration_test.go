@@ -22,12 +22,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/broker/kafka"
@@ -54,7 +58,7 @@ func TestSubscriptionPublishKafka(t *testing.T) {
 	t.Cleanup(func() { _ = kafkaBroker.Close() })
 
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool), store.WithSubscriptionPublisher(kafkaBroker, nil, topic, true))
+	s := store.New(pool, testutil.MustRegistry(t, pool), store.WithSubscriptionPublisher(kafkaBroker, topic, true))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ctxA, ctxB := tenant.WithTenant(ctx, tenantA), tenant.WithTenant(ctx, tenantB)
@@ -182,12 +186,32 @@ func TestSubscriptionPublishKafka(t *testing.T) {
 	if versions[tenantA] != 4 || versions[tenantB] != 1 || attempts.Load() < 2 {
 		t.Fatalf("got versions %v and %d delivery attempts for tenant A's first record", versions, attempts.Load())
 	}
-	select {
-	case got := <-received:
-		t.Fatalf("unexpected event from skipped write: %+v", got.event)
-	case err := <-done:
-		t.Fatalf("consumer stopped: %v", err)
-	case <-time.After(300 * time.Millisecond):
+	admin, err := kgo.NewClient(kgo.SeedBrokers(addrs...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	endOffsets := kmsg.NewPtrListOffsetsRequest()
+	offsets := kmsg.NewListOffsetsRequestTopic()
+	offsets.Topic = topic
+	for i := range int32(partitions) {
+		p := kmsg.NewListOffsetsRequestTopicPartition()
+		p.Partition, p.Timestamp = i, -1
+		offsets.Partitions = append(offsets.Partitions, p)
+	}
+	endOffsets.Topics = []kmsg.ListOffsetsRequestTopic{offsets}
+	reply, err := endOffsets.RequestWith(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reply.Topics) != 1 || len(reply.Topics[0].Partitions) != partitions {
+		t.Fatalf("incomplete offsets: %+v", reply.Topics)
+	}
+	for _, p := range reply.Topics[0].Partitions {
+		want := map[int32]int64{firstPartition: 4, secondPartition: 1}[p.Partition]
+		if p.ErrorCode != 0 || p.Offset != want {
+			t.Fatalf("partition %d end offset = %d, want %d (error %d)", p.Partition, p.Offset, want, p.ErrorCode)
+		}
 	}
 	stopConsumer()
 	if err := <-done; !errors.Is(err, context.Canceled) {
@@ -225,21 +249,39 @@ func TestSubscriptionPublishFailureAfterCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	published := 0
+	request, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	var deadline time.Time
 	publisher := subscriptionPublishFunc(func(ctx context.Context, _, _ string, _ []byte, _ map[string]string) error {
+		disconnect()
 		published++
-		if _, err := readStore.Read(ctx, "Patient", "p1"); err != nil {
+		d, ok := ctx.Deadline()
+		if !ok || time.Until(d) > 10*time.Second || ctx.Err() != nil || (published > 1 && deadline != d) {
+			t.Errorf("publish %d has deadline %v after disconnect: %v", published, d, ctx.Err())
+		}
+		deadline = d
+		if _, err := readStore.Read(ctx, "Patient", "p3"); err != nil {
 			t.Errorf("publish ran before committed resource was visible: %v", err)
+		}
+		if published == 1 {
+			return nil
 		}
 		return errors.New("broker unavailable")
 	})
-	s := store.New(pool, registry, store.WithSubscriptionPublisher(publisher, nil, "matching", false))
+	s := store.New(pool, registry, store.WithSubscriptionPublisher(publisher, "matching", false))
 	before := subscriptionPublishFailures(t)
-	subscriptionCreatePatient(t, s, ctx, "p1")
+	if _, err := s.ExecuteBundle(request, "transaction", "", []store.BundleEntryRequest{
+		{Method: "POST", URL: "Patient", Resource: map[string]any{"id": "p1"}},
+		{Method: "POST", URL: "Patient", Resource: map[string]any{"id": "p2"}},
+		{Method: "POST", URL: "Patient", Resource: map[string]any{"id": "p3"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Delete(ctx, "Patient", "p1"); err != nil {
 		t.Fatal(err)
 	}
-	if published != 1 || subscriptionPublishFailures(t) != before+1 {
-		t.Fatalf("post-commit failure was not counted once (publish calls: %d)", published)
+	if published != 2 || subscriptionPublishFailures(t) != before+2 {
+		t.Fatalf("publish calls = %d, failure delta = %v", published, subscriptionPublishFailures(t)-before)
 	}
 }
 
@@ -263,4 +305,40 @@ func subscriptionPublishFailures(t *testing.T) float64 {
 	}
 	t.Fatal("missing subscription publish failure counter")
 	return 0
+}
+
+func TestSubscriptionPublishBundleFiltering(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	var ids []string
+	publisher := subscriptionPublishFunc(func(_ context.Context, _, _ string, body []byte, _ map[string]string) error {
+		var event subscription.MatchEvent
+		if err := json.Unmarshal(body, &event); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, event.Tenant+"/"+event.ResourceType+"/"+event.ID)
+		return nil
+	})
+	s := store.New(pool, testutil.MustRegistry(t, pool), store.WithSubscriptionPublisher(publisher, "matching", false))
+	ctx := tenant.WithTenant(t.Context(), "a")
+	if _, err := s.Create(tenant.WithTenant(t.Context(), "b"), "Subscription", newSubscription("active", "Observation?status=final")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ExecuteBundle(ctx, "transaction", "", []store.BundleEntryRequest{
+		{Method: "POST", URL: "Patient", Resource: map[string]any{"id": "p1"}},
+		{Method: "POST", URL: "Observation", Resource: map[string]any{"id": "obs"}},
+		{Method: "POST", URL: "Subscription", Resource: newSubscription("active", "Patient?active=true")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := s.ExecuteBundle(ctx, "batch", "", []store.BundleEntryRequest{
+		{Method: "POST", URL: "Patient", Resource: map[string]any{"id": "p2"}},
+		{Method: "PATCH", URL: "Patient/missing", Resource: map[string]any{"active": true}},
+		{Method: "POST", URL: "Patient", Resource: map[string]any{"id": "p3"}},
+	})
+	if err != nil || len(batch) != 3 || !strings.HasPrefix(batch[1].Status, "404") {
+		t.Fatalf("unexpected batch: %+v, %v", batch, err)
+	}
+	if !slices.Equal(ids, []string{"a/Patient/p1", "a/Patient/p2", "a/Patient/p3"}) {
+		t.Fatalf("published %v", ids)
+	}
 }
