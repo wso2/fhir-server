@@ -316,6 +316,11 @@ func contains(list []string, v string) bool {
 	return false
 }
 
+// KnownType reports whether the registry has search parameters for rt.
+func KnownType(reg *searchparam.Registry, rt string) bool {
+	return rt != "" && reg != nil && knownType(reg, rt)
+}
+
 func knownType(reg *searchparam.Registry, rt string) bool {
 	for _, t := range reg.ResourceTypes() {
 		if t == rt {

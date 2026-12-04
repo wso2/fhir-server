@@ -38,16 +38,27 @@ type SubscriptionCriteriaError struct{ Msg string }
 
 func (e SubscriptionCriteriaError) Error() string { return e.Msg }
 
+// subTree is a tree this transaction has locked. dirty marks one that must be
+// written back at flush: it changed, or its row was created by this transaction.
+type subTree struct {
+	t     *subscription.Tree
+	dirty bool
+}
+
 // syncSubscriptionTree keeps the tenant's matching trees in line with one
 // Subscription write, inside the write's transaction. oldBody is the stored
-// version (nil on create), newBody the incoming one (nil on delete).
+// version (nil on create), newBody the incoming one (nil on delete). The trees
+// stay locked and cached on w and are written back by flushAndVerify.
 //
 // A requested or active Subscription is put into the tree of its criteria's
 // resource type and newBody's status is set to active before it is stored
 // (R4 subscription.html: the server activates a subscription it accepts). Any
 // other status (off, error) and deletes take it out of the tree.
-func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, oldBody, newBody map[string]any) error {
+func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter, id string, oldBody, newBody map[string]any) error {
 	oldType := criteriaType(oldBody)
+	if !subscription.KnownType(s.registry, oldType) {
+		oldType = "" // no tree can exist for a type the server does not know
+	}
 	var c *subscription.Criteria
 	if newBody != nil {
 		switch status, _ := newBody["status"].(string); status {
@@ -60,13 +71,11 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, 
 			c = &parsed
 		}
 	}
-	if oldType == "" && c == nil {
-		return nil
-	}
 
 	// Lock every tree this write touches in resource type order, so two writes
 	// moving subscriptions between the same types in opposite directions cannot
-	// deadlock.
+	// deadlock. Removal locks (and if needed builds) the tree too, so it waits
+	// for a concurrent lazy build instead of missing it.
 	types := []string{}
 	if oldType != "" {
 		types = append(types, oldType)
@@ -75,35 +84,104 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, id string, 
 		types = append(types, c.ResourceType)
 	}
 	sort.Strings(types)
-	trees := map[string]*subscription.Tree{}
 	for _, rt := range types {
-		var t *subscription.Tree
-		var err error
-		if c != nil && rt == c.ResourceType {
-			t, err = s.lockOrCreateSubscriptionTree(ctx, tx, rt)
-		} else {
-			t, err = lockSubscriptionTree(ctx, tx, rt)
-		}
-		if err != nil {
+		if _, err := s.subscriptionTree(ctx, tx, w, rt); err != nil {
 			return err
-		}
-		if t != nil {
-			trees[rt] = t
 		}
 	}
 
-	if t := trees[oldType]; t != nil {
-		t.Remove(id)
+	if oldType != "" {
+		st := w.subTrees[oldType]
+		if st.t.Remove(id) {
+			st.dirty = true
+		}
 	}
 	if c != nil {
-		trees[c.ResourceType].Put(id, *c)
+		st := w.subTrees[c.ResourceType]
+		st.t.Put(id, *c)
+		st.dirty = true
 		newBody["status"] = "active"
 	}
-	for _, rt := range types {
-		if t := trees[rt]; t != nil {
-			if err := saveSubscriptionTree(ctx, tx, rt, t); err != nil {
-				return err
+	return nil
+}
+
+// subscriptionTree returns the locked tree for resourceType, locking (and if
+// needed building) it on first use in this transaction.
+func (s *Store) subscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter, resourceType string) (*subTree, error) {
+	if st, ok := w.subTrees[resourceType]; ok {
+		return st, nil
+	}
+	t, created, err := s.lockOrCreateSubscriptionTree(ctx, tx, resourceType)
+	if err != nil {
+		return nil, err
+	}
+	if w.subTrees == nil {
+		w.subTrees = map[string]*subTree{}
+	}
+	st := &subTree{t: t, dirty: created}
+	w.subTrees[resourceType] = st
+	return st, nil
+}
+
+// lockBundleSubscriptionTrees locks, in resource type order, every tree the
+// Subscription entries of a transaction Bundle will touch (each entry's new
+// criteria type and its stored active criteria type), before any entry runs.
+// Entries then find their trees already locked, so two Bundles touching the
+// same types in different entry orders cannot deadlock.
+func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter, ops []bundleOp) error {
+	seen := map[string]bool{}
+	for _, op := range ops {
+		if op.skip || op.resourceType != subscriptionType {
+			continue
+		}
+		if op.body != nil {
+			criteria, _ := op.body["criteria"].(string)
+			seen[criteriaResourceType(criteria)] = true
+		}
+		if op.id != "" && (op.method == "PUT" || op.method == "PATCH" || op.method == "DELETE") {
+			var raw []byte
+			err := tx.QueryRow(ctx,
+				`SELECT resource_json FROM resources
+				 WHERE tenant_id = current_setting('app.current_tenant', true)
+				   AND resource_type = $1 AND fhir_id = $2 AND is_deleted = FALSE`,
+				subscriptionType, op.id,
+			).Scan(&raw)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("lock subscription trees: %w", err)
 			}
+			var body map[string]any
+			if err == nil && json.Unmarshal(raw, &body) == nil {
+				seen[criteriaType(body)] = true
+			}
+		}
+	}
+	types := make([]string, 0, len(seen))
+	for rt := range seen {
+		if subscription.KnownType(s.registry, rt) {
+			types = append(types, rt)
+		}
+	}
+	sort.Strings(types)
+	for _, rt := range types {
+		if _, err := s.subscriptionTree(ctx, tx, w, rt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// saveSubscriptionTrees writes back every tree this transaction changed.
+func saveSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter) error {
+	types := make([]string, 0, len(w.subTrees))
+	for rt, st := range w.subTrees {
+		if st.dirty {
+			types = append(types, rt)
+		}
+	}
+	sort.Strings(types)
+	for _, rt := range types {
+		if err := saveSubscriptionTree(ctx, tx, rt, w.subTrees[rt].t); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -142,6 +220,10 @@ func criteriaType(body map[string]any) string {
 		return ""
 	}
 	criteria, _ := body["criteria"].(string)
+	return criteriaResourceType(criteria)
+}
+
+func criteriaResourceType(criteria string) string {
 	rt, _, _ := strings.Cut(strings.TrimSpace(criteria), "?")
 	return rt
 }
@@ -170,7 +252,7 @@ func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (
 // Subscriptions that were active before trees existed. A concurrent write can
 // delete the row between the INSERT finding it and the SELECT locking it (its
 // last subscription left), so the pair is retried.
-func (s *Store) lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
+func (s *Store) lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (t *subscription.Tree, created bool, err error) {
 	for attempt := 0; attempt < 5; attempt++ {
 		var inserted bool
 		err := tx.QueryRow(ctx,
@@ -180,16 +262,17 @@ func (s *Store) lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, res
 		).Scan(&inserted)
 		switch {
 		case err == nil:
-			return s.buildSubscriptionTree(ctx, tx, resourceType)
+			t, err := s.buildSubscriptionTree(ctx, tx, resourceType)
+			return t, true, err
 		case !errors.Is(err, pgx.ErrNoRows):
-			return nil, fmt.Errorf("lock subscription tree: %w", err)
+			return nil, false, fmt.Errorf("lock subscription tree: %w", err)
 		}
 		t, err := lockSubscriptionTree(ctx, tx, resourceType)
 		if err != nil || t != nil {
-			return t, err
+			return t, false, err
 		}
 	}
-	return nil, fmt.Errorf("lock subscription tree: row for %s kept disappearing", resourceType)
+	return nil, false, fmt.Errorf("lock subscription tree: row for %s kept disappearing", resourceType)
 }
 
 // buildSubscriptionTree builds the tree for resourceType from the stored active

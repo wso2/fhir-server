@@ -174,6 +174,9 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 	}
 
 	w := s.newBundleWriter(ctx)
+	if err := s.lockBundleSubscriptionTrees(ctx, tx, w, ops); err != nil {
+		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
+	}
 	results := make([]BundleEntryResult, len(ops))
 	for _, idx := range order {
 		op := ops[idx]

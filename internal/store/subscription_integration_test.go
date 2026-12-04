@@ -21,6 +21,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -305,16 +306,21 @@ func TestSubscriptionTreeBackfill(t *testing.T) {
 	insert("old-bad", "active", "Observation?no-such-param=1")
 	insert("old-long", "active", "X"+strings.Repeat("y", 150)+"?a=b")
 
-	// Turning off or deleting a legacy row with no tree, or with criteria that
-	// no longer parse, must work and must not create a tree row.
+	// Turning off a legacy row whose type the server does not know works and
+	// creates no tree. Deleting one with criteria that no longer parse works;
+	// it locks its type's tree, which builds it from the valid active rows.
 	if _, err := s.Patch(ctx, "Subscription", "old-long", map[string]any{"status": "off"}); err != nil {
 		t.Fatalf("patch legacy long criteria: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM subscription_trees WHERE tenant_id = 'tenant-a'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("off of an unknown-type row created %d tree rows (err %v)", n, err)
 	}
 	if err := s.Delete(ctx, "Subscription", "old-bad"); err != nil {
 		t.Fatalf("delete legacy bad criteria: %v", err)
 	}
-	if treeRowExists(t, pool, "tenant-a", "Observation") {
-		t.Fatalf("removal paths should not create a tree row")
+	if got := treeSubs(t, pool, "tenant-a", "Observation"); strings.Join(got, ",") != "old-1,old-2" {
+		t.Fatalf("Observation tree after delete = %v, want [old-1 old-2]", got)
 	}
 
 	created, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?category=vital-signs"))
@@ -325,5 +331,96 @@ func TestSubscriptionTreeBackfill(t *testing.T) {
 	sort.Strings(want)
 	if got := treeSubs(t, pool, "tenant-a", "Observation"); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("Observation tree = %v, want %v", got, want)
+	}
+}
+
+// TestSubscriptionTreeLazyBuildVsRemoval turns off or deletes a legacy active
+// Subscription while another write lazily builds the same type's tree. The
+// removal must wait for the build and take the Subscription out of it.
+func TestSubscriptionTreeLazyBuildVsRemoval(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	for i := 0; i < 30; i++ {
+		legacy := fmt.Sprintf("legacy-%d", i)
+		body := `{"resourceType":"Subscription","id":"` + legacy + `","status":"active","reason":"old","criteria":"Observation?code=old","channel":{"type":"rest-hook"}}`
+		if _, err := pool.Exec(context.Background(),
+			`INSERT INTO resources (tenant_id, fhir_id, resource_type, resource_json) VALUES ('tenant-a', $1, 'Subscription', $2)`,
+			legacy, body); err != nil {
+			t.Fatalf("insert legacy row: %v", err)
+		}
+		var wg sync.WaitGroup
+		var remErr, createErr error
+		var created map[string]any
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				_, remErr = s.Patch(ctx, "Subscription", legacy, map[string]any{"status": "off"})
+			} else {
+				remErr = s.Delete(ctx, "Subscription", legacy)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			created, createErr = s.Create(ctx, "Subscription", newSubscription("requested", "Observation?code=new"))
+		}()
+		wg.Wait()
+		if remErr != nil || createErr != nil {
+			t.Fatalf("round %d: remove err = %v, create err = %v", i, remErr, createErr)
+		}
+		if got := treeSubs(t, pool, "tenant-a", "Observation"); len(got) != 1 || got[0] != created["id"] {
+			t.Fatalf("round %d: Observation tree = %v, want only %v", i, got, created["id"])
+		}
+		if err := s.Delete(ctx, "Subscription", created["id"].(string)); err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+		if treeRowExists(t, pool, "tenant-a", "Observation") {
+			t.Fatalf("round %d: tree row should be gone after cleanup", i)
+		}
+	}
+}
+
+// TestSubscriptionTreeBundleNoDeadlock runs transaction Bundles whose entries
+// touch the same types in opposite orders at the same time.
+func TestSubscriptionTreeBundleNoDeadlock(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	types := []string{"Observation?status=final", "Condition?clinical-status=active", "Encounter?status=finished"}
+	for _, c := range types {
+		if _, err := s.Create(ctx, "Subscription", newSubscription("requested", c)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundle := func(order []int) []store.BundleEntryRequest {
+		var entries []store.BundleEntryRequest
+		for _, i := range order {
+			entries = append(entries, store.BundleEntryRequest{Method: "POST", URL: "Subscription", Resource: newSubscription("requested", types[i])})
+		}
+		return entries
+	}
+	orders := [][]int{{0, 1, 2}, {2, 1, 0}, {1, 2, 0}, {0, 2, 1}}
+	for round := 0; round < 30; round++ {
+		var wg sync.WaitGroup
+		errs := make([]error, len(orders))
+		for i, o := range orders {
+			wg.Add(1)
+			go func(i int, o []int) {
+				defer wg.Done()
+				_, errs[i] = s.ExecuteBundle(ctx, "transaction", "http://test/fhir/r4", bundle(o))
+			}(i, o)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d bundle %d: %v", round, i, err)
+			}
+		}
+	}
+	for _, rt := range []string{"Observation", "Condition", "Encounter"} {
+		if got := treeSubs(t, pool, "tenant-a", rt); len(got) != 1+30*len(orders) {
+			t.Fatalf("%s tree holds %d, want %d", rt, len(got), 1+30*len(orders))
+		}
 	}
 }
