@@ -21,18 +21,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/wso2/fhir-server/internal/obs"
 	"github.com/wso2/fhir-server/internal/subscription"
-	"github.com/wso2/fhir-server/internal/tenant"
 )
 
-type TreeChecker interface {
-	HasTree(ctx context.Context, tenant, resourceType string) (bool, error)
-}
+// A committed transaction has one budget for all of its broker acknowledgements.
+const matchPublishTimeout = 10 * time.Second
 
 type SubscriptionPublisher interface {
 	Publish(ctx context.Context, topic, key string, value []byte, headers map[string]string) error
@@ -40,7 +40,6 @@ type SubscriptionPublisher interface {
 
 type matchPublisher struct {
 	broker              SubscriptionPublisher
-	checker             TreeChecker
 	topic               string
 	deleteNotifications bool
 }
@@ -54,36 +53,13 @@ type matchWrite struct {
 	lastUpdated  time.Time
 }
 
-func WithSubscriptionPublisher(publisher SubscriptionPublisher, checker TreeChecker, topic string, deleteNotifications bool) func(*Store) {
+func WithSubscriptionPublisher(publisher SubscriptionPublisher, topic string, deleteNotifications bool) func(*Store) {
 	return func(s *Store) {
 		if publisher == nil {
 			return
 		}
-		treeChecker := checker
-		if treeChecker == nil {
-			treeChecker = s
-		}
-		s.matchEvents = &matchPublisher{publisher, treeChecker, topic, deleteNotifications}
+		s.matchEvents = &matchPublisher{publisher, topic, deleteNotifications}
 	}
-}
-
-func (s *Store) HasTree(ctx context.Context, tenantID, resourceType string) (bool, error) {
-	conn, err := s.tenantConn(tenant.WithTenant(ctx, tenantID))
-	if err != nil {
-		return false, fmt.Errorf("acquire tenant connection to check subscription tree: %w", err)
-	}
-	defer conn.Release()
-
-	var exists bool
-	err = conn.QueryRow(ctx, `
-		SELECT EXISTS (
-		    SELECT 1 FROM subscription_trees
-		    WHERE tenant_id = $1 AND resource_type = $2
-		)`, tenantID, resourceType).Scan(&exists)
-	if err != nil {
-		return false, fmt.Errorf("check subscription tree: %w", err)
-	}
-	return exists, nil
 }
 
 func (s *Store) recordMatchWrite(w *bundleWriter, write matchWrite) {
@@ -94,40 +70,58 @@ func (s *Store) recordMatchWrite(w *bundleWriter, write matchWrite) {
 }
 
 func (s *Store) commitAndPublishMatches(ctx context.Context, tx pgx.Tx, w *bundleWriter) error {
+	if len(w.matchWrites) == 0 {
+		return tx.Commit(ctx)
+	}
+	types := make(map[string]bool)
+	for _, write := range w.matchWrites {
+		types[write.resourceType] = false
+	}
+	rows, err := tx.Query(ctx, `SELECT resource_type FROM subscription_trees
+        WHERE tenant_id = $1 AND resource_type = ANY($2)`, w.tenant, slices.Collect(maps.Keys(types)))
+	if err == nil {
+		var resourceType string
+		_, err = pgx.ForEachRow(rows, []any{&resourceType}, func() error {
+			types[resourceType] = true
+			return nil
+		})
+	}
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return fmt.Errorf("check subscription trees before commit: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	if len(w.matchWrites) != 0 {
-		s.matchEvents.publish(ctx, w.tenant, w.matchWrites)
+	writes := slices.DeleteFunc(w.matchWrites, func(w matchWrite) bool { return !types[w.resourceType] })
+	if len(writes) > 0 {
+		s.matchEvents.publish(ctx, w.tenant, writes)
 	}
 	return nil
 }
 
 func (p *matchPublisher) publish(ctx context.Context, tenantID string, writes []matchWrite) {
-	type treeLookup struct {
-		exists bool
-		err    error
-	}
-	trees := make(map[string]treeLookup)
-	for _, w := range writes {
-		tree, checked := trees[w.resourceType]
-		if !checked {
-			tree.exists, tree.err = p.checker.HasTree(ctx, tenantID, w.resourceType)
-			trees[w.resourceType] = tree
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), matchPublishTimeout)
+	defer cancel()
+	for i, w := range writes {
+		event := subscription.MatchEvent{
+			Tenant: tenantID, ResourceType: w.resourceType, ID: w.id, VersionID: int64(w.version),
+			Op: w.op, Resource: w.resource, LastUpdated: w.lastUpdated, PublishedAt: time.Now().UTC(),
 		}
-		err := tree.err
-		if err == nil && tree.exists {
-			event := subscription.MatchEvent{
-				Tenant: tenantID, ResourceType: w.resourceType, ID: w.id, VersionID: int64(w.version),
-				Op: w.op, Resource: w.resource, LastUpdated: w.lastUpdated, PublishedAt: time.Now().UTC(),
-			}
+		err := ctx.Err()
+		if err == nil {
 			err = p.publishEvent(ctx, event)
 		}
-		if err != nil {
-			obs.RecordSubscriptionPublishFailure()
-			slog.ErrorContext(ctx, "publish subscription matching event after commit",
-				"tenant", tenantID, "type", w.resourceType, "id", w.id, "version", w.version, "err", err)
+		if err == nil {
+			continue
 		}
+		refs := make([]string, 0, len(writes)-i)
+		for _, failed := range writes[i:] {
+			obs.RecordSubscriptionPublishFailure()
+			refs = append(refs, fmt.Sprintf("%s/%s/_history/%d", failed.resourceType, failed.id, failed.version))
+		}
+		slog.ErrorContext(ctx, "publish subscription matching events after commit", "tenant", tenantID, "unacknowledged", refs, "err", err)
+		return
 	}
 }
 

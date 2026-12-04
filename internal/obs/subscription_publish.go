@@ -23,7 +23,7 @@ import (
 
 var subscriptionPublishFailures = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "fhir_subscription_publish_failures_total",
-	Help: "Total matching events that failed tree lookup, encoding, or publishing after commit.",
+	Help: "Total committed matching events without a publish acknowledgement, including events skipped after the first failure.",
 })
 
 func RecordSubscriptionPublishFailure() {
