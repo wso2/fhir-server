@@ -311,6 +311,9 @@ func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, 
 	if err != nil {
 		return nil, permanentError{err}
 	}
+	// RoundTrip does not translate URL userinfo into Basic auth like http.Client.Do.
+	user := target.User
+	target.User = nil
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -321,6 +324,10 @@ func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, 
 	}
 	for _, h := range headers {
 		req.Header.Add(h.name, h.value)
+	}
+	if user != nil && len(req.Header.Values("Authorization")) == 0 {
+		password, _ := user.Password()
+		req.SetBasicAuth(user.Username(), password)
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
