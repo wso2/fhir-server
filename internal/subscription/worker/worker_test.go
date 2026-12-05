@@ -17,16 +17,25 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/store"
+	"github.com/wso2/fhir-server/internal/subscription"
+	"github.com/wso2/fhir-server/internal/subscription/delivery"
 	"github.com/wso2/fhir-server/internal/tenant"
 )
 
@@ -81,6 +90,80 @@ func TestStoreLookup(t *testing.T) {
 			t.Fatalf("got found=%v err=%v, want false/boom", found, err)
 		}
 	})
+
+	t.Run("empty or invalid tenant rejected without store read", func(t *testing.T) {
+		for _, badTenant := range []string{"", "bad/tenant", "has space"} {
+			var logs bytes.Buffer
+			called := false
+			lookup := newStoreLookup(fakeStoreReader{fn: func(context.Context, string, string) (map[string]any, error) {
+				called = true
+				return map[string]any{"resourceType": "Subscription", "status": "active"}, nil
+			}}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			sub, found, err := lookup.Get(context.Background(), badTenant, "sub-1")
+			if err != nil || found || sub != nil {
+				t.Fatalf("tenant %q: got sub=%v found=%v err=%v, want nil/false/nil", badTenant, sub, found, err)
+			}
+			if called {
+				t.Fatalf("tenant %q: store.Read must not be called", badTenant)
+			}
+			if !strings.Contains(logs.String(), "level=WARN") {
+				t.Fatalf("tenant %q: expected WARN log, got %q", badTenant, logs.String())
+			}
+		}
+	})
+}
+
+func TestDeliveryWithStoreLookupRejectsMissingTenant(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	var readCalls atomic.Int32
+	lookup := newStoreLookup(fakeStoreReader{fn: func(ctx context.Context, _, id string) (map[string]any, error) {
+		readCalls.Add(1)
+		if tenant.From(ctx) == tenant.Default {
+			return map[string]any{
+				"resourceType": "Subscription",
+				"id":           id,
+				"status":       "active",
+				"channel":      map[string]any{"type": "rest-hook", "endpoint": srv.URL},
+			}, nil
+		}
+		return nil, store.NotFoundError{ResourceType: "Subscription", ResourceID: id}
+	}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	del, err := delivery.New(delivery.Options{
+		Timeout:              time.Second,
+		AllowPrivateNetworks: true,
+		AuditPath:            filepath.Join(t.TempDir(), "audit.log"),
+	}, lookup, srv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("delivery.New: %v", err)
+	}
+	defer del.Close()
+
+	raw, err := json.Marshal(subscription.DeliveryJob{
+		Tenant:         "",
+		SubscriptionID: "sub-1",
+		ResourceType:   "Observation",
+		ID:             "obs-1",
+		Op:             subscription.OpCreate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := del.Handle(context.Background(), broker.Message{Value: raw}); err != nil {
+		t.Fatalf("Handle must ack discarded job, got %v", err)
+	}
+	if readCalls.Load() != 0 {
+		t.Fatalf("store.Read called %d times, want 0", readCalls.Load())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("webhook hit %d times, want 0", hits.Load())
+	}
 }
 
 func TestLoopGroupHealthAndWait(t *testing.T) {
@@ -121,7 +204,7 @@ func TestLoopGroupHealthAndWait(t *testing.T) {
 	}
 }
 
-func TestLimiterCapAndDrain(t *testing.T) {
+func TestLimiterCap(t *testing.T) {
 	lim := newLimiter(2)
 	var active, peak atomic.Int32
 	release := make(chan struct{})
@@ -151,10 +234,10 @@ func TestLimiterCapAndDrain(t *testing.T) {
 	for range 2 {
 		<-entered
 	}
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer shortCancel()
-	if err := lim.wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected wait timeout while handlers blocked, got %v", err)
+	select {
+	case <-entered:
+		t.Fatal("limiter allowed more than 2 concurrent handlers")
+	case <-time.After(30 * time.Millisecond):
 	}
 
 	close(release)
@@ -166,10 +249,185 @@ func TestLimiterCapAndDrain(t *testing.T) {
 	if peak.Load() > 2 {
 		t.Fatalf("peak concurrency = %d, want <= 2", peak.Load())
 	}
+}
+
+func TestLoopGroupWaitTimeoutDoesNotLeakGoroutines(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	g := newLoopGroup(log)
+	release := make(chan struct{})
+	g.start(context.Background(), "blocked", func(context.Context) error {
+		<-release
+		return nil
+	})
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	if err := g.wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first wait = %v, want DeadlineExceeded", err)
+	}
+	baseGoroutines := runtime.NumGoroutine()
+	for range 20 {
+		ctx, c := context.WithTimeout(context.Background(), time.Millisecond)
+		_ = g.wait(ctx)
+		c()
+	}
+	runtime.Gosched()
+	if delta := runtime.NumGoroutine() - baseGoroutines; delta > 2 {
+		t.Fatalf("wait timeouts leaked goroutines: delta=%d", delta)
+	}
+
+	close(release)
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
 	defer waitCancel()
-	if err := lim.wait(waitCtx); err != nil {
-		t.Fatalf("wait after drain: %v", err)
+	if err := g.wait(waitCtx); err != nil {
+		t.Fatalf("final wait: %v", err)
+	}
+}
+
+func TestRuntimeShutdownOrderAndTimeout(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	auditPath := filepath.Join(t.TempDir(), "audit.log")
+	del, err := delivery.New(delivery.Options{
+		Timeout:              time.Second,
+		AllowPrivateNetworks: true,
+		AuditPath:            auditPath,
+	}, fakeStoreLookup{}, nil, log)
+	if err != nil {
+		t.Fatalf("delivery.New: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	rt := &Runtime{
+		cancel:    cancel,
+		loops:     newLoopGroup(log),
+		deliverer: del,
+	}
+
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	var handlerErr error
+	rt.loops.start(runCtx, "delivery", func(ctx context.Context) error {
+		<-ctx.Done()
+		close(inHandler)
+		<-releaseHandler
+		// Write an audit record via Handle after Shutdown timed out; if deliverer
+		// had been closed early on timeout, this would fail on a closed file.
+		handlerErr = del.Handle(context.Background(), broker.Message{Value: []byte("{")})
+		return ctx.Err()
+	})
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	if err := rt.Shutdown(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown on blocked handler = %v, want DeadlineExceeded", err)
+	}
+
+	<-inHandler
+	close(releaseHandler)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), time.Second)
+	defer drainCancel()
+	if err := rt.Shutdown(drainCtx); err != nil {
+		t.Fatalf("second Shutdown = %v, want nil", err)
+	}
+	if handlerErr != nil {
+		t.Fatalf("in-flight handler failed after Shutdown timeout (deliverer closed early): %v", handlerErr)
+	}
+}
+
+type fakeStoreLookup struct{}
+
+func (fakeStoreLookup) Get(context.Context, string, string) (map[string]any, bool, error) {
+	return nil, false, nil
+}
+
+func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	loops := newLoopGroup(log)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts atomic.Int32
+	enterCall2 := make(chan struct{})
+	unblockCall2 := make(chan struct{})
+	enterCall3 := make(chan struct{})
+
+	loops.start(ctx, "delivery", func(ctx context.Context) error {
+		return consumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 20*time.Millisecond, func(ctx context.Context) error {
+			switch attempts.Add(1) {
+			case 1:
+				return errors.New("plugin unavailable")
+			case 2:
+				close(enterCall2)
+				<-unblockCall2
+				return errors.New("stream reset")
+			default:
+				close(enterCall3)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		})
+	})
+
+	<-enterCall2
+	if !loops.healthy() {
+		t.Fatal("expected healthy while attempt 2 is running")
+	}
+
+	close(unblockCall2)
+	deadline := time.Now().Add(time.Second)
+	sawUnhealthy := false
+	for time.Now().Before(deadline) {
+		if !loops.healthy() {
+			sawUnhealthy = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !sawUnhealthy {
+		t.Fatal("expected unhealthy during retry backoff after Consume error")
+	}
+
+	<-enterCall3
+	if !loops.healthy() {
+		t.Fatal("expected healthy again once attempt 3 is running")
+	}
+
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := loops.wait(waitCtx); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+func TestRuntimeHealthyListenerGrace(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var listening atomic.Bool
+	var disconnectedNanos atomic.Int64
+	rt := &Runtime{
+		loops: newLoopGroup(log),
+		listenerState: func() (bool, time.Duration) {
+			return listening.Load(), time.Duration(disconnectedNanos.Load())
+		},
+		listenerGrace: 30 * time.Second,
+	}
+
+	if !rt.Healthy() {
+		t.Fatal("expected healthy before listener grace elapses")
+	}
+	disconnectedNanos.Store(int64(29 * time.Second))
+	if !rt.Healthy() {
+		t.Fatal("expected healthy at 29s disconnect (within 30s grace)")
+	}
+	disconnectedNanos.Store(int64(31 * time.Second))
+	if rt.Healthy() {
+		t.Fatal("expected unhealthy after 31s disconnect (> 30s grace)")
+	}
+	listening.Store(true)
+	disconnectedNanos.Store(0)
+	if !rt.Healthy() {
+		t.Fatal("expected healthy again after listener reconnects")
 	}
 }
 

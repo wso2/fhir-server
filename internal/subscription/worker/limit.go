@@ -18,7 +18,6 @@ package worker
 
 import (
 	"context"
-	"sync"
 
 	"github.com/wso2/fhir-server/internal/broker"
 )
@@ -27,8 +26,7 @@ import (
 // already dispatch each partition sequentially in its own goroutine, so the
 // cap only delays whole partitions and never reorders records within one.
 type limiter struct {
-	sem      chan struct{}
-	inFlight sync.WaitGroup
+	sem chan struct{}
 }
 
 func newLimiter(n int) *limiter {
@@ -37,8 +35,6 @@ func newLimiter(n int) *limiter {
 
 func (l *limiter) wrap(h broker.Handler) broker.Handler {
 	return func(ctx context.Context, m broker.Message) error {
-		l.inFlight.Add(1)
-		defer l.inFlight.Done()
 		select {
 		case l.sem <- struct{}{}:
 		case <-ctx.Done():
@@ -47,8 +43,4 @@ func (l *limiter) wrap(h broker.Handler) broker.Handler {
 		defer func() { <-l.sem }()
 		return h(ctx, m)
 	}
-}
-
-func (l *limiter) wait(ctx context.Context) error {
-	return waitGroup(ctx, &l.inFlight)
 }

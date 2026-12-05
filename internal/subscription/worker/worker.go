@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -38,6 +39,12 @@ import (
 	"github.com/wso2/fhir-server/internal/store"
 	"github.com/wso2/fhir-server/internal/subscription/delivery"
 	"github.com/wso2/fhir-server/internal/subscription/treecache"
+)
+
+const (
+	minConsumeBackoff    = 250 * time.Millisecond
+	maxConsumeBackoff    = 30 * time.Second
+	defaultListenerGrace = 30 * time.Second
 )
 
 // Options wires the pipeline. Config is the resolved subscriptions block.
@@ -52,17 +59,19 @@ type Options struct {
 }
 
 // Runtime owns the running loops and the deliverer. Healthy reports whether
-// every loop is still running; Shutdown drains them after the caller cancels
-// the Start context.
+// every loop is running and the cache listener is connected (or within its
+// disconnect grace period); Shutdown cancels and drains the loops before
+// closing the deliverer.
 type Runtime struct {
-	loops     *loopGroup
-	matching  *limiter
-	delivery  *limiter
-	deliverer *delivery.Deliverer
+	cancel        context.CancelFunc
+	loops         *loopGroup
+	deliverer     *delivery.Deliverer
+	listenerState func() (bool, time.Duration)
+	listenerGrace time.Duration
 }
 
 // Start launches the cache listener and one consumer per stage. The loops run
-// until ctx is canceled or a loop fails fatally (see Healthy).
+// until ctx is canceled or Shutdown is called.
 func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if opts.Broker == nil || opts.Store == nil || opts.Pool == nil || opts.Registry == nil {
 		return nil, errors.New("subscription workers require a broker, store, pool and registry")
@@ -78,6 +87,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Publisher:           opts.Broker,
 		Cache:               cache,
 		Extractor:           index.New(opts.Registry),
+		Registry:            opts.Registry,
 		Fallback:            opts.Store.NewSubscriptionFallback,
 		Topic:               cfg.Topics.Delivery,
 		DeleteNotifications: cfg.DeleteNotifications,
@@ -96,23 +106,32 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		AuditMaxSizeMB:       cfg.Audit.MaxSizeMB,
 		AuditMaxBackups:      cfg.Audit.MaxBackups,
 		DeleteNotifications:  cfg.DeleteNotifications,
-	}, NewStoreLookup(opts.Store), opts.Client, log)
+	}, newStoreLookup(opts.Store, log), opts.Client, log)
 	if err != nil {
 		return nil, fmt.Errorf("build subscription deliverer: %w", err)
 	}
 
+	runCtx, cancel := context.WithCancel(ctx)
 	r := &Runtime{
-		loops:     newLoopGroup(log),
-		matching:  newLimiter(cfg.Workers.Matching),
-		delivery:  newLimiter(cfg.Workers.Delivery),
-		deliverer: deliverer,
+		cancel:        cancel,
+		loops:         newLoopGroup(log),
+		deliverer:     deliverer,
+		listenerState: cache.Listening,
+		listenerGrace: defaultListenerGrace,
 	}
-	r.loops.start(ctx, "cache", cache.Run)
-	r.loops.start(ctx, "matching", func(ctx context.Context) error {
-		return opts.Broker.Consume(ctx, cfg.Topics.Matching, cfg.ConsumerGroups.Matching, r.matching.wrap(matcher.Handle))
+	matching := newLimiter(cfg.Workers.Matching)
+	deliveryLim := newLimiter(cfg.Workers.Delivery)
+
+	r.loops.start(runCtx, "cache", cache.Run)
+	r.loops.start(runCtx, "matching", func(ctx context.Context) error {
+		return consumeLoop(ctx, r.loops, log, "matching", minConsumeBackoff, maxConsumeBackoff, func(ctx context.Context) error {
+			return opts.Broker.Consume(ctx, cfg.Topics.Matching, cfg.ConsumerGroups.Matching, matching.wrap(matcher.Handle))
+		})
 	})
-	r.loops.start(ctx, "delivery", func(ctx context.Context) error {
-		return opts.Broker.Consume(ctx, cfg.Topics.Delivery, cfg.ConsumerGroups.Delivery, r.delivery.wrap(deliverer.Handle))
+	r.loops.start(runCtx, "delivery", func(ctx context.Context) error {
+		return consumeLoop(ctx, r.loops, log, "delivery", minConsumeBackoff, maxConsumeBackoff, func(ctx context.Context) error {
+			return opts.Broker.Consume(ctx, cfg.Topics.Delivery, cfg.ConsumerGroups.Delivery, deliveryLim.wrap(deliverer.Handle))
+		})
 	})
 	log.Info("subscription workers started",
 		"broker", cfg.Broker.Type, "matchingWorkers", cfg.Workers.Matching,
@@ -120,22 +139,62 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	return r, nil
 }
 
-// Healthy reports false once the cache listener or a consumer loop has failed.
-func (r *Runtime) Healthy() bool { return r.loops.healthy() }
+func consumeLoop(
+	ctx context.Context,
+	loops *loopGroup,
+	log *slog.Logger,
+	name string,
+	minBackoff, maxBackoff time.Duration,
+	consume func(context.Context) error,
+) error {
+	backoff := minBackoff
+	for ctx.Err() == nil {
+		loops.setHealthy(name, true)
+		start := time.Now()
+		err := consume(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		loops.setHealthy(name, false)
+		if err == nil {
+			err = errors.New("consumer exited unexpectedly")
+		}
+		if time.Since(start) >= maxBackoff {
+			backoff = minBackoff
+		}
+		log.Warn("subscription consumer disconnected, retrying", "loop", name, "err", err, "backoff", backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+	return ctx.Err()
+}
 
-// Shutdown waits for in-flight handlers and consumer loops until ctx is done,
-// then closes the deliverer. Cancel the Start context first; the broker is
-// closed by its owner afterwards. Unacked events redeliver (at-least-once).
-func (r *Runtime) Shutdown(ctx context.Context) error {
-	var first error
-	record := func(err error) {
-		if err != nil && first == nil {
-			first = err
+// Healthy reports whether every loop is running and the cache listener has not
+// stayed disconnected past its grace period.
+func (r *Runtime) Healthy() bool {
+	if !r.loops.healthy() {
+		return false
+	}
+	if r.listenerState != nil {
+		if listening, disconnectedFor := r.listenerState(); !listening && disconnectedFor > r.listenerGrace {
+			return false
 		}
 	}
-	record(r.matching.wait(ctx))
-	record(r.delivery.wait(ctx))
-	record(r.loops.wait(ctx))
-	record(r.deliverer.Close())
-	return first
+	return true
+}
+
+// Shutdown cancels the worker loops, waits for them and their active callbacks
+// until ctx is done, and closes the deliverer only after loops have stopped.
+func (r *Runtime) Shutdown(ctx context.Context) error {
+	r.cancel()
+	if err := r.loops.wait(ctx); err != nil {
+		return err
+	}
+	return r.deliverer.Close()
 }
