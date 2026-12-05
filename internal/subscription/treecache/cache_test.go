@@ -274,3 +274,26 @@ func TestListeningFlappingPreservesDisconnectStart(t *testing.T) {
 		t.Fatalf("flapping listener Listening() = (%v, %v), want (false, 35s)", listening, d)
 	}
 }
+
+func TestListeningStickyUntilStableAfterGrace(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	c := New(nil)
+	c.now = func() time.Time { return now }
+
+	c.reset(false)
+	now = now.Add(35 * time.Second)
+	if listening, d := c.Listening(); listening || d != 35*time.Second {
+		t.Fatalf("past grace: Listening() = (%v, %v), want (false, 35s)", listening, d)
+	}
+
+	c.reset(true)
+	now = now.Add(5 * time.Second)
+	if listening, d := c.Listening(); listening || d != 40*time.Second {
+		t.Fatalf("brief reconnect after grace: Listening() = (%v, %v), want (false, 40s)", listening, d)
+	}
+
+	now = now.Add(stableListenDuration - 5*time.Second)
+	if listening, d := c.Listening(); !listening || d != 0 {
+		t.Fatalf("after stable duration: Listening() = (%v, %v), want (true, 0)", listening, d)
+	}
+}

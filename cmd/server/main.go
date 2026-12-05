@@ -250,9 +250,20 @@ func run() error {
 		igReady.Store(1)
 	}
 
-	var subHealthy func() bool
+	var subHealth func() handler.SubscriptionHealth
 	if subRuntime != nil {
-		subHealthy = subRuntime.Healthy
+		subHealth = func() handler.SubscriptionHealth {
+			st := subRuntime.Health()
+			return handler.SubscriptionHealth{
+				Healthy: st.Healthy,
+				Loops:   st.Loops,
+				Listener: handler.SubscriptionListenerHealth{
+					Healthy:           st.Listener.Healthy,
+					Listening:         st.Listener.Listening,
+					DisconnectedForMs: st.Listener.DisconnectedFor.Milliseconds(),
+				},
+			}
+		}
 	}
 	router := handler.NewRouter(s, pool, registry, cfg.BaseURL, &igReady, handler.Options{
 		ValidateOnWrite:              cfg.Validation.Profile,
@@ -263,7 +274,7 @@ func run() error {
 		MetricsEnabled:               cfg.Metrics.Enabled,
 		ExportEnabled:                cfg.Export.Enabled,
 		ExportClientIDHeader:         cfg.Export.ClientIDHeader,
-		SubscriptionsHealthy:         subHealthy,
+		SubscriptionHealth:           subHealth,
 	})
 	slog.Info("FHIR router initialized", "baseURL", cfg.BaseURL,
 		"baseValidation", cfg.Validation.Base, "profileValidation", cfg.Validation.Profile,
@@ -350,6 +361,11 @@ func run() error {
 	if subRuntime != nil {
 		if werr := subRuntime.Shutdown(shutdownCtx); werr != nil {
 			slog.Error("shutdown subscription workers", "err", werr)
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if cerr := subRuntime.WaitClosed(closeCtx); cerr != nil {
+				slog.Warn("subscription deliverer close did not finish before exit", "err", cerr)
+			}
+			closeCancel()
 		}
 	}
 	background.Wait()

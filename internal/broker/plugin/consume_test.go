@@ -450,3 +450,71 @@ func TestConsumeGracefulDrainAndDeadline(t *testing.T) {
 		})
 	})
 }
+
+func TestPluginBrokerHealthReporter(t *testing.T) {
+	t.Run("unhealthy while Consume stream open is blocked", func(t *testing.T) {
+		stream := newScriptedStream()
+		openStarted := make(chan struct{})
+		b := &pluginBroker{
+			ctx: context.Background(),
+			grpc: scriptedClient{
+				stream:      stream,
+				openStarted: openStarted,
+				blockOpen:   true,
+			},
+		}
+		if b.ConsumerHealthy("topic", "group") {
+			t.Fatal("expected unhealthy before Consume starts")
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- b.Consume(ctx, "topic", "group", func(context.Context, broker.Message) error { return nil })
+		}()
+		<-openStarted
+		if b.ConsumerHealthy("topic", "group") {
+			cancel()
+			<-done
+			t.Fatal("expected unhealthy while Consume stream open is still blocked")
+		}
+		cancel()
+		if err := await(t, done); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consume returned %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("healthy once stream opened and unhealthy after exit", func(t *testing.T) {
+		stream := newScriptedStream()
+		b := &pluginBroker{
+			ctx:  context.Background(),
+			grpc: scriptedClient{stream: stream},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- b.Consume(ctx, "topic", "group", func(context.Context, broker.Message) error { return nil })
+		}()
+
+		await(t, stream.sent)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && !b.ConsumerHealthy("topic", "group") {
+			time.Sleep(time.Millisecond)
+		}
+		if !b.ConsumerHealthy("topic", "group") {
+			cancel()
+			<-done
+			t.Fatal("expected healthy after ConsumeStart sent on stream")
+		}
+
+		cancel()
+		await(t, stream.halfClosed)
+		close(stream.received)
+		if err := await(t, done); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consume returned %v, want context.Canceled", err)
+		}
+		if b.ConsumerHealthy("topic", "group") {
+			t.Fatal("expected unhealthy after Consume exited")
+		}
+	})
+}

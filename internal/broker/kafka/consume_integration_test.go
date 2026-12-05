@@ -474,3 +474,34 @@ func TestKafkaGracefulDrainAndDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestKafkaConsumerHealthyAfterJoin(t *testing.T) {
+	const topic = "health-join"
+	b := testBroker(t, topic, 1)
+	if b.ConsumerHealthy(topic, "group") {
+		t.Fatal("expected unhealthy before Consume starts")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	consumeCtx, stop := context.WithCancel(ctx)
+	done := consume(t, consumeCtx, b, topic, func(context.Context, broker.Message) error { return nil })
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && !b.ConsumerHealthy(topic, "group") {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !b.ConsumerHealthy(topic, "group") {
+		stop()
+		<-done
+		t.Fatal("expected ConsumerHealthy to return true after joining real Kafka group")
+	}
+
+	stop()
+	if err := receive(t, ctx, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Consume returned %v, want context.Canceled", err)
+	}
+	if b.ConsumerHealthy(topic, "group") {
+		t.Fatal("expected unhealthy after Consume exited")
+	}
+}

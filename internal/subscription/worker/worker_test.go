@@ -32,6 +32,8 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/store"
 	"github.com/wso2/fhir-server/internal/subscription"
@@ -648,5 +650,205 @@ func TestRuntimeShutdownTimeoutClosesDelivererOnceLoopsFinish(t *testing.T) {
 	}
 	if !closed.Load() {
 		t.Fatal("deliverer was never closed after timed-out Shutdown loops exited")
+	}
+}
+
+type fakeHealthBroker struct {
+	matchingHealthy atomic.Bool
+	deliveryHealthy atomic.Bool
+}
+
+func (f *fakeHealthBroker) Publish(context.Context, string, string, []byte, map[string]string) error {
+	return nil
+}
+
+func (f *fakeHealthBroker) Consume(ctx context.Context, _, _ string, _ broker.Handler) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (f *fakeHealthBroker) Close() error { return nil }
+
+func (f *fakeHealthBroker) ConsumerHealthy(topic, group string) bool {
+	switch topic + "/" + group {
+	case "t.match/g.match":
+		return f.matchingHealthy.Load()
+	case "t.del/g.del":
+		return f.deliveryHealthy.Load()
+	default:
+		return false
+	}
+}
+
+func readWorkerHealthGauge(t *testing.T, component string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := workerHealthy.WithLabelValues(component).Write(&m); err != nil {
+		t.Fatalf("read gauge %q: %v", component, err)
+	}
+	return m.GetGauge().GetValue()
+}
+
+func TestRuntimeHealthAndWorkerHealthyGauge(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	fb := &fakeHealthBroker{}
+	var listening atomic.Bool
+	var disconnectedNanos atomic.Int64
+	listening.Store(true)
+
+	rt := &Runtime{
+		loops: newLoopGroup(log),
+		listenerState: func() (bool, time.Duration) {
+			return listening.Load(), time.Duration(disconnectedNanos.Load())
+		},
+		listenerGrace:  30 * time.Second,
+		matchingTopic:  "t.match",
+		matchingGroup:  "g.match",
+		deliveryTopic:  "t.del",
+		deliveryGroup:  "g.del",
+		healthReporter: fb,
+	}
+
+	st := rt.Health()
+	if st.Healthy || st.Loops["matching"] || st.Loops["delivery"] || !st.Loops["cache"] || !st.Listener.Healthy {
+		t.Fatalf("initial Health() = %+v, want matching=false delivery=false cache=true listener=true", st)
+	}
+	if readWorkerHealthGauge(t, "matching") != 0 || readWorkerHealthGauge(t, "delivery") != 0 || readWorkerHealthGauge(t, "listener") != 1 {
+		t.Fatalf("unexpected initial gauges: matching=%g delivery=%g listener=%g",
+			readWorkerHealthGauge(t, "matching"), readWorkerHealthGauge(t, "delivery"), readWorkerHealthGauge(t, "listener"))
+	}
+
+	fb.matchingHealthy.Store(true)
+	fb.deliveryHealthy.Store(true)
+	st = rt.Health()
+	if !st.Healthy || !st.Loops["matching"] || !st.Loops["delivery"] {
+		t.Fatalf("healthy Health() = %+v, want all true", st)
+	}
+	if readWorkerHealthGauge(t, "matching") != 1 || readWorkerHealthGauge(t, "delivery") != 1 || readWorkerHealthGauge(t, "listener") != 1 {
+		t.Fatalf("unexpected healthy gauges: matching=%g delivery=%g listener=%g",
+			readWorkerHealthGauge(t, "matching"), readWorkerHealthGauge(t, "delivery"), readWorkerHealthGauge(t, "listener"))
+	}
+
+	listening.Store(false)
+	disconnectedNanos.Store(int64(35 * time.Second))
+	st = rt.Health()
+	if st.Healthy || st.Listener.Healthy || st.Listener.DisconnectedFor != 35*time.Second {
+		t.Fatalf("degraded listener Health() = %+v, want listener unhealthy", st)
+	}
+	if readWorkerHealthGauge(t, "listener") != 0 {
+		t.Fatalf("expected listener gauge 0, got %g", readWorkerHealthGauge(t, "listener"))
+	}
+}
+
+func TestConsumeLoopHealthyTimerDoesNotFireAfterCancel(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	loops := newLoopGroup(log)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	loops.start(ctx, "delivery", func(ctx context.Context) error {
+		return consumeLoop(ctx, loops, log, "delivery", time.Millisecond, 5*time.Millisecond, 25*time.Millisecond, func(context.Context) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	})
+
+	<-entered
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	if loops.isHealthy("delivery") {
+		close(release)
+		t.Fatal("healthyTimer marked loop healthy after ctx was canceled")
+	}
+	close(release)
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := loops.wait(waitCtx); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+func TestRunConsumeLoopUsesHealthReporterInsteadOfUptime(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	loops := newLoopGroup(log)
+	fb := &fakeHealthBroker{}
+	rt := &Runtime{
+		loops:          loops,
+		matchingTopic:  "t.match",
+		matchingGroup:  "g.match",
+		deliveryTopic:  "t.del",
+		deliveryGroup:  "g.del",
+		healthReporter: fb,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entered := make(chan struct{})
+	loops.start(ctx, "matching", func(ctx context.Context) error {
+		return runConsumeLoop(ctx, loops, log, "matching", time.Millisecond, 5*time.Millisecond, 5*time.Millisecond, true, func(ctx context.Context) error {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	})
+	<-entered
+	time.Sleep(30 * time.Millisecond)
+	if rt.Healthy() {
+		t.Fatal("expected unhealthy past healthyAfter while HealthReporter reports false")
+	}
+
+	fb.matchingHealthy.Store(true)
+	fb.deliveryHealthy.Store(true)
+	if !rt.Healthy() {
+		t.Fatal("expected healthy once HealthReporter reports true")
+	}
+
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := loops.wait(waitCtx); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+func TestRuntimeWaitClosedBounded(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runCtx, cancel := context.WithCancel(context.Background())
+	hardCtx, hardCancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+
+	rt := &Runtime{
+		cancel:     cancel,
+		hardCancel: hardCancel,
+		loops:      newLoopGroup(log),
+		closeFn: func() error {
+			<-release
+			return nil
+		},
+	}
+	rt.loops.start(runCtx, "delivery", func(context.Context) error {
+		<-hardCtx.Done()
+		return hardCtx.Err()
+	})
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer shortCancel()
+	if err := rt.Shutdown(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want DeadlineExceeded", err)
+	}
+
+	wait1, cancel1 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel1()
+	if err := rt.WaitClosed(wait1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitClosed while close blocked = %v, want DeadlineExceeded", err)
+	}
+
+	close(release)
+	wait2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	if err := rt.WaitClosed(wait2); err != nil {
+		t.Fatalf("WaitClosed after release = %v, want nil", err)
 	}
 }

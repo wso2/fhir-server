@@ -46,6 +46,12 @@ type Broker interface {
 	Close() error
 }
 
+// HealthReporter is an optional interface a Broker may implement to report
+// live consumer connectivity instead of relying on Consume uptime heuristics.
+type HealthReporter interface {
+	ConsumerHealthy(topic, group string) bool
+}
+
 type drainContextKey struct{}
 
 // WithDrainContext separates admission stop (ctx) from handler cancellation (hardCtx) during Consume; unset falls back to ctx.

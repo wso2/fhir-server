@@ -42,6 +42,66 @@ var stuckPartitions = promauto.NewGauge(prometheus.GaugeOpts{
 	Help: "Number of Kafka consumer partitions waiting for a failed handler to succeed.",
 })
 
+type consumerHealth struct {
+	mu          sync.Mutex
+	joined      bool
+	unhealthyAt time.Time
+	grace       time.Duration
+	now         func() time.Time
+}
+
+func (h *consumerHealth) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
+func (h *consumerHealth) onAssigned() {
+	h.mu.Lock()
+	h.joined = true
+	h.unhealthyAt = time.Time{}
+	h.mu.Unlock()
+}
+
+func (h *consumerHealth) onPingOK() {
+	h.mu.Lock()
+	h.unhealthyAt = time.Time{}
+	h.mu.Unlock()
+}
+
+func (h *consumerHealth) onError() {
+	h.mu.Lock()
+	if h.unhealthyAt.IsZero() {
+		h.unhealthyAt = h.clock()
+	}
+	h.mu.Unlock()
+}
+
+func (h *consumerHealth) healthy() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.joined {
+		return false
+	}
+	grace := h.grace
+	if grace <= 0 {
+		grace = defaultHealthGrace
+	}
+	if !h.unhealthyAt.IsZero() && h.clock().Sub(h.unhealthyAt) > grace {
+		return false
+	}
+	return true
+}
+
+type consumerHooks struct {
+	health *consumerHealth
+}
+
+func (h *consumerHooks) OnGroupManageError(error) {
+	h.health.onError()
+}
+
 type partitionConsumer struct {
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -53,12 +113,65 @@ type groupConsumer struct {
 	admissionCtx context.Context
 	handlerCtx   context.Context
 	handler      broker.Handler
+	health       consumerHealth
 
 	mu         sync.Mutex
 	partitions map[int32]*partitionConsumer
 	draining   bool
 	active     int
 	idle       chan struct{}
+}
+
+func (b *Broker) registerConsumer(topic, group string, c *groupConsumer) {
+	k := consumerKey{topic: topic, group: group}
+	b.mu.Lock()
+	if b.activeConsumers == nil {
+		b.activeConsumers = make(map[consumerKey][]*groupConsumer)
+	}
+	b.activeConsumers[k] = append(b.activeConsumers[k], c)
+	b.mu.Unlock()
+}
+
+func (b *Broker) unregisterConsumer(topic, group string, c *groupConsumer) {
+	k := consumerKey{topic: topic, group: group}
+	b.mu.Lock()
+	list := b.activeConsumers[k]
+	for i, item := range list {
+		if item == c {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(b.activeConsumers, k)
+	} else {
+		b.activeConsumers[k] = list
+	}
+	b.mu.Unlock()
+}
+
+// ConsumerHealthy reports whether the active Kafka consumers for topic/group have
+// joined their group and have not observed sustained broker errors past grace.
+func (b *Broker) ConsumerHealthy(topic, group string) bool {
+	b.mu.Lock()
+	if b.ctx.Err() != nil {
+		b.mu.Unlock()
+		return false
+	}
+	list := b.activeConsumers[consumerKey{topic: topic, group: group}]
+	if len(list) == 0 {
+		b.mu.Unlock()
+		return false
+	}
+	consumers := append([]*groupConsumer(nil), list...)
+	b.mu.Unlock()
+
+	for _, c := range consumers {
+		if c.admissionCtx.Err() != nil || !c.health.healthy() {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Handler) error {
@@ -90,6 +203,7 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 		admissionCtx: admissionCtx,
 		handlerCtx:   handlerCtx,
 		handler:      h,
+		health:       consumerHealth{grace: b.healthGrace, now: b.now},
 		partitions:   make(map[int32]*partitionConsumer),
 	}
 	opts := append([]kgo.Opt{}, b.opts...)
@@ -99,6 +213,7 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.AutoCommitMarks(),
 		kgo.BlockRebalanceOnPoll(),
+		kgo.WithHooks(&consumerHooks{health: &c.health}),
 		kgo.OnPartitionsAssigned(c.assigned),
 		kgo.OnPartitionsRevoked(c.revoked),
 		kgo.OnPartitionsLost(c.lost),
@@ -106,9 +221,48 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 	if err != nil {
 		return fmt.Errorf("configure Kafka consumer for group %q: %w", group, err)
 	}
+	b.registerConsumer(topic, group, c)
+	defer b.unregisterConsumer(topic, group, c)
 	defer func() {
 		cancelHandlers()
 		cl.CloseAllowingRebalance()
+	}()
+
+	pingInterval := b.pingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultPingInterval
+	}
+	pingTimeout := b.pingTimeout
+	if pingTimeout <= 0 {
+		pingTimeout = defaultPingTimeout
+	}
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-admissionCtx.Done():
+				return
+			case <-ticker.C:
+				pctx, pcancel := context.WithTimeout(admissionCtx, pingTimeout)
+				err := cl.Ping(pctx)
+				pcancel()
+				if admissionCtx.Err() != nil {
+					return
+				}
+				if err != nil {
+					c.health.onError()
+				} else {
+					c.health.onPingOK()
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancelAdmission()
+		<-pingDone
 	}()
 
 	for admissionCtx.Err() == nil {
@@ -132,11 +286,17 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 }
 
 func (c *groupConsumer) dispatch(cl *kgo.Client, fetches kgo.Fetches) error {
-	for _, failure := range fetches.Errors() {
+	errs := fetches.Errors()
+	for _, failure := range errs {
 		if fatalFetchError(failure.Err) {
 			return fmt.Errorf("fetch partition %d: %w", failure.Partition, failure.Err)
 		}
 		slog.WarnContext(c.admissionCtx, "Kafka fetch will retry", "topic", failure.Topic, "partition", failure.Partition, "err", failure.Err)
+	}
+	if len(errs) > 0 {
+		c.health.onError()
+	} else if fetches.NumRecords() > 0 {
+		c.health.onPingOK()
 	}
 
 	// Pausing each dispatched partition bounds its queue while other partitions continue polling.
@@ -183,6 +343,7 @@ func (c *groupConsumer) assigned(_ context.Context, cl *kgo.Client, assigned map
 	if c.draining || c.admissionCtx.Err() != nil {
 		return
 	}
+	c.health.onAssigned()
 	for topic, partitions := range assigned {
 		for _, partition := range partitions {
 			ctx, cancel := context.WithCancel(c.handlerCtx)

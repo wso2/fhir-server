@@ -44,4 +44,16 @@ var (
 		Name: "fhir_subscription_matching_skipped_total",
 		Help: "Total matching events acked without matching, by reason.",
 	}, []string{"reason"})
+	workerHealthy = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "fhir_subscription_worker_healthy",
+		Help: "Current health of subscription pipeline components (1 = healthy, 0 = unhealthy).",
+	}, []string{"component"})
 )
+
+func setComponentHealthy(component string, ok bool) {
+	v := 0.0
+	if ok {
+		v = 1.0
+	}
+	workerHealthy.WithLabelValues(component).Set(v)
+}
