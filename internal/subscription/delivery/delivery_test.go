@@ -1319,4 +1319,54 @@ func TestEndpointUserinfoBasicAuth(t *testing.T) {
 			t.Fatalf("Authorization = %q, want %q", gotAuth, want)
 		}
 	})
+
+	t.Run("userinfo variants", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			userinfo string
+			wantUser string
+			wantPass string
+		}{
+			{"username only", "user", "user", ""},
+			{"password only", ":pass", "", "pass"},
+			{"percent-encoded", "user%40org:p%3Ass%201", "user@org", "p:ss 1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotUser, gotPass string
+				var gotOK bool
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotUser, gotPass, gotOK = r.BasicAuth()
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				defer server.Close()
+
+				parsed, err := url.Parse(server.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rawEndpoint := parsed.Scheme + "://" + tc.userinfo + "@" + parsed.Host + "/hook"
+				channel := restHookChannel(rawEndpoint, "", nil)
+				lookup := &fakeLookup{subs: map[string]map[string]any{"tenant-1/sub-1": activeSub(channel)}}
+				d := newTestDeliverer(t, lookup, server.Client(), testOptions())
+
+				job := deliveryJob(subscription.OpUpdate, json.RawMessage(`{}`))
+				req, err := d.request(context.Background(), &job, channel)
+				if err != nil {
+					t.Fatalf("request: %v", err)
+				}
+				if req.URL.User != nil {
+					t.Fatalf("req.URL.User = %v, want nil", req.URL.User)
+				}
+				if sanitized := sanitizeURL(rawEndpoint); strings.Contains(sanitized, "@") {
+					t.Fatalf("sanitizeURL(%q) = %q still contains userinfo", rawEndpoint, sanitized)
+				}
+				if err := d.Handle(context.Background(), message(job)); err != nil {
+					t.Fatalf("Handle: %v", err)
+				}
+				if !gotOK || gotUser != tc.wantUser || gotPass != tc.wantPass {
+					t.Fatalf("BasicAuth = (%q, %q, %v), want (%q, %q, true)", gotUser, gotPass, gotOK, tc.wantUser, tc.wantPass)
+				}
+			})
+		}
+	})
 }
