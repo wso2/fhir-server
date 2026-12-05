@@ -1,0 +1,453 @@
+//go:build integration
+
+// Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package worker_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/wso2/fhir-server/internal/broker/kafka"
+	"github.com/wso2/fhir-server/internal/config"
+	"github.com/wso2/fhir-server/internal/handler"
+	"github.com/wso2/fhir-server/internal/searchparam"
+	"github.com/wso2/fhir-server/internal/store"
+	"github.com/wso2/fhir-server/internal/subscription/worker"
+	"github.com/wso2/fhir-server/internal/testutil"
+)
+
+type recordedDelivery struct {
+	Method      string
+	Path        string
+	ContentType string
+	CustomHook  string
+	FHIREvent   string
+	Body        []byte
+}
+
+type webhookRecorder struct {
+	mu       sync.Mutex
+	requests []recordedDelivery
+	notify   chan struct{}
+}
+
+func newWebhookRecorder(t *testing.T) (*httptest.Server, *webhookRecorder) {
+	t.Helper()
+	rec := &webhookRecorder{notify: make(chan struct{}, 64)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		rec.mu.Lock()
+		rec.requests = append(rec.requests, recordedDelivery{
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			ContentType: r.Header.Get("Content-Type"),
+			CustomHook:  r.Header.Get("X-Custom-Hook"),
+			FHIREvent:   r.Header.Get("X-FHIR-Event"),
+			Body:        body,
+		})
+		rec.mu.Unlock()
+		select {
+		case rec.notify <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, rec
+}
+
+func (w *webhookRecorder) waitForCount(t *testing.T, ctx context.Context, want int) []recordedDelivery {
+	t.Helper()
+	for {
+		w.mu.Lock()
+		n := len(w.requests)
+		if n >= want {
+			out := append([]recordedDelivery(nil), w.requests...)
+			w.mu.Unlock()
+			return out
+		}
+		w.mu.Unlock()
+
+		select {
+		case <-w.notify:
+		case <-ctx.Done():
+			w.mu.Lock()
+			got := len(w.requests)
+			w.mu.Unlock()
+			t.Fatalf("timed out waiting for %d webhook deliveries, got %d", want, got)
+		}
+	}
+}
+
+type e2eStack struct {
+	httpSrv  *httptest.Server
+	runtime  *worker.Runtime
+	shutdown func() error
+}
+
+func startE2EStack(
+	t *testing.T,
+	pool *pgxpool.Pool,
+	reg *searchparam.Registry,
+	kafkaAddrs []string,
+	suffix string,
+	deleteNotifications bool,
+) *e2eStack {
+	t.Helper()
+	matchingTopic := "e2e.matching." + suffix
+	deliveryTopic := "e2e.delivery." + suffix
+
+	kb, err := kafka.New(config.KafkaConfig{Brokers: kafkaAddrs})
+	if err != nil {
+		t.Fatalf("create kafka broker: %v", err)
+	}
+	t.Cleanup(func() { _ = kb.Close() })
+
+	s := store.New(pool, reg, store.WithSubscriptionPublisher(kb, matchingTopic, deleteNotifications))
+	cfg := config.SubscriptionsConfig{
+		Enabled:             true,
+		DeleteNotifications: deleteNotifications,
+		Broker: config.SubscriptionBrokerConfig{
+			Type:  "kafka",
+			Kafka: config.KafkaConfig{Brokers: kafkaAddrs},
+		},
+		Topics: config.SubscriptionNames{
+			Matching: matchingTopic,
+			Delivery: deliveryTopic,
+		},
+		ConsumerGroups: config.SubscriptionNames{
+			Matching: "e2e-matching-" + suffix,
+			Delivery: "e2e-delivery-" + suffix,
+		},
+		Workers: config.SubscriptionWorkers{
+			Matching: 2,
+			Delivery: 4,
+		},
+		Delivery: config.SubscriptionDeliveryConfig{
+			Timeout:              5 * time.Second,
+			AllowPrivateNetworks: true,
+			Retry: config.SubscriptionRetryConfig{
+				MaxRetries:   2,
+				InitialDelay: 50 * time.Millisecond,
+				Multiplier:   2,
+				MaxDelay:     200 * time.Millisecond,
+				Jitter:       0,
+			},
+		},
+		Audit: config.SubscriptionAuditConfig{
+			Path:       filepath.Join(t.TempDir(), "subscription-audit.log"),
+			MaxSizeMB:  10,
+			MaxBackups: 1,
+		},
+	}
+
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	rt, err := worker.Start(workerCtx, worker.Options{
+		Config:   cfg,
+		Broker:   kb,
+		Store:    s,
+		Pool:     pool,
+		Registry: reg,
+	})
+	if err != nil {
+		cancelWorkers()
+		t.Fatalf("start subscription workers: %v", err)
+	}
+	var (
+		shutOnce sync.Once
+		shutErr  error
+	)
+	shutdown := func() error {
+		shutOnce.Do(func() {
+			cancelWorkers()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer shutCancel()
+			shutErr = rt.Shutdown(shutCtx)
+		})
+		return shutErr
+	}
+	t.Cleanup(func() {
+		if err := shutdown(); err != nil {
+			t.Errorf("shutdown workers: %v", err)
+		}
+	})
+
+	var ready atomic.Int32
+	ready.Store(1)
+	httpSrv := httptest.NewServer(handler.NewRouter(s, pool, reg, "http://test-server/fhir/r4", &ready, handler.Options{
+		SubscriptionsHealthy: rt.Healthy,
+	}))
+	t.Cleanup(httpSrv.Close)
+
+	return &e2eStack{httpSrv: httpSrv, runtime: rt, shutdown: shutdown}
+}
+
+func doFHIRJSON(t *testing.T, srv *httptest.Server, method, path string, body any) (int, map[string]any) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request body: %v", err)
+		}
+		r = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, srv.URL+path, r)
+	if err != nil {
+		t.Fatalf("new request %s %s: %v", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/fhir+json")
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("do %s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent {
+		return resp.StatusCode, nil
+	}
+	var decoded map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		t.Fatalf("decode response %s %s (status %d): %v", method, path, resp.StatusCode, err)
+	}
+	return resp.StatusCode, decoded
+}
+
+func createObservation(t *testing.T, srv *httptest.Server, prefix, status, code, note string) string {
+	t.Helper()
+	body := map[string]any{
+		"resourceType": "Observation",
+		"status":       status,
+		"code": map[string]any{
+			"coding": []any{
+				map[string]any{"system": "http://loinc.org", "code": code},
+			},
+		},
+	}
+	if note != "" {
+		body["note"] = []any{map[string]any{"text": note}}
+	}
+	statusCode, res := doFHIRJSON(t, srv, http.MethodPost, prefix+"/Observation", body)
+	if statusCode != http.StatusCreated {
+		t.Fatalf("create Observation: want 201, got %d: %v", statusCode, res)
+	}
+	return res["id"].(string)
+}
+
+func createRestHookSub(t *testing.T, srv *httptest.Server, prefix, endpoint, payload, header string) {
+	t.Helper()
+	channel := map[string]any{
+		"type":     "rest-hook",
+		"endpoint": endpoint,
+		"header":   []any{header},
+	}
+	if payload != "" {
+		channel["payload"] = payload
+	}
+	statusCode, res := doFHIRJSON(t, srv, http.MethodPost, prefix+"/Subscription", map[string]any{
+		"resourceType": "Subscription",
+		"status":       "requested",
+		"reason":       "e2e test",
+		"criteria":     "Observation?code=http://loinc.org|1975-2&status=final",
+		"channel":      channel,
+	})
+	if statusCode != http.StatusCreated || res["status"] != "active" {
+		t.Fatalf("create Subscription: want 201 active, got %d: %v", statusCode, res)
+	}
+}
+
+func TestIntegration_Subscriptions_E2E(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	addrs := testutil.MustKafka(t, 4,
+		"e2e.matching.delon", "e2e.delivery.delon",
+		"e2e.matching.deloff", "e2e.delivery.deloff",
+	)
+
+	t.Run("matching, ordering, payload modes, and delete notifications", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+
+		hookSrv, hook := newWebhookRecorder(t)
+		stack := startE2EStack(t, pool, reg, addrs, "delon", true)
+
+		readyResp, err := stack.httpSrv.Client().Get(stack.httpSrv.URL + "/health/ready")
+		if err != nil {
+			t.Fatalf("get /health/ready: %v", err)
+		}
+		readyResp.Body.Close()
+		if readyResp.StatusCode != http.StatusOK {
+			t.Fatalf("ready probe = %d, want 200", readyResp.StatusCode)
+		}
+
+		const prefix = "/fhir/r4"
+		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/empty", "", "X-Custom-Hook: alpha")
+		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/full", "application/fhir+json", "X-Custom-Hook: beta")
+
+		// Non-matching Observations written first share the tenant partition, so
+		// receiving deliveries for the matching Observation proves these were skipped.
+		createObservation(t, stack.httpSrv, prefix, "preliminary", "1975-2", "wrong-status")
+		createObservation(t, stack.httpSrv, prefix, "final", "9999-9", "wrong-code")
+
+		obsID := createObservation(t, stack.httpSrv, prefix, "final", "1975-2", "v1")
+		for _, note := range []string{"v2", "v3"} {
+			code, updated := doFHIRJSON(t, stack.httpSrv, http.MethodPut, prefix+"/Observation/"+obsID, map[string]any{
+				"resourceType": "Observation",
+				"id":           obsID,
+				"status":       "final",
+				"code": map[string]any{
+					"coding": []any{
+						map[string]any{"system": "http://loinc.org", "code": "1975-2"},
+					},
+				},
+				"note": []any{map[string]any{"text": note}},
+			})
+			if code != http.StatusOK {
+				t.Fatalf("update Observation (%s): want 200, got %d: %v", note, code, updated)
+			}
+		}
+
+		delCode, _ := doFHIRJSON(t, stack.httpSrv, http.MethodDelete, prefix+"/Observation/"+obsID, nil)
+		if delCode != http.StatusNoContent {
+			t.Fatalf("delete Observation: want 204, got %d", delCode)
+		}
+
+		deliveries := hook.waitForCount(t, ctx, 8)
+		if len(deliveries) != 8 {
+			t.Fatalf("expected 8 deliveries, got %d", len(deliveries))
+		}
+
+		var emptyReqs, fullReqs []recordedDelivery
+		for _, d := range deliveries {
+			switch {
+			case d.Path == "/empty":
+				emptyReqs = append(emptyReqs, d)
+			case strings.HasPrefix(d.Path, "/full/"):
+				fullReqs = append(fullReqs, d)
+			default:
+				t.Fatalf("unexpected webhook path %q", d.Path)
+			}
+		}
+		if len(emptyReqs) != 4 || len(fullReqs) != 4 {
+			t.Fatalf("got %d empty and %d full deliveries, want 4 each", len(emptyReqs), len(fullReqs))
+		}
+
+		for i, req := range emptyReqs {
+			if req.Method != http.MethodPost || len(req.Body) != 0 || req.CustomHook != "alpha" {
+				t.Fatalf("empty delivery %d = %+v", i, req)
+			}
+			wantEvent := ""
+			if i == 3 {
+				wantEvent = "delete"
+			}
+			if req.FHIREvent != wantEvent {
+				t.Fatalf("empty delivery %d X-FHIR-Event = %q, want %q", i, req.FHIREvent, wantEvent)
+			}
+		}
+
+		wantPath := "/full/Observation/" + obsID
+		for i, wantNote := range []string{"v1", "v2", "v3"} {
+			req := fullReqs[i]
+			if req.Method != http.MethodPut || req.Path != wantPath ||
+				req.ContentType != "application/fhir+json" || req.CustomHook != "beta" || req.FHIREvent != "" {
+				t.Fatalf("full delivery %d headers/method/path = %+v", i, req)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(req.Body, &body); err != nil {
+				t.Fatalf("decode full delivery %d body: %v", i, err)
+			}
+			meta, _ := body["meta"].(map[string]any)
+			notes, _ := body["note"].([]any)
+			note0, _ := notes[0].(map[string]any)
+			wantVer := string(rune('1' + i))
+			if body["id"] != obsID || meta["versionId"] != wantVer || note0["text"] != wantNote {
+				t.Fatalf("full delivery %d out of order or wrong body: id=%v version=%v note=%v",
+					i, body["id"], meta["versionId"], note0["text"])
+			}
+		}
+
+		delReq := fullReqs[3]
+		if delReq.Method != http.MethodDelete || delReq.Path != wantPath ||
+			len(delReq.Body) != 0 || delReq.CustomHook != "beta" || delReq.FHIREvent != "" {
+			t.Fatalf("full delete delivery = %+v", delReq)
+		}
+
+		if err := stack.shutdown(); err != nil {
+			t.Fatalf("shutdown runtime: %v", err)
+		}
+	})
+
+	t.Run("delete notifications disabled sends nothing on delete", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+
+		hookSrv, hook := newWebhookRecorder(t)
+		stack := startE2EStack(t, pool, reg, addrs, "deloff", false)
+
+		const prefix = "/t/t-nodel/fhir/r4"
+		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/empty", "", "X-Custom-Hook: alpha")
+		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/full", "application/fhir+json", "X-Custom-Hook: beta")
+
+		obsA := createObservation(t, stack.httpSrv, prefix, "final", "1975-2", "a")
+		hook.waitForCount(t, ctx, 2)
+
+		delCode, _ := doFHIRJSON(t, stack.httpSrv, http.MethodDelete, prefix+"/Observation/"+obsA, nil)
+		if delCode != http.StatusNoContent {
+			t.Fatalf("delete Observation: want 204, got %d", delCode)
+		}
+
+		// A sentinel matching Observation in the same tenant/resourceType partition
+		// proves the delete was already processed without generating deliveries.
+		obsB := createObservation(t, stack.httpSrv, prefix, "final", "1975-2", "b")
+		deliveries := hook.waitForCount(t, ctx, 4)
+		if len(deliveries) != 4 {
+			t.Fatalf("expected 4 deliveries (2 creates, 0 deletes), got %d", len(deliveries))
+		}
+		for i, d := range deliveries {
+			if d.Method == http.MethodDelete || d.FHIREvent == "delete" {
+				t.Fatalf("unexpected delete notification at index %d: %+v", i, d)
+			}
+		}
+		var sawSentinel bool
+		for _, d := range deliveries {
+			if d.Path == "/full/Observation/"+obsB && d.Method == http.MethodPut {
+				sawSentinel = true
+			}
+		}
+		if !sawSentinel {
+			t.Fatalf("missing sentinel Observation/%s delivery in %+v", obsB, deliveries)
+		}
+	})
+}
