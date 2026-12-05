@@ -319,6 +319,7 @@ func run() error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()
 	err = srv.Shutdown(shutdownCtx)
+	// Stop worker admission while subRuntime.Shutdown drains in-flight handlers until shutdownCtx.
 	cancel()
 	if subRuntime != nil {
 		if werr := subRuntime.Shutdown(shutdownCtx); werr != nil {

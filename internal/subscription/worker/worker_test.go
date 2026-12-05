@@ -436,3 +436,96 @@ func TestStartValidation(t *testing.T) {
 		t.Fatal("expected error for missing worker dependencies")
 	}
 }
+
+func TestRuntimeShutdownSeparatesAdmissionAndHardCancel(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	newTestRuntime := func() (*Runtime, context.Context, context.Context) {
+		del, err := delivery.New(delivery.Options{
+			Timeout:              time.Second,
+			AllowPrivateNetworks: true,
+			AuditPath:            filepath.Join(t.TempDir(), "audit.log"),
+		}, fakeStoreLookup{}, nil, log)
+		if err != nil {
+			t.Fatalf("delivery.New: %v", err)
+		}
+		t.Cleanup(func() { _ = del.Close() })
+		runCtx, cancel := context.WithCancel(context.Background())
+		hardCtx, hardCancel := context.WithCancel(context.Background())
+		rt := &Runtime{
+			cancel:     cancel,
+			hardCancel: hardCancel,
+			loops:      newLoopGroup(log),
+			deliverer:  del,
+		}
+		return rt, runCtx, hardCtx
+	}
+
+	t.Run("drains within budget while admission stops", func(t *testing.T) {
+		rt, runCtx, hardCtx := newTestRuntime()
+		entered := make(chan struct{})
+		admissionStopped := make(chan struct{})
+		release := make(chan struct{})
+		var hardErrDuringDrain atomic.Value
+
+		rt.loops.start(runCtx, "delivery", func(ctx context.Context) error {
+			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, func(ctx context.Context) error {
+				close(entered)
+				drainCtx := broker.WithDrainContext(ctx, hardCtx)
+				<-drainCtx.Done()
+				close(admissionStopped)
+				<-release
+				hardErrDuringDrain.Store(broker.HardCancelContext(drainCtx).Err() == nil)
+				return drainCtx.Err()
+			})
+		})
+		<-entered
+
+		shutDone := make(chan error, 1)
+		go func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			shutDone <- rt.Shutdown(shutCtx)
+		}()
+
+		<-admissionStopped
+		close(release)
+		if err := <-shutDone; err != nil {
+			t.Fatalf("Shutdown = %v, want nil", err)
+		}
+		if ok, _ := hardErrDuringDrain.Load().(bool); !ok {
+			t.Fatal("hardCtx was canceled before handler finished draining")
+		}
+	})
+
+	t.Run("hard-cancels at deadline", func(t *testing.T) {
+		rt, runCtx, hardCtx := newTestRuntime()
+		entered := make(chan struct{})
+		hardCanceled := make(chan struct{})
+		unblock := make(chan struct{})
+		defer close(unblock)
+
+		rt.loops.start(runCtx, "delivery", func(ctx context.Context) error {
+			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, func(ctx context.Context) error {
+				close(entered)
+				drainCtx := broker.WithDrainContext(ctx, hardCtx)
+				<-drainCtx.Done()
+				<-broker.HardCancelContext(drainCtx).Done()
+				close(hardCanceled)
+				<-unblock
+				return drainCtx.Err()
+			})
+		})
+		<-entered
+
+		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := rt.Shutdown(shutCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown = %v, want DeadlineExceeded", err)
+		}
+		select {
+		case <-hardCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("hardCancel did not fire at shutdown deadline")
+		}
+	})
+}
