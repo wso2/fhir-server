@@ -17,8 +17,11 @@
 package delivery
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -43,8 +46,17 @@ type auditRecord struct {
 	Job            subscription.DeliveryJob `json:"job"`
 }
 
+type malformedAuditRecord struct {
+	Time           time.Time `json:"time"`
+	Topic          string    `json:"topic"`
+	Partition      int32     `json:"partition"`
+	Offset         int64     `json:"offset"`
+	Error          string    `json:"error"`
+	RawValueBase64 string    `json:"rawValueBase64"`
+}
+
 // auditSink receives audit lines. Append must not return until the line is
-// durable; that guarantee is what lets the handler ack after a failed audit.
+// durable; that guarantee is what lets the handler ack after a failed delivery.
 type auditSink interface {
 	Append(line []byte) error
 	Close() error
@@ -63,12 +75,16 @@ type rotatingFile struct {
 	size int64
 }
 
-func newRotatingFile(path string, maxSizeMB, maxBackups int) *rotatingFile {
+func newRotatingFile(path string, maxSizeMB, maxBackups int) (*rotatingFile, error) {
 	maxSize := int64(maxSizeMB) << 20
 	if maxSize <= 0 {
 		maxSize = 100 << 20
 	}
-	return &rotatingFile{path: path, maxSize: maxSize, maxBackups: maxBackups}
+	r := &rotatingFile{path: path, maxSize: maxSize, maxBackups: max(maxBackups, 0)}
+	if err := r.open(); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 func (r *rotatingFile) Append(line []byte) error {
@@ -79,14 +95,22 @@ func (r *rotatingFile) Append(line []byte) error {
 			return err
 		}
 	}
-	if r.size+int64(len(line)) > r.maxSize {
+	if r.size > 0 && r.size+int64(len(line)) > r.maxSize {
 		if err := r.rotate(); err != nil {
 			return err
 		}
 	}
+	previousSize := r.size
 	n, err := r.f.Write(line)
 	r.size += int64(n)
+	if err == nil && n != len(line) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
+		r.size = previousSize
+		if truncateErr := r.f.Truncate(previousSize); truncateErr != nil {
+			return errors.Join(err, fmt.Errorf("delivery: roll back partial audit write: %w", truncateErr))
+		}
 		return err
 	}
 	return r.f.Sync()
@@ -95,17 +119,36 @@ func (r *rotatingFile) Append(line []byte) error {
 func (r *rotatingFile) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.close()
+}
+
+func (r *rotatingFile) close() error {
 	if r.f == nil {
+		r.size = 0
 		return nil
 	}
 	err := r.f.Close()
 	r.f = nil
+	r.size = 0
 	return err
 }
 
 func (r *rotatingFile) open() error {
-	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	dir := filepath.Dir(r.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	_, statErr := os.Stat(r.path)
+	created := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !created {
+		return statErr
+	}
+	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		return err
 	}
 	info, err := f.Stat()
@@ -115,16 +158,47 @@ func (r *rotatingFile) open() error {
 	}
 	r.f = f
 	r.size = info.Size()
+	if err := r.repairPartialTail(); err != nil {
+		r.close()
+		return err
+	}
+	if created {
+		if err := syncParentDir(r.path); err != nil {
+			r.close()
+			return err
+		}
+	}
 	return nil
 }
 
+func (r *rotatingFile) repairPartialTail() error {
+	if r.size == 0 {
+		return nil
+	}
+	last := []byte{0}
+	if _, err := r.f.ReadAt(last, r.size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	n, err := r.f.Write([]byte{'\n'})
+	r.size += int64(n)
+	if err != nil {
+		return err
+	}
+	return r.f.Sync()
+}
+
 func (r *rotatingFile) rotate() error {
-	if r.f != nil {
-		if err := r.f.Close(); err != nil {
+	if err := r.close(); err != nil {
+		return err
+	}
+	if r.maxBackups == 0 {
+		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		r.f = nil
-		r.size = 0
+		return r.open()
 	}
 	for i := r.maxBackups; i >= 1; i-- {
 		src := r.path
@@ -132,13 +206,29 @@ func (r *rotatingFile) rotate() error {
 			src = fmt.Sprintf("%s.%d", r.path, i-1)
 		}
 		dst := fmt.Sprintf("%s.%d", r.path, i)
-		if _, err := os.Stat(src); err != nil {
-			continue
-		}
 		if i == r.maxBackups {
-			_ = os.Remove(dst)
+			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
-		_ = os.Rename(src, dst)
+		if err := os.Rename(src, dst); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
 	}
-	return r.open()
+	if err := r.open(); err != nil {
+		return err
+	}
+	return syncParentDir(r.path)
+}
+
+func syncParentDir(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }

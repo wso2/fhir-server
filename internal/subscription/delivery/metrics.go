@@ -23,29 +23,29 @@ import (
 
 var (
 	deliveredTotal = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "subscription_delivery_delivered_total",
+		Name: "fhir_subscription_delivery_delivered_total",
 		Help: "Total subscription notifications delivered successfully.",
 	})
 	retriedTotal = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "subscription_delivery_retries_total",
+		Name: "fhir_subscription_delivery_retries_total",
 		Help: "Total subscription notification retry attempts.",
 	})
 	discardedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "subscription_delivery_discarded_total",
+		Name: "fhir_subscription_delivery_discarded_total",
 		Help: "Total subscription notifications discarded without delivery.",
 	}, []string{"reason"})
 	auditedTotal = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "subscription_delivery_audited_total",
+		Name: "fhir_subscription_delivery_audited_total",
 		Help: "Total subscription notifications written to the audit file.",
 	})
 	e2ePublishedSeconds = promauto.NewHistogram(prometheus.HistogramOpts{
-		Name:    "subscription_delivery_e2e_published_seconds",
+		Name:    "fhir_subscription_delivery_e2e_published_seconds",
 		Help:    "End-to-end delivery latency from event publication.",
-		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30},
+		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120},
 	})
 	e2eMatchedSeconds = promauto.NewHistogram(prometheus.HistogramOpts{
-		Name:    "subscription_delivery_e2e_matched_seconds",
+		Name:    "fhir_subscription_delivery_e2e_matched_seconds",
 		Help:    "End-to-end delivery latency from subscription match.",
-		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30},
+		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120},
 	})
 )

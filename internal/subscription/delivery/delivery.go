@@ -15,42 +15,49 @@
 // under the License.
 
 // Package delivery runs the rest-hook delivery stage of the subscription
-// pipeline: it consumes DeliveryJob messages, re-reads the Subscription, POSTs
-// the notification to its channel endpoint, retries transient failures with
-// backoff, and appends unrecoverable failures to the audit file before acking.
+// pipeline, including retries, revocation checks, and terminal-failure audits.
 package delivery
 
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
+	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wso2/fhir-server/internal/broker"
-	"github.com/wso2/fhir-server/internal/fhirxml"
 	"github.com/wso2/fhir-server/internal/subscription"
+	"golang.org/x/net/http/httpguts"
 )
+
+const maxResponseDrainBytes = 64 << 10
 
 // Options configure delivery. Values map one-to-one onto the subscriptions
 // config block; the integrator resolves env > YAML > defaults.
 type Options struct {
-	Timeout             time.Duration
-	MaxRetries          int
-	InitialDelay        time.Duration
-	MaxDelay            time.Duration
-	Multiplier          float64
-	Jitter              float64
-	AuditPath           string
-	AuditMaxSizeMB      int
-	AuditMaxBackups     int
-	DeleteNotifications bool
+	Timeout              time.Duration
+	MaxRetries           int
+	InitialDelay         time.Duration
+	MaxDelay             time.Duration
+	Multiplier           float64
+	Jitter               float64
+	AllowedEndpoints     []string
+	AllowPrivateNetworks bool
+	AuditPath            string
+	AuditMaxSizeMB       int
+	AuditMaxBackups      int
+	DeleteNotifications  bool
 }
 
 // SubscriptionLookup fetches one Subscription in its tenant, as the stored
@@ -64,6 +71,7 @@ type Deliverer struct {
 	opts   Options
 	lookup SubscriptionLookup
 	client *http.Client
+	policy *endpointPolicy
 	log    *slog.Logger
 	audit  auditSink
 
@@ -72,223 +80,345 @@ type Deliverer struct {
 	randFrac func() float64
 }
 
-// New builds a Deliverer. client may be nil to use http.DefaultClient.
-func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog.Logger) *Deliverer {
-	if client == nil {
-		client = http.DefaultClient
+// New builds a Deliverer and opens its audit sink. Callers must share one
+// Deliverer per AuditPath because independent instances would race on rotation.
+func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog.Logger) (*Deliverer, error) {
+	if lookup == nil {
+		return nil, fmt.Errorf("delivery: subscription lookup must not be nil")
+	}
+	opts.MaxRetries = max(opts.MaxRetries, 0)
+	opts.InitialDelay = max(opts.InitialDelay, 0)
+	if math.IsNaN(opts.Jitter) {
+		opts.Jitter = 0
+	}
+	opts.Jitter = min(max(opts.Jitter, 0), 1)
+	if strings.TrimSpace(opts.AuditPath) == "" {
+		return nil, fmt.Errorf("delivery: audit path must not be blank")
+	}
+	policy, err := newEndpointPolicy(opts.AllowedEndpoints, opts.AllowPrivateNetworks)
+	if err != nil {
+		return nil, err
+	}
+	client, err = secureHTTPClient(client, policy)
+	if err != nil {
+		return nil, err
+	}
+	audit, err := newRotatingFile(opts.AuditPath, opts.AuditMaxSizeMB, opts.AuditMaxBackups)
+	if err != nil {
+		return nil, fmt.Errorf("delivery: open audit sink: %w", err)
 	}
 	if log == nil {
 		log = slog.Default()
 	}
-	d := &Deliverer{
+	return &Deliverer{
 		opts:     opts,
 		lookup:   lookup,
 		client:   client,
+		policy:   policy,
 		log:      log,
+		audit:    audit,
 		now:      time.Now,
 		sleep:    sleepContext,
 		randFrac: rand.Float64,
-	}
-	if opts.AuditPath != "" {
-		d.audit = newRotatingFile(opts.AuditPath, opts.AuditMaxSizeMB, opts.AuditMaxBackups)
-	}
-	return d
+	}, nil
 }
 
-// Close releases the audit file, if any.
+// Close releases the audit file.
 func (d *Deliverer) Close() error {
-	if d.audit == nil {
-		return nil
-	}
+	d.client.CloseIdleConnections()
 	return d.audit.Close()
 }
 
 // Handle processes one DeliveryJob. It returns nil to acknowledge the message.
 func (d *Deliverer) Handle(ctx context.Context, m broker.Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var job subscription.DeliveryJob
 	if err := json.Unmarshal(m.Value, &job); err != nil {
-		d.log.Error("delivery: decode job", "err", err)
-		return fmt.Errorf("delivery: decode job: %w", err)
+		d.log.Error("delivery: decode job", "topic", m.Topic, "partition", m.Partition, "offset", m.Offset, "err", err)
+		return d.auditMalformedMessage(ctx, m, err)
 	}
 	return d.handle(ctx, &job)
 }
 
-func (d *Deliverer) handle(ctx context.Context, job *subscription.DeliveryJob) error {
-	start := d.now()
-
-	sub, found, err := d.lookup.Get(ctx, job.Tenant, job.SubscriptionID)
+func (d *Deliverer) auditMalformedMessage(ctx context.Context, m broker.Message, decodeErr error) error {
+	rec := malformedAuditRecord{
+		Time:           d.now(),
+		Topic:          m.Topic,
+		Partition:      m.Partition,
+		Offset:         m.Offset,
+		Error:          decodeErr.Error(),
+		RawValueBase64: base64.StdEncoding.EncodeToString(m.Value),
+	}
+	line, err := json.Marshal(rec)
 	if err != nil {
+		return fmt.Errorf("delivery: encode malformed-message audit record: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !found {
-		return d.discard(job, "missing")
+	if err := d.audit.Append(append(line, '\n')); err != nil {
+		return fmt.Errorf("delivery: append malformed-message audit record: %w", err)
 	}
-	if status, _ := sub["status"].(string); status != "active" {
-		return d.discard(job, "not-active")
-	}
-	if end, _ := sub["end"].(string); end != "" && pastEnd(end, d.now()) {
-		return d.discard(job, "expired")
-	}
+	auditedTotal.Inc()
+	return nil
+}
 
-	channel, _ := sub["channel"].(map[string]any)
-	if channelType(channel) != "rest-hook" {
-		return d.discard(job, "unsupported-channel")
+func (d *Deliverer) handle(ctx context.Context, job *subscription.DeliveryJob) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	endpoint, _ := channel["endpoint"].(string)
-	if endpoint == "" {
-		return d.discard(job, "no-endpoint")
+	if job.Op == subscription.OpDelete && !d.opts.DeleteNotifications {
+		return d.discard(ctx, job, "deletes-disabled")
 	}
-
-	body, contentType := d.payload(channel, job)
 
 	maxAttempts := d.opts.MaxRetries + 1
+	var lastEndpoint string
 	var lastStatus int
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sub, found, err := d.lookup.Get(ctx, job.Tenant, job.SubscriptionID)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if reason := d.inactiveReason(sub, found, job, d.now()); reason != "" {
+			return d.discard(ctx, job, reason)
+		}
+		channel, _ := sub["channel"].(map[string]any)
+		if channelType(channel) != "rest-hook" {
+			return d.discard(ctx, job, "unsupported-channel")
+		}
+		endpoint, _ := channel["endpoint"].(string)
+		lastEndpoint = sanitizeURL(endpoint)
+		if endpoint == "" {
+			return d.discard(ctx, job, "no-endpoint")
+		}
+
+		attemptStart := d.now()
 		attemptCtx, cancel := attemptTimeout(ctx, d.opts.Timeout)
-		req, err := d.request(attemptCtx, job, endpoint, body, contentType, channel)
+		req, err := d.request(attemptCtx, job, channel)
 		if err != nil {
 			cancel()
-			d.log.Error("delivery: build request", "tenant", job.Tenant, "subscription", job.SubscriptionID, "err", err)
-			return d.writeAudit(job, endpoint, attempt, 0, err.Error())
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			d.log.Error("delivery: build request", "tenant", job.Tenant, "subscription", job.SubscriptionID, "err", safeErrorString(err))
+			return d.writeAudit(ctx, job, endpoint, attempt, 0, safeErrorString(err))
 		}
 		status, retryAfter, err := d.send(req)
 		cancel()
 		lastStatus, lastErr = status, err
-		d.logAttempt(job, attempt, status, err, start)
+		d.logAttempt(job, attempt, status, err, attemptStart)
 
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		if err == nil && status >= 200 && status < 300 {
 			deliveredTotal.Inc()
 			d.observeLatency(job)
 			return nil
 		}
-		if err == nil && !retryable(status) {
-			return d.writeAudit(job, endpoint, attempt, status, "")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
-		if attempt < maxAttempts {
-			retriedTotal.Inc()
-			if err := d.sleep(ctx, d.backoff(attempt-1, retryAfter)); err != nil {
-				return err
-			}
+		if err == nil && !retryable(status) || err != nil && permanentFailure(err) {
+			return d.writeAudit(ctx, job, endpoint, attempt, status, safeErrorString(err))
 		}
+		if attempt == maxAttempts {
+			break
+		}
+		if err := d.sleep(ctx, d.backoff(attempt-1, retryAfter)); err != nil {
+			return err
+		}
+		retriedTotal.Inc()
 	}
-	return d.writeAudit(job, endpoint, maxAttempts, lastStatus, errString(lastErr))
+	return d.writeAudit(ctx, job, lastEndpoint, maxAttempts, lastStatus, safeErrorString(lastErr))
 }
 
-func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, endpoint string, body []byte, contentType string, channel map[string]any) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+func (d *Deliverer) inactiveReason(sub map[string]any, found bool, job *subscription.DeliveryJob, now time.Time) string {
+	if !found {
+		return "missing"
+	}
+	if status, _ := sub["status"].(string); status != "active" {
+		return "not-active"
+	}
+	end, _ := sub["end"].(string)
+	if end == "" {
+		return ""
+	}
+	expired, err := pastEnd(end, now)
 	if err != nil {
-		return nil, err
+		d.log.Warn("delivery: invalid subscription end", "tenant", job.Tenant, "subscription", job.SubscriptionID)
+	}
+	if expired {
+		return "expired"
+	}
+	return ""
+}
+
+func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, channel map[string]any) (*http.Request, error) {
+	endpoint, _ := channel["endpoint"].(string)
+	target, err := url.Parse(endpoint)
+	if err != nil || target.Host == "" || target.Scheme != "http" && target.Scheme != "https" {
+		return nil, permanentError{errors.New("delivery: invalid HTTP endpoint")}
+	}
+	payload, _ := channel["payload"].(string)
+	method := http.MethodPost
+	var body []byte
+	contentType := ""
+	if payload != "" {
+		mediaType, _, err := mime.ParseMediaType(payload)
+		if err != nil {
+			return nil, permanentError{errors.New("delivery: invalid payload content type")}
+		}
+		if mediaType != "application/fhir+json" && mediaType != "application/json" {
+			return nil, permanentError{fmt.Errorf("delivery: unsupported payload content type %q", mediaType)}
+		}
+		if job.ResourceType == "" || job.ID == "" {
+			return nil, permanentError{errors.New("delivery: missing resource type or id for payload delivery")}
+		}
+		target.Path = strings.TrimRight(target.Path, "/") + "/" + url.PathEscape(job.ResourceType) + "/" + url.PathEscape(job.ID)
+		target.RawPath = ""
+		method = http.MethodPut
+		if job.Op == subscription.OpDelete {
+			method = http.MethodDelete
+		} else {
+			body = job.Resource
+			contentType = mediaType
+		}
+	}
+	headers, err := headerList(channel, payload != "")
+	if err != nil {
+		return nil, permanentError{err}
+	}
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), bodyReader)
+	if err != nil {
+		return nil, permanentError{err}
+	}
+	for _, h := range headers {
+		req.Header.Add(h.name, h.value)
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	for _, h := range headerList(channel) {
-		req.Header.Add(h.name, h.value)
-	}
-	if job.Op == subscription.OpDelete {
+	if payload == "" && job.Op == subscription.OpDelete {
 		req.Header.Set("X-FHIR-Event", "delete")
 	}
 	return req, nil
 }
 
-// send performs one POST, returning the response status, the Retry-After value
-// (for 429) and any network-level error.
 func (d *Deliverer) send(req *http.Request) (int, time.Duration, error) {
 	resp, err := d.client.Do(req)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode == http.StatusTooManyRequests {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		return resp.StatusCode, d.retryAfter(resp), nil
 	}
 	return resp.StatusCode, 0, nil
 }
 
-// payload resolves the request body and content type from channel.payload.
-// An absent payload sends an empty body; fhir+xml is converted via fhirxml,
-// falling back to JSON with a warning when the conversion fails.
-func (d *Deliverer) payload(channel map[string]any, job *subscription.DeliveryJob) ([]byte, string) {
-	pt, _ := channel["payload"].(string)
-	switch pt {
-	case "":
-		return nil, ""
-	case "application/fhir+xml", "application/xml":
-		var m map[string]any
-		if err := json.Unmarshal(job.Resource, &m); err == nil {
-			if b, err := fhirxml.ToXML(m); err == nil {
-				return b, pt
-			}
-		}
-		d.log.Warn("delivery: xml conversion failed, sending json", "tenant", job.Tenant, "subscription", job.SubscriptionID)
-		return job.Resource, "application/fhir+json"
-	default:
-		return job.Resource, pt
-	}
-}
-
-// backoff computes the sleep before retry n (0-based), honoring Retry-After
-// for 429 responses. Delay is min(InitialDelay*Multiplier^n, MaxDelay) with
-// +/- Jitter fraction.
+// backoff caps exponential growth before multiplication and uses server hints
+// without jitter so their upper bound remains exact.
 func (d *Deliverer) backoff(n int, retryAfter time.Duration) time.Duration {
 	if retryAfter > 0 {
-		return d.jittered(retryAfter)
+		if d.opts.MaxDelay > 0 && retryAfter > d.opts.MaxDelay {
+			return d.opts.MaxDelay
+		}
+		return retryAfter
 	}
-	mult := d.opts.Multiplier
-	if mult <= 0 {
-		mult = 1
+	multiplier := d.opts.Multiplier
+	if multiplier <= 0 {
+		multiplier = 1
 	}
-	base := d.opts.InitialDelay
-	for i := 0; i < n; i++ {
-		base = time.Duration(float64(base) * mult)
+	limit := d.opts.MaxDelay
+	if limit <= 0 {
+		limit = time.Duration(math.MaxInt64)
 	}
-	if d.opts.MaxDelay > 0 && base > d.opts.MaxDelay {
-		base = d.opts.MaxDelay
+	base := min(max(d.opts.InitialDelay, 0), limit)
+	if base <= 0 {
+		return 0
+	}
+	for i := 0; i < n && base < limit; i++ {
+		next := float64(base) * multiplier
+		if math.IsInf(next, 0) || next >= float64(limit) {
+			base = limit
+			break
+		}
+		base = time.Duration(next)
 	}
 	return d.jittered(base)
 }
 
 func (d *Deliverer) jittered(delay time.Duration) time.Duration {
-	if d.opts.Jitter <= 0 {
-		return delay
+	if delay <= 0 {
+		return 0
 	}
-	f := (d.randFrac()*2 - 1) * d.opts.Jitter
-	return time.Duration(float64(delay) * (1 + f))
+	if d.opts.Jitter > 0 {
+		factor := 1 + (d.randFrac()*2-1)*d.opts.Jitter
+		if factor <= 0 {
+			return 0
+		}
+		scaled := float64(delay) * factor
+		if math.IsInf(scaled, 0) || scaled >= float64(math.MaxInt64) {
+			delay = time.Duration(math.MaxInt64)
+		} else {
+			delay = time.Duration(scaled)
+		}
+	}
+	if d.opts.MaxDelay > 0 && delay > d.opts.MaxDelay {
+		return d.opts.MaxDelay
+	}
+	return delay
 }
 
 func (d *Deliverer) retryAfter(resp *http.Response) time.Duration {
-	ra := resp.Header.Get("Retry-After")
-	if ra == "" {
+	value := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if value == "" {
 		return 0
 	}
 	var delay time.Duration
-	if secs, err := strconv.Atoi(ra); err == nil {
-		delay = time.Duration(secs) * time.Second
-	} else if t, err := http.ParseTime(ra); err == nil {
-		delay = time.Until(t)
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds > math.MaxInt64/int64(time.Second) {
+			delay = time.Duration(math.MaxInt64)
+		} else if seconds > 0 {
+			delay = time.Duration(seconds) * time.Second
+		}
+	} else if at, err := http.ParseTime(value); err == nil {
+		delay = at.Sub(d.now())
 	}
 	if delay <= 0 {
 		return 0
 	}
 	if d.opts.MaxDelay > 0 && delay > d.opts.MaxDelay {
-		delay = d.opts.MaxDelay
+		return d.opts.MaxDelay
 	}
 	return delay
 }
 
-func (d *Deliverer) discard(job *subscription.DeliveryJob, reason string) error {
+func (d *Deliverer) discard(ctx context.Context, job *subscription.DeliveryJob, reason string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	discardedTotal.WithLabelValues(reason).Inc()
 	d.log.Warn("delivery: discard", "tenant", job.Tenant, "subscription", job.SubscriptionID, "reason", reason)
 	return nil
 }
 
-func (d *Deliverer) writeAudit(job *subscription.DeliveryJob, endpoint string, attempts, lastStatus int, lastErr string) error {
-	auditedTotal.Inc()
+func (d *Deliverer) writeAudit(ctx context.Context, job *subscription.DeliveryJob, endpoint string, attempts, lastStatus int, lastErr string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rec := auditRecord{
 		Time:           d.now(),
 		Tenant:         job.Tenant,
@@ -297,25 +427,48 @@ func (d *Deliverer) writeAudit(job *subscription.DeliveryJob, endpoint string, a
 		ID:             job.ID,
 		VersionID:      job.VersionID,
 		Op:             job.Op,
-		Endpoint:       endpoint,
+		Endpoint:       sanitizeURL(endpoint),
 		Attempts:       attempts,
 		LastStatus:     lastStatus,
 		LastError:      lastErr,
-		Job:            *job,
+		Job:            auditedJob(job),
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("delivery: encode audit record: %w", err)
 	}
-	line = append(line, '\n')
-	if d.audit == nil {
-		d.log.Warn("delivery: no audit sink configured", "tenant", job.Tenant, "subscription", job.SubscriptionID)
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if err := d.audit.Append(line); err != nil {
+	if err := d.audit.Append(append(line, '\n')); err != nil {
 		return fmt.Errorf("delivery: append audit record: %w", err)
 	}
+	auditedTotal.Inc()
 	return nil
+}
+
+func auditedJob(job *subscription.DeliveryJob) subscription.DeliveryJob {
+	copy := *job
+	if job.ResourceType != "Subscription" {
+		return copy
+	}
+	var resource map[string]any
+	if err := json.Unmarshal(job.Resource, &resource); err != nil {
+		copy.Resource = json.RawMessage("null")
+		return copy
+	}
+	if channel, _ := resource["channel"].(map[string]any); channel != nil {
+		if _, ok := channel["header"]; ok {
+			channel["header"] = []any{"[redacted]"}
+		}
+	}
+	encoded, err := json.Marshal(resource)
+	if err != nil {
+		copy.Resource = json.RawMessage("null")
+		return copy
+	}
+	copy.Resource = encoded
+	return copy
 }
 
 func (d *Deliverer) logAttempt(job *subscription.DeliveryJob, attempt, status int, err error, start time.Time) {
@@ -325,10 +478,10 @@ func (d *Deliverer) logAttempt(job *subscription.DeliveryJob, attempt, status in
 		"resource", job.ResourceType + "/" + job.ID,
 		"attempt", attempt,
 		"status", status,
-		"latency", d.now().Sub(start),
+		"latency", max(d.now().Sub(start), 0),
 	}
 	if err != nil {
-		attrs = append(attrs, "err", err)
+		attrs = append(attrs, "err", safeErrorString(err))
 	}
 	d.log.Info("delivery: attempt", attrs...)
 }
@@ -336,11 +489,51 @@ func (d *Deliverer) logAttempt(job *subscription.DeliveryJob, attempt, status in
 func (d *Deliverer) observeLatency(job *subscription.DeliveryJob) {
 	now := d.now()
 	if !job.PublishedAt.IsZero() {
-		e2ePublishedSeconds.Observe(now.Sub(job.PublishedAt).Seconds())
+		e2ePublishedSeconds.Observe(max(now.Sub(job.PublishedAt), 0).Seconds())
 	}
 	if !job.MatchedAt.IsZero() {
-		e2eMatchedSeconds.Observe(now.Sub(job.MatchedAt).Seconds())
+		e2eMatchedSeconds.Observe(max(now.Sub(job.MatchedAt), 0).Seconds())
 	}
+}
+
+type permanentError struct {
+	err error
+}
+
+func (e permanentError) Error() string { return e.err.Error() }
+func (e permanentError) Unwrap() error { return e.err }
+
+func permanentFailure(err error) bool {
+	var permanent permanentError
+	return errors.As(err, &permanent) || errors.Is(err, errDestinationNotAllowed)
+}
+
+func safeErrorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlError *url.Error
+	if errors.As(err, &urlError) {
+		return fmt.Sprintf("%s %s: %s", urlError.Op, sanitizeURL(urlError.URL), safeErrorString(urlError.Err))
+	}
+	var permanent permanentError
+	if errors.As(err, &permanent) {
+		return safeErrorString(permanent.err)
+	}
+	return err.Error()
+}
+
+func sanitizeURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid URL>"
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String()
 }
 
 type header struct {
@@ -353,30 +546,46 @@ func channelType(channel map[string]any) string {
 	return t
 }
 
-func headerList(channel map[string]any) []header {
-	raw, _ := channel["header"].([]any)
-	out := make([]header, 0, len(raw))
-	for _, r := range raw {
-		s, ok := r.(string)
-		if !ok {
-			continue
-		}
-		name, value, found := strings.Cut(s, ":")
-		if !found {
-			continue
-		}
-		out = append(out, header{strings.TrimSpace(name), strings.TrimSpace(value)})
+func headerList(channel map[string]any, hasPayload bool) ([]header, error) {
+	raw, exists := channel["header"]
+	if !exists || raw == nil {
+		return nil, nil
 	}
-	return out
+	entries, ok := raw.([]any)
+	if !ok {
+		return nil, errors.New("delivery: channel.header must be an array")
+	}
+	out := make([]header, 0, len(entries))
+	for _, entry := range entries {
+		value, ok := entry.(string)
+		if !ok {
+			return nil, errors.New("delivery: channel.header entries must be strings")
+		}
+		name, value, found := strings.Cut(value, ":")
+		if !found {
+			return nil, errors.New("delivery: channel.header entry must contain a colon")
+		}
+		h := header{strings.TrimSpace(name), strings.TrimSpace(value)}
+		if !httpguts.ValidHeaderFieldName(h.name) {
+			return nil, errors.New("delivery: invalid channel.header name")
+		}
+		if !httpguts.ValidHeaderFieldValue(h.value) {
+			return nil, errors.New("delivery: invalid channel.header value")
+		}
+		if hasPayload && strings.EqualFold(h.name, "Content-Type") {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out, nil
 }
 
-// pastEnd reports whether end (an FHIR instant) is before now.
-func pastEnd(end string, now time.Time) bool {
+func pastEnd(end string, now time.Time) (bool, error) {
 	t, err := time.Parse(time.RFC3339Nano, end)
 	if err != nil {
-		return false
+		return false, err
 	}
-	return now.After(t)
+	return !now.Before(t), nil
 }
 
 func retryable(status int) bool {
@@ -392,23 +601,16 @@ func attemptTimeout(ctx context.Context, timeout time.Duration) (context.Context
 	return context.WithTimeout(ctx, timeout)
 }
 
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
 		return ctx.Err()
 	}
-	t := time.NewTimer(d)
-	defer t.Stop()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-t.C:
+	case <-timer.C:
 		return nil
 	}
-}
-
-func errString(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
 }
