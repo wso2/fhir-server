@@ -35,6 +35,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/wso2/fhir-server/internal/broker"
+	"github.com/wso2/fhir-server/internal/config"
 	"github.com/wso2/fhir-server/internal/store"
 	"github.com/wso2/fhir-server/internal/subscription"
 	"github.com/wso2/fhir-server/internal/subscription/delivery"
@@ -850,5 +851,14 @@ func TestRuntimeWaitClosedBounded(t *testing.T) {
 	defer cancel2()
 	if err := rt.WaitClosed(wait2); err != nil {
 		t.Fatalf("WaitClosed after release = %v, want nil", err)
+	}
+}
+
+func TestDelivererOptionsPropagateProxy(t *testing.T) {
+	cfg := config.SubscriptionsConfig{
+		Delivery: config.SubscriptionDeliveryConfig{Proxy: "http://proxy.internal:3128"},
+	}
+	if got := delivererOptions(cfg).Proxy; got != cfg.Delivery.Proxy {
+		t.Fatalf("delivery proxy = %q, want %q", got, cfg.Delivery.Proxy)
 	}
 }

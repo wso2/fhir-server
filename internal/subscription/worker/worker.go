@@ -124,21 +124,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		DeleteNotifications: cfg.DeleteNotifications,
 		Logger:              log,
 	})
-	deliverer, err := delivery.New(delivery.Options{
-		Timeout:              cfg.Delivery.Timeout,
-		MaxRetries:           cfg.Delivery.Retry.MaxRetries,
-		InitialDelay:         cfg.Delivery.Retry.InitialDelay,
-		MaxDelay:             cfg.Delivery.Retry.MaxDelay,
-		Multiplier:           cfg.Delivery.Retry.Multiplier,
-		Jitter:               cfg.Delivery.Retry.Jitter,
-		AllowedEndpoints:     cfg.Delivery.AllowedEndpoints,
-		AllowPrivateNetworks: cfg.Delivery.AllowPrivateNetworks,
-		Proxy:                cfg.Delivery.Proxy,
-		AuditPath:            cfg.Audit.Path,
-		AuditMaxSizeMB:       cfg.Audit.MaxSizeMB,
-		AuditMaxBackups:      cfg.Audit.MaxBackups,
-		DeleteNotifications:  cfg.DeleteNotifications,
-	}, newStoreLookup(opts.Store, log), opts.Client, log)
+	deliverer, err := delivery.New(delivererOptions(cfg), newStoreLookup(opts.Store, log), opts.Client, log)
 	if err != nil {
 		return nil, fmt.Errorf("build subscription deliverer: %w", err)
 	}
@@ -182,6 +168,24 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		"broker", cfg.Broker.Type, "matchingWorkers", cfg.Workers.Matching,
 		"deliveryWorkers", cfg.Workers.Delivery, "deleteNotifications", cfg.DeleteNotifications)
 	return r, nil
+}
+
+func delivererOptions(cfg config.SubscriptionsConfig) delivery.Options {
+	return delivery.Options{
+		Timeout:              cfg.Delivery.Timeout,
+		MaxRetries:           cfg.Delivery.Retry.MaxRetries,
+		InitialDelay:         cfg.Delivery.Retry.InitialDelay,
+		MaxDelay:             cfg.Delivery.Retry.MaxDelay,
+		Multiplier:           cfg.Delivery.Retry.Multiplier,
+		Jitter:               cfg.Delivery.Retry.Jitter,
+		AllowedEndpoints:     cfg.Delivery.AllowedEndpoints,
+		AllowPrivateNetworks: cfg.Delivery.AllowPrivateNetworks,
+		Proxy:                cfg.Delivery.Proxy,
+		AuditPath:            cfg.Audit.Path,
+		AuditMaxSizeMB:       cfg.Audit.MaxSizeMB,
+		AuditMaxBackups:      cfg.Audit.MaxBackups,
+		DeleteNotifications:  cfg.DeleteNotifications,
+	}
 }
 
 func consumeLoop(
