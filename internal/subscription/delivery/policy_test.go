@@ -949,3 +949,16 @@ func TestEmptyProxyIgnoresEnvironmentProxyVars(t *testing.T) {
 		t.Fatalf("targetHits = %d, proxyHits = %d; want 1 and 0", targetHits.Load(), proxyHits.Load())
 	}
 }
+
+func TestAllowlistNormalizesMappedIPv4Prefixes(t *testing.T) {
+	p, err := newEndpointPolicy([]string{"::ffff:10.0.0.0/120"}, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.ipInAllowlist(netip.MustParseAddr("10.0.0.5")) {
+		t.Fatal("mapped IPv4 prefix must match its unmapped address")
+	}
+	if p.ipInAllowlist(netip.MustParseAddr("10.0.1.5")) {
+		t.Fatal("mapped IPv4 prefix must not match outside its range")
+	}
+}
