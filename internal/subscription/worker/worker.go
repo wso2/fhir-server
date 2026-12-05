@@ -78,8 +78,9 @@ type Runtime struct {
 	closeFn   func() error // nil uses deliverer.Close; overridable in tests
 }
 
-// Start launches the cache listener and one consumer per stage. The loops run
-// until ctx is canceled or Shutdown is called.
+// Start launches the cache listener and one consumer per stage. Shutdown must
+// be called to drain handlers and release resources; canceling ctx only stops
+// consumer admission.
 func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if opts.Broker == nil || opts.Store == nil || opts.Pool == nil || opts.Registry == nil {
 		return nil, errors.New("subscription workers require a broker, store, pool and registry")
