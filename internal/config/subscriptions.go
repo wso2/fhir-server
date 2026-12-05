@@ -82,6 +82,7 @@ type SubscriptionWorkers struct {
 	Delivery int
 }
 
+// SubscriptionDeliveryConfig configures rest-hook delivery; egress HTTP proxies are never used so the dial policy cannot be bypassed.
 type SubscriptionDeliveryConfig struct {
 	Timeout              time.Duration
 	AllowedEndpoints     []string
