@@ -118,9 +118,9 @@ persistence:
     accessMode: ReadWriteOnce
 
 # Probes target the server's own health endpoints (see internal/handler/router.go):
-# /health/live is 200 as soon as the process is up; /health/ready is 503 until any
 # /health/live is 200 as soon as the process is up; /health/ready is 503 until all
-# configured Implementation Guide load attempts complete AND PostgreSQL answers a ping,
+# configured Implementation Guide load attempts complete AND PostgreSQL answers a ping.
+# /health/subscriptions is for alerting on subscription pipeline health, not a probe.
 probes:
   startup:
     enabled: true

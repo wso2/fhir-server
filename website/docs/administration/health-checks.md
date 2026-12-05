@@ -13,6 +13,7 @@ cannot serve it yet.
 | --- | --- | --- |
 | `/health/live` | Is the process up and serving HTTP? | Liveness probe — restart the container when this fails |
 | `/health/ready` | Has startup work finished and is PostgreSQL reachable, so FHIR traffic can be served? | Readiness probe — add or remove the instance from the load balancer |
+| `/health/subscriptions` | Are the subscription worker loops and the Postgres listener healthy? | Alerting only, never wire it to a probe |
 
 Both are outside the FHIR base path, so they need no FHIR content type and are unaffected by
 tenancy.
@@ -51,6 +52,30 @@ Each call pings PostgreSQL with a 2-second timeout and uses the result directly,
 database drops the instance from the load balancer on the next probe and recovery is visible just as
 quickly. Readiness does **not** probe the terminology server; monitor that separately — see
 [Observability](./observability.md).
+
+Readiness also does not include subscription health. A Kafka or broker-plugin outage stops
+notifications but must not take the FHIR API out of the load balancer. Use
+`/health/subscriptions` for that signal instead.
+
+## Subscription health
+
+```bash title="Request"
+curl -i http://localhost:9090/health/subscriptions
+```
+
+```json title="Response"
+{
+  "status": "ok",
+  "loops": {"cache": true, "matching": true, "delivery": true},
+  "listener": {"healthy": true, "listening": true}
+}
+```
+
+It returns `200` with `status: ok`, `503` with `status: unhealthy`, or `200` with
+`status: disabled` when subscriptions are off. A loop counts as healthy only after its consumer has
+joined, and a listener that keeps reconnecting stays unhealthy until a connection holds. Alert on
+`fhir_subscription_worker_healthy{component="matching"}`, `{component="delivery"}` and
+`{component="listener"}`. See [Subscriptions](./subscriptions.md).
 
 ## Wiring probes in Kubernetes
 

@@ -62,6 +62,7 @@ const sidebars: SidebarsConfig = {
         'administration/deployment',
         'administration/configuration',
         'administration/multi-tenancy',
+        'administration/subscriptions',
         'administration/health-checks',
         'administration/observability',
       ],
