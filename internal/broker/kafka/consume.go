@@ -49,6 +49,7 @@ type partitionConsumer struct {
 }
 
 type groupConsumer struct {
+	topic        string
 	admissionCtx context.Context
 	handlerCtx   context.Context
 	handler      broker.Handler
@@ -85,6 +86,7 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 	defer cancelHandlers()
 
 	c := &groupConsumer{
+		topic:        topic,
 		admissionCtx: admissionCtx,
 		handlerCtx:   handlerCtx,
 		handler:      h,
@@ -205,6 +207,7 @@ func (c *groupConsumer) partitionDone() {
 }
 
 func (c *groupConsumer) drain(cl *kgo.Client) {
+	cl.PauseFetchTopics(c.topic)
 	c.mu.Lock()
 	c.draining = true
 	idle := make(chan struct{})
@@ -270,7 +273,7 @@ func (w *partitionConsumer) run(ctx, admissionCtx context.Context, cl *kgo.Clien
 				if ctx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}
-				if !handleRecord(ctx, handler, record) {
+				if !handleRecord(ctx, admissionCtx, handler, record) {
 					return
 				}
 				cl.MarkCommitRecords(record)
@@ -282,7 +285,7 @@ func (w *partitionConsumer) run(ctx, admissionCtx context.Context, cl *kgo.Clien
 	}
 }
 
-func handleRecord(ctx context.Context, h broker.Handler, record *kgo.Record) bool {
+func handleRecord(ctx, admissionCtx context.Context, h broker.Handler, record *kgo.Record) bool {
 	msg := broker.Message{
 		Topic: record.Topic, Key: string(record.Key), Value: record.Value,
 		Partition: record.Partition, Offset: record.Offset,
@@ -299,9 +302,9 @@ func handleRecord(ctx context.Context, h broker.Handler, record *kgo.Record) boo
 			stuckPartitions.Dec()
 		}
 	}()
-	return broker.HandleWithRetry(ctx, func(ctx context.Context, msg broker.Message) error {
+	return broker.HandleWithRetry(ctx, admissionCtx, func(ctx context.Context, msg broker.Message) error {
 		err := h(ctx, msg)
-		if err != nil && ctx.Err() == nil && !stuck {
+		if err != nil && ctx.Err() == nil && admissionCtx.Err() == nil && !stuck {
 			stuckPartitions.Inc()
 			stuck = true
 		}

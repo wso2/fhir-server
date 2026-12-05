@@ -22,6 +22,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -406,6 +407,41 @@ func TestConsumeGracefulDrainAndDeadline(t *testing.T) {
 			await(t, stream.halfClosed)
 			if len(stream.sent) != 0 {
 				t.Fatalf("unexpected ack sent after hard-cancel: %v", <-stream.sent)
+			}
+			close(stream.received)
+			if err := await(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Consume returned %v, want context.Canceled", err)
+			}
+		})
+	})
+
+	t.Run("stops retrying in backoff when admission stops without ack", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			admissionCtx, cancelAdmission := context.WithCancel(context.Background())
+			defer cancelAdmission()
+			hardCtx, cancelHard := context.WithCancel(context.Background())
+			defer cancelHard()
+
+			stream := newScriptedStream()
+			failed := make(chan struct{})
+			var attempts atomic.Int32
+			done := stream.consume(broker.WithDrainContext(admissionCtx, hardCtx), func(context.Context, broker.Message) error {
+				if attempts.Add(1) == 1 {
+					close(failed)
+				}
+				return errors.New("transient failure")
+			})
+			await(t, stream.sent)
+			stream.deliver(1, 1)
+			await(t, failed)
+
+			cancelAdmission()
+			await(t, stream.halfClosed)
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("handler attempts = %d, want 1", got)
+			}
+			if len(stream.sent) != 0 {
+				t.Fatalf("unexpected ack sent after failed drain: %v", <-stream.sent)
 			}
 			close(stream.received)
 			if err := await(t, done); !errors.Is(err, context.Canceled) {
