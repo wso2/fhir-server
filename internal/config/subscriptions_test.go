@@ -42,7 +42,7 @@ func TestSubscriptionDefaultsMatchExample(t *testing.T) {
 	}
 	if cfg.Enabled || cfg.DeleteNotifications || cfg.Broker.Type != "kafka" ||
 		cfg.Broker.Kafka.MetadataRefresh != time.Minute || cfg.Delivery.Retry.MaxRetries != 5 ||
-		len(cfg.Delivery.AllowedEndpoints) != 0 || cfg.Delivery.AllowPrivateNetworks {
+		len(cfg.Delivery.AllowedEndpoints) != 0 || cfg.Delivery.AllowPrivateNetworks || cfg.Delivery.Proxy != "" {
 		t.Fatal("unexpected subscription defaults")
 	}
 }
@@ -66,6 +66,7 @@ subscriptions:
   delivery:
     allowedEndpoints: [yaml.example.org, "10.0.0.0/8"]
     allowPrivateNetworks: true
+    proxy: http://yaml-proxy.internal:3128
     retry: {maxRetries: 4, jitter: 0.3}
   audit: {maxBackups: 4}
 `
@@ -81,6 +82,7 @@ subscriptions:
 	t.Setenv("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "45s")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS", "*.example.org, 192.0.2.0/24")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS", "false")
+	t.Setenv("SUBSCRIPTIONS_DELIVERY_PROXY", "https://proxyuser:proxypass@env-proxy.internal:8443")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "0")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_JITTER", "0")
 	t.Setenv("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "0")
@@ -109,7 +111,8 @@ subscriptions:
 	if s.Delivery.Retry.MaxRetries != 0 || s.Delivery.Retry.Jitter != 0 || s.Audit.MaxBackups != 0 {
 		t.Fatal("zero-valued overrides were not applied")
 	}
-	if !reflect.DeepEqual(s.Delivery.AllowedEndpoints, []string{"*.example.org", "192.0.2.0/24"}) || s.Delivery.AllowPrivateNetworks {
+	if !reflect.DeepEqual(s.Delivery.AllowedEndpoints, []string{"*.example.org", "192.0.2.0/24"}) ||
+		s.Delivery.AllowPrivateNetworks || s.Delivery.Proxy != "https://proxyuser:proxypass@env-proxy.internal:8443" {
 		t.Fatal("delivery network policy overrides were not resolved as expected")
 	}
 }
@@ -149,6 +152,13 @@ func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS": "example.org,"}, "SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS": "https://example.org"}, "SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS": "maybe"}, "SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_PROXY": "socks5://proxy.internal:1080"}, "SUBSCRIPTIONS_DELIVERY_PROXY"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_PROXY": "proxy.internal:3128"}, "SUBSCRIPTIONS_DELIVERY_PROXY"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_PROXY": "http:///path"}, "SUBSCRIPTIONS_DELIVERY_PROXY"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_PROXY": "http://:3128"}, "SUBSCRIPTIONS_DELIVERY_PROXY"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_PROXY": "http://proxy.internal:"}, "SUBSCRIPTIONS_DELIVERY_PROXY"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_PROXY": "http://proxy.internal:70000"}, "SUBSCRIPTIONS_DELIVERY_PROXY"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_PROXY": "   "}, "SUBSCRIPTIONS_DELIVERY_PROXY"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.want, func(t *testing.T) {
@@ -158,6 +168,49 @@ func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
 			_, err := config.LoadFromPath("")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want an error naming %s", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubscriptionDeliveryProxyValidationNeverEchoesUserinfo(t *testing.T) {
+	for _, raw := range []string{
+		"socks5://proxyuser:super-secret@proxy.internal:1080",
+		"http://proxyuser:super-secret@bad host:3128",
+		"http://proxyuser:super-secret@",
+		"http://proxyuser:super-secret@proxy.internal:99999",
+		"http://proxyuser:super-secret@proxy.internal:",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("SUBSCRIPTIONS_DELIVERY_PROXY", raw)
+			_, err := config.LoadFromPath("")
+			if err == nil {
+				t.Fatalf("accepted invalid proxy %q", raw)
+			}
+			for _, secret := range []string{"proxyuser", "super-secret"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error echoed %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSubscriptionDeliveryProxyAcceptsValidURLs(t *testing.T) {
+	for _, raw := range []string{
+		"http://proxy.internal:3128",
+		"https://proxy.internal",
+		"http://user:pass@127.0.0.1:3128",
+		"http://[::1]:3128",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("SUBSCRIPTIONS_DELIVERY_PROXY", raw)
+			cfg, err := config.LoadFromPath("")
+			if err != nil {
+				t.Fatalf("rejected valid proxy %q: %v", raw, err)
+			}
+			if cfg.Subscriptions.Delivery.Proxy != raw {
+				t.Fatalf("Proxy = %q, want %q", cfg.Subscriptions.Delivery.Proxy, raw)
 			}
 		})
 	}

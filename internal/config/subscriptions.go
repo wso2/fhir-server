@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -82,11 +83,13 @@ type SubscriptionWorkers struct {
 	Delivery int
 }
 
-// SubscriptionDeliveryConfig configures rest-hook delivery; egress HTTP proxies are never used so the dial policy cannot be bypassed.
+// SubscriptionDeliveryConfig configures rest-hook delivery; when Proxy is set,
+// the proxy resolves destinations again and owns final egress policy.
 type SubscriptionDeliveryConfig struct {
 	Timeout              time.Duration
 	AllowedEndpoints     []string
 	AllowPrivateNetworks bool
+	Proxy                string
 	Retry                SubscriptionRetryConfig
 }
 
@@ -122,6 +125,7 @@ type fileSubscriptions struct {
 		Timeout              string   `yaml:"timeout"`
 		AllowedEndpoints     []string `yaml:"allowedEndpoints"`
 		AllowPrivateNetworks *bool    `yaml:"allowPrivateNetworks"`
+		Proxy                string   `yaml:"proxy"`
 		Retry                struct {
 			MaxRetries   *int     `yaml:"maxRetries"`
 			InitialDelay string   `yaml:"initialDelay"`
@@ -302,6 +306,12 @@ func resolveSubscriptionDelivery(f fileSubscriptions) (SubscriptionDeliveryConfi
 	if d.AllowPrivateNetworks, err = resolveBoolSetting(false, f.Delivery.AllowPrivateNetworks, "SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS"); err != nil {
 		return d, err
 	}
+	d.Proxy = pick(os.Getenv("SUBSCRIPTIONS_DELIVERY_PROXY"), f.Delivery.Proxy)
+	if d.Proxy != "" {
+		if err := validateDeliveryProxyURL(d.Proxy); err != nil {
+			return d, err
+		}
+	}
 	r := &d.Retry
 	rf := f.Delivery.Retry
 	if r.MaxRetries, err = resolveIntTunable("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "subscriptions.delivery.retry.maxRetries", rf.MaxRetries, 5, 0, math.MaxInt); err != nil {
@@ -348,6 +358,27 @@ func validAllowedSubscriptionEndpoint(entry string) bool {
 		}
 	}
 	return true
+}
+
+func validateDeliveryProxyURL(raw string) error {
+	// Never echo the raw URL or url.Parse error because proxy URLs may carry credentials.
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: must be an http or https URL with a host")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Hostname() == "" {
+		return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: must be an http or https URL with a host")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: invalid port")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: invalid port")
+		}
+	}
+	return nil
 }
 
 func subscriptionDuration(envVar, fileKey, raw string, def time.Duration) (time.Duration, error) {
