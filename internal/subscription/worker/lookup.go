@@ -19,6 +19,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/wso2/fhir-server/internal/store"
 	"github.com/wso2/fhir-server/internal/subscription/delivery"
@@ -31,14 +32,29 @@ type StoreReader interface {
 }
 
 // NewStoreLookup adapts a store read into delivery.SubscriptionLookup. A
-// missing or soft-deleted Subscription is reported as not found.
+// missing, soft-deleted, or invalid-tenant Subscription is reported as not found.
 func NewStoreLookup(s StoreReader) delivery.SubscriptionLookup {
-	return storeLookup{store: s}
+	return newStoreLookup(s, nil)
 }
 
-type storeLookup struct{ store StoreReader }
+func newStoreLookup(s StoreReader, log *slog.Logger) delivery.SubscriptionLookup {
+	return storeLookup{store: s, log: log}
+}
+
+type storeLookup struct {
+	store StoreReader
+	log   *slog.Logger
+}
 
 func (l storeLookup) Get(ctx context.Context, tenantID, id string) (map[string]any, bool, error) {
+	if !tenant.Valid(tenantID) {
+		log := l.log
+		if log == nil {
+			log = slog.Default()
+		}
+		log.WarnContext(ctx, "subscription lookup rejected invalid tenant", "tenant", tenantID, "subscription", id)
+		return nil, false, nil
+	}
 	sub, err := l.store.Read(tenant.WithTenant(ctx, tenantID), "Subscription", id)
 	if err != nil {
 		var notFound store.NotFoundError

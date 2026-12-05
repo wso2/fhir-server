@@ -17,9 +17,12 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +34,7 @@ import (
 	"github.com/wso2/fhir-server/internal/index"
 	"github.com/wso2/fhir-server/internal/searchparam"
 	"github.com/wso2/fhir-server/internal/subscription"
+	"github.com/wso2/fhir-server/internal/subscription/treecache"
 )
 
 func testRegistry() *searchparam.Registry {
@@ -132,8 +136,11 @@ func newTestMatcher(cfg MatcherConfig) *Matcher {
 	if cfg.Topic == "" {
 		cfg.Topic = "delivery"
 	}
+	if cfg.Registry == nil && cfg.Extractor == nil {
+		cfg.Registry = testRegistry()
+	}
 	if cfg.Extractor == nil {
-		cfg.Extractor = index.New(testRegistry())
+		cfg.Extractor = index.New(cfg.Registry)
 	}
 	return NewMatcher(cfg)
 }
@@ -262,11 +269,11 @@ func TestMatcherPoisonEventsAcked(t *testing.T) {
 		reason string
 	}{
 		{"undecodable value", broker.Message{Value: []byte("{")}, "decode"},
-		{"undecodable resource", func() broker.Message {
+		{"non-object resource", func() broker.Message {
 			ev := testEvent(subscription.OpCreate)
 			ev.Resource = json.RawMessage(`"not-an-object"`)
 			return eventMessage(t, ev)
-		}(), "extract"},
+		}(), "invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := testutil.ToFloat64(skippedTotal.WithLabelValues(tc.reason))
@@ -280,6 +287,64 @@ func TestMatcherPoisonEventsAcked(t *testing.T) {
 	}
 	if len(pub.jobs()) != 0 {
 		t.Fatalf("poison events published %+v", pub.jobs())
+	}
+}
+
+type countingCache struct {
+	calls int
+	inner TreeCache
+}
+
+func (c *countingCache) Get(ctx context.Context, tenant, resourceType string) (*subscription.Tree, int64, bool, error) {
+	c.calls++
+	return c.inner.Get(ctx, tenant, resourceType)
+}
+
+func TestMatcherPoisonEnvelopeSkipsBeforeCacheAndWarns(t *testing.T) {
+	reg := testRegistry()
+	for _, tc := range []struct {
+		name   string
+		mutate func(*subscription.MatchEvent)
+	}{
+		{"invalid nonempty tenant", func(ev *subscription.MatchEvent) { ev.Tenant = "bad/tenant" }},
+		{"invalid resource type syntax", func(ev *subscription.MatchEvent) { ev.ResourceType = "bad/type" }},
+		{"unknown resource type", func(ev *subscription.MatchEvent) { ev.ResourceType = "Patient" }},
+		{"empty id", func(ev *subscription.MatchEvent) { ev.ID = "" }},
+		{"unknown op", func(ev *subscription.MatchEvent) { ev.Op = "patch" }},
+		{"null resource", func(ev *subscription.MatchEvent) { ev.Resource = json.RawMessage("null") }},
+		{"missing resource", func(ev *subscription.MatchEvent) { ev.Resource = nil }},
+		{"array resource", func(ev *subscription.MatchEvent) { ev.Resource = json.RawMessage("[]") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cache := &countingCache{inner: treecache.New(nil)}
+			pub := &fakePublisher{}
+			m := newTestMatcher(MatcherConfig{
+				Publisher: pub,
+				Cache:     cache,
+				Registry:  reg,
+				Extractor: index.New(reg),
+				Logger:    slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})),
+			})
+			ev := testEvent(subscription.OpCreate)
+			tc.mutate(&ev)
+			before := testutil.ToFloat64(skippedTotal.WithLabelValues("invalid"))
+			if err := m.Handle(context.Background(), eventMessage(t, ev)); err != nil {
+				t.Fatalf("poison envelope must be acked, got %v", err)
+			}
+			if cache.calls != 0 {
+				t.Fatalf("cache.Get called %d times, want 0", cache.calls)
+			}
+			if got := testutil.ToFloat64(skippedTotal.WithLabelValues("invalid")); got != before+1 {
+				t.Fatalf("skip counter invalid = %v, want %v", got, before+1)
+			}
+			if !strings.Contains(logs.String(), "level=WARN") {
+				t.Fatalf("expected WARN log for invalid envelope, got %q", logs.String())
+			}
+			if len(pub.jobs()) != 0 {
+				t.Fatalf("published jobs for invalid envelope: %+v", pub.jobs())
+			}
+		})
 	}
 }
 

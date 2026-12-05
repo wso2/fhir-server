@@ -17,16 +17,23 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"time"
 
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/index"
+	"github.com/wso2/fhir-server/internal/searchparam"
 	"github.com/wso2/fhir-server/internal/subscription"
+	"github.com/wso2/fhir-server/internal/tenant"
 )
+
+var resourceTypePattern = regexp.MustCompile(`^[A-Z][A-Za-z0-9]{0,99}$`)
 
 // Publisher writes delivery jobs to the broker; Publish returns once acked.
 type Publisher interface {
@@ -44,6 +51,7 @@ type MatcherConfig struct {
 	Publisher           Publisher
 	Cache               TreeCache
 	Extractor           *index.Extractor
+	Registry            *searchparam.Registry
 	Fallback            func(subscription.MatchEvent) subscription.Fallback
 	Topic               string
 	DeleteNotifications bool
@@ -57,6 +65,7 @@ type Matcher struct {
 	publisher           Publisher
 	cache               TreeCache
 	ext                 *index.Extractor
+	registry            *searchparam.Registry
 	fallback            func(subscription.MatchEvent) subscription.Fallback
 	topic               string
 	deleteNotifications bool
@@ -72,6 +81,7 @@ func NewMatcher(cfg MatcherConfig) *Matcher {
 		publisher:           cfg.Publisher,
 		cache:               cfg.Cache,
 		ext:                 cfg.Extractor,
+		registry:            cfg.Registry,
 		fallback:            cfg.Fallback,
 		topic:               cfg.Topic,
 		deleteNotifications: cfg.DeleteNotifications,
@@ -82,7 +92,7 @@ func NewMatcher(cfg MatcherConfig) *Matcher {
 // Handle processes one MatchEvent. It returns nil only after every delivery
 // job is acked; any transient error is returned so the event is redelivered
 // (at-least-once, duplicates acceptable). Poison events that can never succeed
-// (undecodable value or resource) are logged, counted and acked.
+// (undecodable value or invalid envelope) are logged, counted and acked.
 func (m *Matcher) Handle(ctx context.Context, msg broker.Message) error {
 	start := time.Now()
 	var ev subscription.MatchEvent
@@ -90,8 +100,8 @@ func (m *Matcher) Handle(ctx context.Context, msg broker.Message) error {
 		m.skip(ctx, ev, "decode", msg, err)
 		return nil
 	}
-	if ev.Tenant == "" || ev.ResourceType == "" {
-		m.skip(ctx, ev, "invalid", msg, nil)
+	if err := m.validateEvent(ev); err != nil {
+		m.skip(ctx, ev, "invalid", msg, err)
 		return nil
 	}
 	if ev.Op == subscription.OpDelete && !m.deleteNotifications {
@@ -151,6 +161,31 @@ func (m *Matcher) Handle(ctx context.Context, msg broker.Message) error {
 	m.log.DebugContext(ctx, "subscription event matched",
 		"tenant", ev.Tenant, "type", ev.ResourceType, "id", ev.ID,
 		"version", ev.VersionID, "op", ev.Op, "matches", len(ids), "latency", time.Since(start))
+	return nil
+}
+
+func (m *Matcher) validateEvent(ev subscription.MatchEvent) error {
+	if !tenant.Valid(ev.Tenant) {
+		return fmt.Errorf("invalid tenant %q", ev.Tenant)
+	}
+	if !resourceTypePattern.MatchString(ev.ResourceType) {
+		return fmt.Errorf("invalid resource type %q", ev.ResourceType)
+	}
+	if m.registry != nil && !subscription.KnownType(m.registry, ev.ResourceType) {
+		return fmt.Errorf("unknown resource type %q", ev.ResourceType)
+	}
+	if ev.ID == "" {
+		return errors.New("missing resource id")
+	}
+	switch ev.Op {
+	case subscription.OpCreate, subscription.OpUpdate, subscription.OpDelete:
+	default:
+		return fmt.Errorf("unknown op %q", ev.Op)
+	}
+	trimmed := bytes.TrimSpace(ev.Resource)
+	if len(trimmed) < 2 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return errors.New("resource must be a JSON object")
+	}
 	return nil
 }
 
