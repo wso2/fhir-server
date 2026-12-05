@@ -19,8 +19,12 @@ package brokerplugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"reflect"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -82,4 +86,166 @@ func TestEncodeDeliveryWireRoundTrip(t *testing.T) {
 	if !proto.Equal(&got, want) {
 		t.Fatalf("decoded %v, want %v", &got, want)
 	}
+}
+
+type fakeConsumeStream struct {
+	brokerpb.Broker_ConsumeServer
+	ctx  context.Context
+	recv chan *brokerpb.ConsumeRequest
+	sent chan *brokerpb.ConsumeResponse
+}
+
+func newFakeConsumeStream(ctx context.Context) *fakeConsumeStream {
+	return &fakeConsumeStream{
+		ctx:  ctx,
+		recv: make(chan *brokerpb.ConsumeRequest, MaxInFlightDeliveries+4),
+		sent: make(chan *brokerpb.ConsumeResponse, MaxInFlightDeliveries+4),
+	}
+}
+
+func (s *fakeConsumeStream) Context() context.Context { return s.ctx }
+
+func (s *fakeConsumeStream) Send(resp *brokerpb.ConsumeResponse) error {
+	s.sent <- resp
+	return nil
+}
+
+func (s *fakeConsumeStream) Recv() (*brokerpb.ConsumeRequest, error) {
+	select {
+	case req, ok := <-s.recv:
+		if !ok {
+			return nil, io.EOF
+		}
+		return req, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
+}
+
+type fakeConsumeBroker struct {
+	Broker
+	consume func(context.Context, string, string, Handler) error
+}
+
+func (b fakeConsumeBroker) Consume(ctx context.Context, topic, group string, h Handler) error {
+	return b.consume(ctx, topic, group, h)
+}
+
+func TestConsumeIgnoresMsgCancelAfterSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		streamCtx, cancelStream := context.WithCancel(context.Background())
+		defer cancelStream()
+		stream := newFakeConsumeStream(streamCtx)
+		stream.recv <- &brokerpb.ConsumeRequest{
+			Payload: &brokerpb.ConsumeRequest_Start{
+				Start: &brokerpb.ConsumeStart{Topic: "topic", Group: "group"},
+			},
+		}
+
+		msgCtx0, cancelMsg0 := context.WithCancel(context.Background())
+		defer cancelMsg0()
+		firstDone := make(chan error, 1)
+		secondSent := make(chan error, 1)
+		preCanceled := make(chan error, 1)
+		sendExtras := make(chan struct{})
+		extraSends := make(chan error, MaxInFlightDeliveries)
+
+		server := &grpcServer{impl: fakeConsumeBroker{
+			consume: func(consumeCtx context.Context, _, _ string, h Handler) error {
+				canceledCtx, cancelImmediate := context.WithCancel(consumeCtx)
+				cancelImmediate()
+				preCanceled <- h(canceledCtx, Message{Topic: "topic", Partition: 0, Offset: 0})
+
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					err := h(msgCtx0, Message{Topic: "topic", Partition: 0, Offset: 1})
+					firstDone <- err
+					secondSent <- h(consumeCtx, Message{Topic: "topic", Partition: 0, Offset: 2})
+				}()
+
+				<-sendExtras
+				for i := 1; i <= MaxInFlightDeliveries; i++ {
+					part := int32(i)
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						extraSends <- h(consumeCtx, Message{Topic: "topic", Partition: part, Offset: 1})
+					}()
+				}
+				wg.Wait()
+				return nil
+			},
+		}}
+
+		consumeDone := make(chan error, 1)
+		go func() { consumeDone <- server.Consume(stream) }()
+
+		if err := <-preCanceled; !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled handler returned %v, want context.Canceled", err)
+		}
+		if got := len(stream.sent); got != 0 {
+			t.Fatalf("pre-canceled delivery sent %d messages, want 0", got)
+		}
+
+		d0 := (<-stream.sent).GetDelivery()
+		if d0.GetPartition() != 0 {
+			t.Fatalf("first delivery partition = %d, want 0", d0.GetPartition())
+		}
+
+		cancelMsg0()
+		synctest.Wait()
+
+		select {
+		case err := <-firstDone:
+			t.Fatalf("handler returned %v on msgCtx cancel after send", err)
+		default:
+		}
+		close(sendExtras)
+		synctest.Wait()
+		if got := len(stream.sent); got != MaxInFlightDeliveries-1 {
+			t.Fatalf("sent %d additional deliveries while slot 0 held, want %d", got, MaxInFlightDeliveries-1)
+		}
+		for range MaxInFlightDeliveries - 1 {
+			d := (<-stream.sent).GetDelivery()
+			if d.GetPartition() == 0 {
+				t.Fatalf("sent second partition-0 delivery %d before ack", d.GetDeliveryId())
+			}
+			stream.recv <- &brokerpb.ConsumeRequest{
+				Payload: &brokerpb.ConsumeRequest_Ack{
+					Ack: &brokerpb.ConsumeAck{DeliveryId: d.GetDeliveryId(), Ack: true},
+				},
+			}
+		}
+
+		stream.recv <- &brokerpb.ConsumeRequest{
+			Payload: &brokerpb.ConsumeRequest_Ack{
+				Ack: &brokerpb.ConsumeAck{DeliveryId: d0.GetDeliveryId(), Ack: true},
+			},
+		}
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first handler returned %v after ack, want nil", err)
+		}
+
+		for range 2 {
+			d := (<-stream.sent).GetDelivery()
+			stream.recv <- &brokerpb.ConsumeRequest{
+				Payload: &brokerpb.ConsumeRequest_Ack{
+					Ack: &brokerpb.ConsumeAck{DeliveryId: d.GetDeliveryId(), Ack: true},
+				},
+			}
+		}
+		if err := <-secondSent; err != nil {
+			t.Fatalf("second partition-0 handler returned %v", err)
+		}
+		for range MaxInFlightDeliveries {
+			if err := <-extraSends; err != nil {
+				t.Fatalf("extra handler returned %v", err)
+			}
+		}
+		if err := <-consumeDone; err != nil {
+			t.Fatalf("server.Consume returned %v", err)
+		}
+	})
 }

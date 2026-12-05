@@ -59,7 +59,8 @@ type Message struct {
 }
 
 // Handler processes one message. Returning nil acknowledges it; an error stops
-// the partition so the message is redelivered.
+// the partition so the message is redelivered. Canceling ctx aborts before
+// send; once sent, Handler waits for the host acknowledgement or stream end.
 type Handler func(ctx context.Context, m Message) error
 
 // Broker publishes and consumes keyed messages. Messages with the same key go

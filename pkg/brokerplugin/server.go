@@ -167,6 +167,11 @@ func (s *grpcServer) Consume(stream brokerpb.Broker_ConsumeServer) error {
 			removePending()
 			return err
 		}
+		if err := msgCtx.Err(); err != nil {
+			sendMu.Unlock()
+			removePending()
+			return err
+		}
 		sendErr := stream.Send(&brokerpb.ConsumeResponse{Delivery: encodeDelivery(id, m)})
 		sendMu.Unlock()
 		if sendErr != nil {
@@ -174,17 +179,10 @@ func (s *grpcServer) Consume(stream brokerpb.Broker_ConsumeServer) error {
 			return fmt.Errorf("send delivery to host: %w", sendErr)
 		}
 
+		// Once sent, the host owns the delivery; keep the slot and caller blocked until ack or stream end.
 		select {
 		case ack, ok := <-ch:
 			return ackResult(ack, ok, consumeCtx)
-		case <-msgCtx.Done():
-			select {
-			case ack, ok := <-ch:
-				return ackResult(ack, ok, consumeCtx)
-			default:
-			}
-			removePending()
-			return msgCtx.Err()
 		case <-consumeCtx.Done():
 			select {
 			case ack, ok := <-ch:

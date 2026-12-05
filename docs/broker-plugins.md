@@ -8,7 +8,10 @@ support is built into the server.
 ## 1. Implement a Go plugin
 
 Implement [`brokerplugin.Broker`](../pkg/brokerplugin/broker.go) and call
-`brokerplugin.Serve` from the executable's `main`.
+`brokerplugin.Serve` from the executable's `main`. In `Consume`, canceling the
+`context.Context` passed to `brokerplugin.Handler` aborts only before the
+delivery is sent; once sent, the handler blocks until the host acknowledges it
+or the stream ends.
 
 The optional `brokerplugin.Configurable` interface declares
 `Configure(ctx context.Context, cfg map[string]any) error`. The server
