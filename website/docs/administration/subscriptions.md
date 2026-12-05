@@ -100,8 +100,8 @@ Delivery is guarded against server-side request forgery:
 Known limits:
 
 - The allowlist matches hosts, not ports. Allowing a host allows every port on it.
-- Endpoint credentials and tokens in the URL userinfo are redacted, but tokens in the path or query
-  string appear in audit records and logs. Prefer a header or Basic auth.
+- URL userinfo, the query string and the fragment are removed from the endpoint before it is logged
+  or audited, but tokens in the path stay visible. Prefer Basic auth or a header.
 - Delivery ignores `HTTP_PROXY` and `HTTPS_PROXY`. Only `delivery.proxy` enables a proxy.
 
 ### Egress proxy
@@ -111,8 +111,9 @@ the destination checks above still run before the request is handed to the proxy
 host may be private; only the exact configured proxy host and port get that exception.
 
 The proxy resolves the destination again and owns final egress policy. A DNS answer that changes
-between the pre-send check and the proxy lookup is not covered. Keep that gap in mind on networks
-where DNS can be influenced.
+between the pre-send check and the proxy lookup is not covered. Only point delivery at a proxy that
+enforces its own destination filtering; the server cannot pin the checked IP through an opaque
+proxy. Treat that as a deployment requirement, not a convenience.
 
 Proxy credentials go only to the proxy. Endpoint credentials go only to the webhook.
 

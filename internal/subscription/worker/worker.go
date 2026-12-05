@@ -102,8 +102,8 @@ type Runtime struct {
 }
 
 // Start launches the cache listener and one consumer per stage. Shutdown must
-// be called to drain handlers and release resources; canceling ctx only stops
-// consumer admission.
+// be called to bound the drain of in-flight handlers and release resources;
+// canceling ctx stops admission but leaves that drain unbounded.
 func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if opts.Broker == nil || opts.Store == nil || opts.Pool == nil || opts.Registry == nil {
 		return nil, errors.New("subscription workers require a broker, store, pool and registry")
