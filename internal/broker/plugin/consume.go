@@ -75,7 +75,15 @@ func (b *pluginBroker) Consume(ctx context.Context, topic, group string, h broke
 
 	streamCtx, cancelStream := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancelStream(nil)
+	// Tie caller/broker cancellation to Consume open until s.run() arms drain handling.
+	stopOpen := context.AfterFunc(handlerCtx, func() { cancelStream(handlerCtx.Err()) })
 	stream, err := b.grpc.Consume(streamCtx)
+	if !stopOpen() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return b.ctx.Err()
+	}
 	if err != nil {
 		return fmt.Errorf("open plugin consume stream for topic %q group %q: %w", topic, group, err)
 	}
