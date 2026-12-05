@@ -29,7 +29,16 @@ import (
 	"github.com/wso2/fhir-server/internal/config"
 )
 
-const publishTimeout = 10 * time.Second
+const (
+	publishTimeout      = 10 * time.Second
+	defaultPingInterval = 10 * time.Second
+	defaultPingTimeout  = 5 * time.Second
+	defaultHealthGrace  = 30 * time.Second
+)
+
+type consumerKey struct {
+	topic, group string
+}
 
 type Broker struct {
 	opts     []kgo.Opt
@@ -37,12 +46,21 @@ type Broker struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	mu        sync.Mutex
-	consumers sync.WaitGroup
-	closeOnce sync.Once
+	pingInterval time.Duration
+	pingTimeout  time.Duration
+	healthGrace  time.Duration
+	now          func() time.Time
+
+	mu              sync.Mutex
+	consumers       sync.WaitGroup
+	activeConsumers map[consumerKey][]*groupConsumer
+	closeOnce       sync.Once
 }
 
-var _ broker.Broker = (*Broker)(nil)
+var (
+	_ broker.Broker         = (*Broker)(nil)
+	_ broker.HealthReporter = (*Broker)(nil)
+)
 
 func New(cfg config.KafkaConfig) (*Broker, error) {
 	opts, err := clientOptions(cfg)
@@ -60,7 +78,17 @@ func New(cfg config.KafkaConfig) (*Broker, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Broker{opts: opts, producer: producer, ctx: ctx, cancel: cancel}, nil
+	return &Broker{
+		opts:            opts,
+		producer:        producer,
+		ctx:             ctx,
+		cancel:          cancel,
+		pingInterval:    defaultPingInterval,
+		pingTimeout:     defaultPingTimeout,
+		healthGrace:     defaultHealthGrace,
+		now:             time.Now,
+		activeConsumers: make(map[consumerKey][]*groupConsumer),
+	}, nil
 }
 
 func (b *Broker) Publish(ctx context.Context, topic, key string, value []byte, headers map[string]string) error {

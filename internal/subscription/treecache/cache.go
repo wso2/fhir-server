@@ -87,21 +87,26 @@ func New(pool *pgxpool.Pool) *Cache {
 	return c
 }
 
-// Listening reports whether the NOTIFY listener is connected, and when false,
-// how long it has been disconnected since Run started or the last stable connection.
+// Listening reports whether the NOTIFY listener has a healthy connection, and
+// when false, how long it has been disconnected since Run started or the last
+// stable connection.
 func (c *Cache) Listening() (bool, time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
 	if c.state.listening {
-		if !c.disconnectedAt.IsZero() && !c.connectedAt.IsZero() && c.now().Sub(c.connectedAt) >= stableListenDuration {
-			c.disconnectedAt = time.Time{}
+		// Stay unhealthy after brief reconnects once grace was exceeded until stableListenDuration elapses.
+		if !c.disconnectedAt.IsZero() && !c.connectedAt.IsZero() &&
+			c.connectedAt.Sub(c.disconnectedAt) > stableListenDuration &&
+			now.Sub(c.connectedAt) < stableListenDuration {
+			return false, max(0, now.Sub(c.disconnectedAt))
 		}
 		return true, 0
 	}
 	if c.disconnectedAt.IsZero() {
 		return false, 0
 	}
-	return false, max(0, c.now().Sub(c.disconnectedAt))
+	return false, max(0, now.Sub(c.disconnectedAt))
 }
 
 // Get returns a shared, read-only subscription tree when one exists.

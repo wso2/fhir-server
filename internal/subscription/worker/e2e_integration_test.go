@@ -226,7 +226,18 @@ func startE2EStack(
 	var ready atomic.Int32
 	ready.Store(1)
 	httpSrv := httptest.NewServer(handler.NewRouter(s, pool, reg, "http://test-server/fhir/r4", &ready, handler.Options{
-		SubscriptionsHealthy: rt.Healthy,
+		SubscriptionHealth: func() handler.SubscriptionHealth {
+			st := rt.Health()
+			return handler.SubscriptionHealth{
+				Healthy: st.Healthy,
+				Loops:   st.Loops,
+				Listener: handler.SubscriptionListenerHealth{
+					Healthy:           st.Listener.Healthy,
+					Listening:         st.Listener.Listening,
+					DisconnectedForMs: st.Listener.DisconnectedFor.Milliseconds(),
+				},
+			}
+		},
 	}))
 	t.Cleanup(httpSrv.Close)
 
@@ -326,18 +337,42 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 		hookSrv, hook := newWebhookRecorder(t)
 		stack := startE2EStack(t, pool, reg, addrs, "delon", true)
 
-		readyDeadline := time.Now().Add(15 * time.Second)
+		readyResp, err := stack.httpSrv.Client().Get(stack.httpSrv.URL + "/health/ready")
+		if err != nil {
+			t.Fatalf("get /health/ready: %v", err)
+		}
+		readyResp.Body.Close()
+		if readyResp.StatusCode != http.StatusOK {
+			t.Fatalf("ready probe = %d, want 200 (must not wait on subscriptions)", readyResp.StatusCode)
+		}
+
+		subDeadline := time.Now().Add(15 * time.Second)
 		for {
-			readyResp, err := stack.httpSrv.Client().Get(stack.httpSrv.URL + "/health/ready")
+			subResp, err := stack.httpSrv.Client().Get(stack.httpSrv.URL + "/health/subscriptions")
 			if err != nil {
-				t.Fatalf("get /health/ready: %v", err)
+				t.Fatalf("get /health/subscriptions: %v", err)
 			}
-			readyResp.Body.Close()
-			if readyResp.StatusCode == http.StatusOK {
+			var subBody struct {
+				Status   string          `json:"status"`
+				Loops    map[string]bool `json:"loops"`
+				Listener struct {
+					Healthy   bool `json:"healthy"`
+					Listening bool `json:"listening"`
+				} `json:"listener"`
+			}
+			decErr := json.NewDecoder(subResp.Body).Decode(&subBody)
+			subResp.Body.Close()
+			if subResp.StatusCode == http.StatusOK {
+				if decErr != nil {
+					t.Fatalf("decode /health/subscriptions: %v", decErr)
+				}
+				if subBody.Status != "ok" || !subBody.Loops["matching"] || !subBody.Loops["delivery"] || !subBody.Listener.Healthy {
+					t.Fatalf("unexpected /health/subscriptions body: %+v", subBody)
+				}
 				break
 			}
-			if !time.Now().Before(readyDeadline) {
-				t.Fatalf("ready probe = %d, want 200", readyResp.StatusCode)
+			if !time.Now().Before(subDeadline) {
+				t.Fatalf("subscription health probe = %d (%+v), want 200", subResp.StatusCode, subBody)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}

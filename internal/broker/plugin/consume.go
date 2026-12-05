@@ -50,6 +50,58 @@ type consumeSession struct {
 	pendingIDs map[uint64]struct{}
 	workers    sync.WaitGroup
 	halfClosed atomic.Bool
+	open       atomic.Bool
+}
+
+func (b *pluginBroker) registerSession(topic, group string, s *consumeSession) {
+	k := consumerKey{topic: topic, group: group}
+	b.mu.Lock()
+	if b.sessions == nil {
+		b.sessions = make(map[consumerKey][]*consumeSession)
+	}
+	b.sessions[k] = append(b.sessions[k], s)
+	b.mu.Unlock()
+}
+
+func (b *pluginBroker) unregisterSession(topic, group string, s *consumeSession) {
+	k := consumerKey{topic: topic, group: group}
+	b.mu.Lock()
+	list := b.sessions[k]
+	for i, item := range list {
+		if item == s {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(b.sessions, k)
+	} else {
+		b.sessions[k] = list
+	}
+	b.mu.Unlock()
+}
+
+// ConsumerHealthy reports whether the plugin consume stream for topic/group is
+// currently open and not draining.
+func (b *pluginBroker) ConsumerHealthy(topic, group string) bool {
+	if b.ctx.Err() != nil {
+		return false
+	}
+	b.mu.Lock()
+	list := b.sessions[consumerKey{topic: topic, group: group}]
+	if len(list) == 0 {
+		b.mu.Unlock()
+		return false
+	}
+	sessions := append([]*consumeSession(nil), list...)
+	b.mu.Unlock()
+
+	for _, s := range sessions {
+		if s.admissionCtx.Err() != nil || !s.open.Load() {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *pluginBroker) Consume(ctx context.Context, topic, group string, h broker.Handler) error {
@@ -95,6 +147,8 @@ func (b *pluginBroker) Consume(ctx context.Context, topic, group string, h broke
 		stream: stream, ctx: streamCtx, admissionCtx: admissionCtx, handlerCtx: handlerCtx, handler: h, cancelStream: cancelStream,
 		active: make(map[int32]uint64), pendingIDs: make(map[uint64]struct{}),
 	}
+	b.registerSession(topic, group, s)
+	defer b.unregisterSession(topic, group, s)
 	if err := s.run(topic, group, cancelHandlers); err != nil {
 		return fmt.Errorf("consume from plugin broker topic %q group %q: %w", topic, group, err)
 	}
@@ -140,6 +194,8 @@ func (s *consumeSession) run(topic, group string, cancelHandlers context.CancelF
 	if err != nil && !errors.Is(err, io.EOF) {
 		return s.streamError(err)
 	}
+	s.open.Store(true)
+	defer s.open.Store(false)
 
 	for {
 		resp, err := s.stream.Recv()

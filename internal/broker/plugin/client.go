@@ -44,6 +44,10 @@ func (p *clientPlugin) GRPCClient(_ context.Context, _ *goplugin.GRPCBroker, c *
 	return brokerpb.NewBrokerClient(c), nil
 }
 
+type consumerKey struct {
+	topic, group string
+}
+
 type pluginBroker struct {
 	grpc    brokerpb.BrokerClient
 	process *pluginProcess
@@ -53,11 +57,15 @@ type pluginBroker struct {
 	mu        sync.Mutex
 	active    int
 	idle      chan struct{}
+	sessions  map[consumerKey][]*consumeSession
 	closeOnce sync.Once
 	closeErr  error
 }
 
-var _ broker.Broker = (*pluginBroker)(nil)
+var (
+	_ broker.Broker         = (*pluginBroker)(nil)
+	_ broker.HealthReporter = (*pluginBroker)(nil)
+)
 
 func (b *pluginBroker) Publish(ctx context.Context, topic, key string, value []byte, headers map[string]string) error {
 	if b.ctx.Err() != nil {

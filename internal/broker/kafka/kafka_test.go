@@ -252,3 +252,73 @@ func TestGroupConsumerDrainPausesFetchTopic(t *testing.T) {
 		t.Fatalf("paused topics = %v, want [test-topic]", paused)
 	}
 }
+
+func TestKafkaUnreachableReportsUnhealthy(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	b, err := New(config.KafkaConfig{Brokers: []string{addr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.pingInterval = 15 * time.Millisecond
+	b.pingTimeout = 15 * time.Millisecond
+	b.healthGrace = 30 * time.Millisecond
+	defer b.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- b.Consume(ctx, "matching", "group", func(context.Context, broker.Message) error { return nil })
+	}()
+
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if b.ConsumerHealthy("matching", "group") {
+			cancel()
+			<-done
+			t.Fatal("ConsumerHealthy reported true while Kafka was unreachable")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Consume returned %v, want context.Canceled", err)
+	}
+}
+
+func TestConsumerHealthGraceAndRecovery(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	h := consumerHealth{
+		grace: 30 * time.Second,
+		now:   func() time.Time { return now },
+	}
+	if h.healthy() {
+		t.Fatal("expected unhealthy before partition assignment")
+	}
+
+	h.onAssigned()
+	if !h.healthy() {
+		t.Fatal("expected healthy after partition assignment")
+	}
+
+	h.onError()
+	now = now.Add(29 * time.Second)
+	if !h.healthy() {
+		t.Fatal("expected healthy within broker error grace")
+	}
+
+	now = now.Add(2 * time.Second)
+	if h.healthy() {
+		t.Fatal("expected unhealthy once broker errors exceed grace")
+	}
+
+	h.onPingOK()
+	if !h.healthy() {
+		t.Fatal("expected healthy again after successful ping")
+	}
+}

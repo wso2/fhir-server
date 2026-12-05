@@ -82,6 +82,12 @@ func (g *loopGroup) healthy() bool {
 	return len(g.degraded) == 0
 }
 
+func (g *loopGroup) isHealthy(name string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.degraded[name]
+}
+
 func (g *loopGroup) wait(ctx context.Context) error {
 	g.mu.Lock()
 	if g.active == 0 {
