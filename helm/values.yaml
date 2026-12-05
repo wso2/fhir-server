@@ -171,6 +171,8 @@ config:
   env:
     LOG_LEVEL: info
     SUBSCRIPTIONS_ENABLED: "false"
+    # The audit file sits on an emptyDir and is lost when the pod is replaced.
+    # Mount durable storage at /data/subscriptions in production.
     SUBSCRIPTIONS_AUDIT_PATH: /data/subscriptions/subscription-audit.log
     SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS: "false"
     # SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS: "*.example.org,10.0.0.0/8"

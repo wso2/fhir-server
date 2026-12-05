@@ -118,6 +118,10 @@ Known limits:
   fallback (chains, `_has`, terminology). In-memory criteria still match deletes normally.
 - A committed write whose matching event cannot be published is not retried. See the delivery
   guarantee above.
+- A Subscription change reaches matching through the Postgres listener. An event processed before
+  the cache invalidates sees the previous tree and can miss a subscriber that just started matching.
+- Concurrent writers can publish a later version of a resource before an earlier one. Subscribers
+  should apply notifications by `versionId` and ignore an older version that arrives late.
 
 ### Egress proxy
 
@@ -138,6 +142,10 @@ Undeliverable notifications are appended as one JSON object per line to `audit.p
 (`SUBSCRIPTIONS_AUDIT_PATH`, default `./subscription-audit.log`). Each append is fsynced before the
 event is acknowledged, and the file rotates at `audit.maxSizeMB` keeping `audit.maxBackups` files.
 The mount must be writable.
+
+The Helm chart mounts `/data/subscriptions` as an `emptyDir`, so audit records do not survive pod
+replacement. Mount durable storage at that path in production if the records are part of your
+delivery guarantee.
 
 Each record contains the tenant, subscription id, resource type and id, version, operation, sanitized
 endpoint, attempts, last status, last error, and the full delivery job. Replay is manual: publish the
