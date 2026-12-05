@@ -34,8 +34,9 @@ import (
 )
 
 const (
-	maxEntries = 10000
-	maxAge     = 5 * time.Minute
+	maxEntries           = 10000
+	maxAge               = 5 * time.Minute
+	stableListenDuration = maxBackoff
 )
 
 var (
@@ -73,6 +74,7 @@ type Cache struct {
 
 	mu             sync.Mutex
 	state          cacheState
+	connectedAt    time.Time
 	disconnectedAt time.Time
 	entries        map[key]*list.Element
 	lru            list.List
@@ -86,11 +88,14 @@ func New(pool *pgxpool.Pool) *Cache {
 }
 
 // Listening reports whether the NOTIFY listener is connected, and when false,
-// how long it has been disconnected since Run started or the last disconnect.
+// how long it has been disconnected since Run started or the last stable connection.
 func (c *Cache) Listening() (bool, time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.state.listening {
+		if !c.disconnectedAt.IsZero() && !c.connectedAt.IsZero() && c.now().Sub(c.connectedAt) >= stableListenDuration {
+			c.disconnectedAt = time.Time{}
+		}
 		return true, 0
 	}
 	if c.disconnectedAt.IsZero() {
@@ -197,10 +202,15 @@ func (c *Cache) reset(listening bool) {
 	defer c.mu.Unlock()
 	clear(c.entries)
 	c.lru.Init()
+	now := c.now()
 	c.state = cacheState{generation: c.state.generation + 1, listening: listening}
 	if listening {
-		c.disconnectedAt = time.Time{}
-	} else {
-		c.disconnectedAt = c.now()
+		c.connectedAt = now
+		return
 	}
+	// Preserve disconnectedAt across short-lived connections so a flapping listener trips the grace.
+	if c.disconnectedAt.IsZero() || (!c.connectedAt.IsZero() && now.Sub(c.connectedAt) >= stableListenDuration) {
+		c.disconnectedAt = now
+	}
+	c.connectedAt = time.Time{}
 }
