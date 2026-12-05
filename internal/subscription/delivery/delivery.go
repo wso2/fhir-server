@@ -110,12 +110,12 @@ func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog
 	if client.Timeout > 0 && (opts.Timeout <= 0 || client.Timeout < opts.Timeout) {
 		opts.Timeout = client.Timeout
 	}
-	audit, err := newRotatingFile(opts.AuditPath, opts.AuditMaxSizeMB, opts.AuditMaxBackups)
-	if err != nil {
-		return nil, fmt.Errorf("delivery: open audit sink: %w", err)
-	}
 	if log == nil {
 		log = slog.Default()
+	}
+	audit, err := newRotatingFile(opts.AuditPath, opts.AuditMaxSizeMB, opts.AuditMaxBackups, log)
+	if err != nil {
+		return nil, fmt.Errorf("delivery: open audit sink: %w", err)
 	}
 	return &Deliverer{
 		opts:     opts,
