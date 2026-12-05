@@ -1260,3 +1260,63 @@ func TestRetryAfterZeroRetriesImmediatelyBoundedByMaxRetries(t *testing.T) {
 		})
 	}
 }
+
+func TestEndpointUserinfoBasicAuth(t *testing.T) {
+	t.Run("userinfo sets Basic auth", func(t *testing.T) {
+		var gotAuth []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = append([]string{}, r.Header.Values("Authorization")...)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer server.Close()
+
+		endpoint, err := url.Parse(server.URL + "/hook")
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint.User = url.UserPassword("user", "pass")
+		channel := restHookChannel(endpoint.String(), "", nil)
+		lookup := &fakeLookup{subs: map[string]map[string]any{"tenant-1/sub-1": activeSub(channel)}}
+		d := newTestDeliverer(t, lookup, server.Client(), testOptions())
+
+		job := deliveryJob(subscription.OpUpdate, json.RawMessage(`{}`))
+		req, err := d.request(context.Background(), &job, channel)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		if req.URL.User != nil {
+			t.Fatalf("req.URL.User = %v, want nil", req.URL.User)
+		}
+		if err := d.Handle(context.Background(), message(job)); err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+		if want := []string{"Basic dXNlcjpwYXNz"}; !reflect.DeepEqual(gotAuth, want) {
+			t.Fatalf("Authorization = %q, want %q", gotAuth, want)
+		}
+	})
+
+	t.Run("channel header Authorization wins", func(t *testing.T) {
+		var gotAuth []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = append([]string{}, r.Header.Values("Authorization")...)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer server.Close()
+
+		endpoint, err := url.Parse(server.URL + "/hook")
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint.User = url.UserPassword("user", "pass")
+		channel := restHookChannel(endpoint.String(), "", []string{"authorization: Bearer explicit-token"})
+		lookup := &fakeLookup{subs: map[string]map[string]any{"tenant-1/sub-1": activeSub(channel)}}
+		d := newTestDeliverer(t, lookup, server.Client(), testOptions())
+
+		if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, json.RawMessage(`{}`)))); err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+		if want := []string{"Bearer explicit-token"}; !reflect.DeepEqual(gotAuth, want) {
+			t.Fatalf("Authorization = %q, want %q", gotAuth, want)
+		}
+	})
+}
