@@ -147,6 +147,7 @@ func TestConsumeIgnoresMsgCancelAfterSend(t *testing.T) {
 		firstDone := make(chan error, 1)
 		secondSent := make(chan error, 1)
 		preCanceled := make(chan error, 1)
+		startValid := make(chan struct{})
 		sendExtras := make(chan struct{})
 		extraSends := make(chan error, MaxInFlightDeliveries)
 
@@ -156,6 +157,7 @@ func TestConsumeIgnoresMsgCancelAfterSend(t *testing.T) {
 				cancelImmediate()
 				preCanceled <- h(canceledCtx, Message{Topic: "topic", Partition: 0, Offset: 0})
 
+				<-startValid
 				var wg sync.WaitGroup
 				wg.Add(1)
 				go func() {
@@ -189,6 +191,7 @@ func TestConsumeIgnoresMsgCancelAfterSend(t *testing.T) {
 			t.Fatalf("pre-canceled delivery sent %d messages, want 0", got)
 		}
 
+		close(startValid)
 		d0 := (<-stream.sent).GetDelivery()
 		if d0.GetPartition() != 0 {
 			t.Fatalf("first delivery partition = %d, want 0", d0.GetPartition())
