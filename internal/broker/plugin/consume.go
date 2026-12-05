@@ -38,6 +38,7 @@ var errDrainTimeout = errors.New("plugin consume drain deadline exceeded")
 type consumeSession struct {
 	stream       brokerpb.Broker_ConsumeClient
 	ctx          context.Context
+	admissionCtx context.Context
 	handlerCtx   context.Context
 	handler      broker.Handler
 	cancelStream context.CancelCauseFunc
@@ -68,7 +69,12 @@ func (b *pluginBroker) Consume(ctx context.Context, topic, group string, h broke
 	b.mu.Unlock()
 	defer b.consumerDone()
 
-	handlerCtx, cancelHandlers := context.WithCancel(ctx)
+	admissionCtx, cancelAdmission := context.WithCancel(ctx)
+	stopAdmission := context.AfterFunc(b.ctx, cancelAdmission)
+	defer stopAdmission()
+	defer cancelAdmission()
+
+	handlerCtx, cancelHandlers := context.WithCancel(broker.HardCancelContext(ctx))
 	stop := context.AfterFunc(b.ctx, cancelHandlers)
 	defer stop()
 	defer cancelHandlers()
@@ -76,20 +82,17 @@ func (b *pluginBroker) Consume(ctx context.Context, topic, group string, h broke
 	streamCtx, cancelStream := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancelStream(nil)
 	// Tie caller/broker cancellation to Consume open until s.run() arms drain handling.
-	stopOpen := context.AfterFunc(handlerCtx, func() { cancelStream(handlerCtx.Err()) })
+	stopOpen := context.AfterFunc(admissionCtx, func() { cancelStream(admissionCtx.Err()) })
 	stream, err := b.grpc.Consume(streamCtx)
 	if !stopOpen() {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return b.ctx.Err()
+		return admissionCtx.Err()
 	}
 	if err != nil {
 		return fmt.Errorf("open plugin consume stream for topic %q group %q: %w", topic, group, err)
 	}
 
 	s := &consumeSession{
-		stream: stream, ctx: streamCtx, handlerCtx: handlerCtx, handler: h, cancelStream: cancelStream,
+		stream: stream, ctx: streamCtx, admissionCtx: admissionCtx, handlerCtx: handlerCtx, handler: h, cancelStream: cancelStream,
 		active: make(map[int32]uint64), pendingIDs: make(map[uint64]struct{}),
 	}
 	if err := s.run(topic, group, cancelHandlers); err != nil {
@@ -114,7 +117,7 @@ func (s *consumeSession) run(topic, group string, cancelHandlers context.CancelF
 	// Serialize Start with the drain's CloseSend, even if cancellation precedes the first delivery.
 	s.sendMu.Lock()
 	drainDone := make(chan struct{})
-	stopDrain := context.AfterFunc(s.handlerCtx, func() {
+	stopDrain := context.AfterFunc(s.admissionCtx, func() {
 		defer close(drainDone)
 		s.drain()
 	})
@@ -150,8 +153,27 @@ func (s *consumeSession) run(topic, group string, cancelHandlers context.CancelF
 }
 
 func (s *consumeSession) drain() {
-	timer := time.AfterFunc(closeTimeout, func() { s.cancelStream(errDrainTimeout) })
-	defer timer.Stop()
+	var (
+		mu    sync.Mutex
+		timer *time.Timer
+	)
+	armCloseTimeout := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if timer == nil && s.ctx.Err() == nil {
+			timer = time.AfterFunc(closeTimeout, func() { s.cancelStream(errDrainTimeout) })
+		}
+	}
+	// Bound ack flush and stream teardown once handler cancellation takes effect.
+	stopTimer := context.AfterFunc(s.handlerCtx, armCloseTimeout)
+	defer func() {
+		stopTimer()
+		mu.Lock()
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+	}()
 
 	s.stateMu.Lock()
 	s.stopping = true
@@ -162,6 +184,8 @@ func (s *consumeSession) drain() {
 	s.halfClosed.Store(true)
 	_ = s.stream.CloseSend()
 	s.sendMu.Unlock()
+
+	armCloseTimeout()
 	<-s.ctx.Done()
 }
 
@@ -185,7 +209,7 @@ func (s *consumeSession) streamError(err error) error {
 func (s *consumeSession) dispatch(topic string, d *brokerpb.Delivery) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if s.stopping || s.handlerCtx.Err() != nil {
+	if s.stopping || s.admissionCtx.Err() != nil || s.handlerCtx.Err() != nil {
 		return nil
 	}
 	if d == nil || d.GetTopic() != topic || d.GetPartition() < 0 {

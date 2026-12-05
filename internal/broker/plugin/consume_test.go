@@ -314,3 +314,103 @@ func TestConsumeCancelDuringOpen(t *testing.T) {
 		})
 	}
 }
+
+func TestConsumeGracefulDrainAndDeadline(t *testing.T) {
+	t.Run("completes in-flight handler past closeTimeout and stops new admission", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			admissionCtx, cancelAdmission := context.WithCancel(context.Background())
+			defer cancelAdmission()
+			hardCtx, cancelHard := context.WithCancel(context.Background())
+			defer cancelHard()
+
+			stream := newScriptedStream()
+			started := make(chan int32, 2)
+			release := make(chan struct{})
+			handlerErr := make(chan error, 1)
+			done := stream.consume(broker.WithDrainContext(admissionCtx, hardCtx), func(ctx context.Context, m broker.Message) error {
+				started <- m.Partition
+				<-release
+				handlerErr <- ctx.Err()
+				return ctx.Err()
+			})
+			await(t, stream.sent)
+			stream.deliver(1, 1)
+			if p := await(t, started); p != 1 {
+				t.Fatalf("started partition = %d, want 1", p)
+			}
+
+			cancelAdmission()
+			stream.deliver(2, 2)
+			synctest.Wait()
+			if len(started) != 0 {
+				t.Fatal("dispatched delivery after admission stopped")
+			}
+
+			// Wait past closeTimeout (5s) to prove the drain budget is not cut short by closeTimeout.
+			time.Sleep(closeTimeout + 2*time.Second)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("Consume exited while handler still running: %v", err)
+			default:
+			}
+
+			close(release)
+			if err := await(t, handlerErr); err != nil {
+				t.Fatalf("handler ctx canceled prematurely during drain: %v", err)
+			}
+			ack := await(t, stream.sent).GetAck()
+			if ack.GetDeliveryId() != 1 || !ack.GetAck() {
+				t.Fatalf("unexpected ack %v", ack)
+			}
+			await(t, stream.halfClosed)
+			close(stream.received)
+			if err := await(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Consume returned %v, want context.Canceled", err)
+			}
+		})
+	})
+
+	t.Run("cancels in-flight handler at drain deadline without ack", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			admissionCtx, cancelAdmission := context.WithCancel(context.Background())
+			defer cancelAdmission()
+			hardCtx, cancelHard := context.WithCancel(context.Background())
+			defer cancelHard()
+
+			stream := newScriptedStream()
+			started := make(chan struct{})
+			handlerErr := make(chan error, 1)
+			done := stream.consume(broker.WithDrainContext(admissionCtx, hardCtx), func(ctx context.Context, _ broker.Message) error {
+				close(started)
+				<-ctx.Done()
+				handlerErr <- ctx.Err()
+				return ctx.Err()
+			})
+			await(t, stream.sent)
+			stream.deliver(1, 1)
+			await(t, started)
+
+			cancelAdmission()
+			synctest.Wait()
+			select {
+			case err := <-handlerErr:
+				t.Fatalf("handler canceled before drain deadline: %v", err)
+			default:
+			}
+
+			cancelHard()
+			if err := await(t, handlerErr); !errors.Is(err, context.Canceled) {
+				t.Fatalf("handler err = %v, want context.Canceled", err)
+			}
+			await(t, stream.halfClosed)
+			if len(stream.sent) != 0 {
+				t.Fatalf("unexpected ack sent after hard-cancel: %v", <-stream.sent)
+			}
+			close(stream.received)
+			if err := await(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Consume returned %v, want context.Canceled", err)
+			}
+		})
+	})
+}
