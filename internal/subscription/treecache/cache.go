@@ -68,19 +68,35 @@ type cacheState struct {
 type Cache struct {
 	pool  *pgxpool.Pool
 	load  func(context.Context, key) (entry, error)
+	now   func() time.Time
 	loads singleflight.Group
 
-	mu      sync.Mutex
-	state   cacheState
-	entries map[key]*list.Element
-	lru     list.List
-	running bool
+	mu             sync.Mutex
+	state          cacheState
+	disconnectedAt time.Time
+	entries        map[key]*list.Element
+	lru            list.List
+	running        bool
 }
 
 func New(pool *pgxpool.Pool) *Cache {
-	c := &Cache{pool: pool, entries: make(map[key]*list.Element)}
+	c := &Cache{pool: pool, now: time.Now, entries: make(map[key]*list.Element)}
 	c.load = c.loadTree
 	return c
+}
+
+// Listening reports whether the NOTIFY listener is connected, and when false,
+// how long it has been disconnected since Run started or the last disconnect.
+func (c *Cache) Listening() (bool, time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state.listening {
+		return true, 0
+	}
+	if c.disconnectedAt.IsZero() {
+		return false, 0
+	}
+	return false, max(0, c.now().Sub(c.disconnectedAt))
 }
 
 // Get returns a shared, read-only subscription tree when one exists.
@@ -182,4 +198,9 @@ func (c *Cache) reset(listening bool) {
 	clear(c.entries)
 	c.lru.Init()
 	c.state = cacheState{generation: c.state.generation + 1, listening: listening}
+	if listening {
+		c.disconnectedAt = time.Time{}
+	} else {
+		c.disconnectedAt = c.now()
+	}
 }

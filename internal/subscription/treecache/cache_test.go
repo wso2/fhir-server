@@ -225,3 +225,31 @@ func TestCacheExpiryAndLRU(t *testing.T) {
 		t.Fatal("cache did not evict the least recently used tree at capacity")
 	}
 }
+
+func TestListeningState(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	c := New(nil)
+	c.now = func() time.Time { return now }
+
+	if listening, d := c.Listening(); listening || d != 0 {
+		t.Fatalf("before Run: Listening() = (%v, %v), want (false, 0)", listening, d)
+	}
+
+	c.reset(false)
+	now = now.Add(12 * time.Second)
+	if listening, d := c.Listening(); listening || d != 12*time.Second {
+		t.Fatalf("after disconnect: Listening() = (%v, %v), want (false, 12s)", listening, d)
+	}
+
+	c.reset(true)
+	if listening, d := c.Listening(); !listening || d != 0 {
+		t.Fatalf("after connect: Listening() = (%v, %v), want (true, 0)", listening, d)
+	}
+
+	now = now.Add(5 * time.Second)
+	c.reset(false)
+	now = now.Add(35 * time.Second)
+	if listening, d := c.Listening(); listening || d != 35*time.Second {
+		t.Fatalf("after second disconnect: Listening() = (%v, %v), want (false, 35s)", listening, d)
+	}
+}

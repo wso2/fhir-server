@@ -62,6 +62,9 @@ func (c *Cache) Run(ctx context.Context) error {
 		return errors.New("subscription tree listener is already running")
 	}
 	c.running = true
+	if !c.state.listening && c.disconnectedAt.IsZero() {
+		c.disconnectedAt = c.now()
+	}
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
