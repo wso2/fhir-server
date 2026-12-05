@@ -81,6 +81,7 @@ type rotatingFile struct {
 	dirSynced bool
 
 	syncDir      func(path string) error
+	syncFile     func(f *os.File) error
 	writeFile    func(f *os.File, p []byte) (int, error)
 	truncateFile func(f *os.File, size int64) error
 	renameFile   func(oldpath, newpath string) error
@@ -136,7 +137,16 @@ func (r *rotatingFile) Append(ctx context.Context, line []byte) error {
 		r.size = previousSize
 		return err
 	}
-	return r.f.Sync()
+	if err := r.sync(); err != nil {
+		truncateErr := r.truncate(previousSize)
+		// Poison the handle so the next append reopens, restats, and repairs any unrolled tail.
+		closeErr := r.close()
+		if truncateErr != nil {
+			return errors.Join(err, fmt.Errorf("delivery: roll back unsynced audit write: %w", truncateErr), closeErr)
+		}
+		return errors.Join(err, closeErr)
+	}
+	return nil
 }
 
 func (r *rotatingFile) Close() error {
@@ -261,7 +271,7 @@ func (r *rotatingFile) repairPartialTail() error {
 	if err != nil {
 		return err
 	}
-	return r.f.Sync()
+	return r.sync()
 }
 
 func (r *rotatingFile) rotate() error {
@@ -301,6 +311,13 @@ func (r *rotatingFile) syncParent() error {
 		return r.syncDir(r.path)
 	}
 	return syncParentDir(r.path)
+}
+
+func (r *rotatingFile) sync() error {
+	if r.syncFile != nil {
+		return r.syncFile(r.f)
+	}
+	return r.f.Sync()
 }
 
 func (r *rotatingFile) write(p []byte) (int, error) {

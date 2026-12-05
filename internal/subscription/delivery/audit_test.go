@@ -669,3 +669,90 @@ func TestAuditChmodBackupsSkipsSymlinksAndUsesOpenedFD(t *testing.T) {
 		}
 	})
 }
+
+func TestAuditSyncFailureTruncatesAndClosesHandle(t *testing.T) {
+	t.Run("truncates and poisons handle", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "audit.log")
+		r, err := newRotatingFile(path, 1, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		if err := r.Append(context.Background(), []byte("{\"n\":1}\n")); err != nil {
+			t.Fatal(err)
+		}
+		syncErr := errors.New("fsync failed")
+		r.syncFile = func(*os.File) error { return syncErr }
+
+		err = r.Append(context.Background(), []byte("{\"n\":2}\n"))
+		if !errors.Is(err, syncErr) {
+			t.Fatalf("Append = %v, want %v", err, syncErr)
+		}
+		if r.f != nil {
+			t.Fatal("failed fsync left audit file handle open")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != "{\"n\":1}\n" {
+			t.Fatalf("audit after failed fsync = %q, want {\"n\":1}\\n", data)
+		}
+
+		r.syncFile = nil
+		if err := r.Append(context.Background(), []byte("{\"n\":2}\n")); err != nil {
+			t.Fatalf("Append after fsync recovery = %v", err)
+		}
+		data, err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "{\"n\":1}\n{\"n\":2}\n"
+		if string(data) != want {
+			t.Fatalf("audit after recovery = %q, want %q", data, want)
+		}
+		if r.size != int64(len(want)) {
+			t.Fatalf("r.size = %d, want %d", r.size, len(want))
+		}
+	})
+
+	t.Run("rollback failure still closes and repairs tail on reopen", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "audit.log")
+		r, err := newRotatingFile(path, 1, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		syncErr := errors.New("fsync failed")
+		truncateErr := errors.New("truncate failed")
+		r.syncFile = func(*os.File) error { return syncErr }
+		r.truncateFile = func(*os.File, int64) error { return truncateErr }
+
+		err = r.Append(context.Background(), []byte("{\"unsynced\":1"))
+		if !errors.Is(err, syncErr) || !errors.Is(err, truncateErr) {
+			t.Fatalf("Append = %v, want both syncErr and truncateErr", err)
+		}
+		if r.f != nil {
+			t.Fatal("failed fsync rollback left audit file handle open")
+		}
+
+		r.syncFile = nil
+		r.truncateFile = nil
+		if err := r.Append(context.Background(), []byte("{\"ok\":true}\n")); err != nil {
+			t.Fatalf("Append after reopen = %v", err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "{\"unsynced\":1\n{\"ok\":true}\n"
+		if string(data) != want {
+			t.Fatalf("audit = %q, want %q", data, want)
+		}
+		if r.size != int64(len(want)) {
+			t.Fatalf("r.size = %d, want %d", r.size, len(want))
+		}
+	})
+}
