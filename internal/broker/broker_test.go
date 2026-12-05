@@ -18,13 +18,28 @@ package broker
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestDrainContextSeparation(t *testing.T) {
 	base := context.Background()
 	if got := HardCancelContext(base); got != base {
 		t.Fatal("expected HardCancelContext to fall back to base ctx when unset")
+	}
+
+	var nilCtx context.Context
+	if got := HardCancelContext(nilCtx); got != nil {
+		t.Fatalf("HardCancelContext(nil) = %v, want nil", got)
+	}
+	if got := WithDrainContext(nilCtx, base); got != nil {
+		t.Fatalf("WithDrainContext(nil, base) = %v, want nil", got)
+	}
+	if got := WithDrainContext(base, nilCtx); got != base {
+		t.Fatalf("WithDrainContext(base, nil) = %v, want base", got)
 	}
 
 	admissionCtx, cancelAdmission := context.WithCancel(base)
@@ -46,4 +61,108 @@ func TestDrainContextSeparation(t *testing.T) {
 	if gotHard.Err() != context.Canceled {
 		t.Fatalf("hard ctx err after cancel = %v, want Canceled", gotHard.Err())
 	}
+}
+
+func TestHandleWithRetryStopsOnAdmissionCancel(t *testing.T) {
+	t.Run("aborts backoff sleep when admission stops", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handlerCtx, cancelHandler := context.WithCancel(context.Background())
+			defer cancelHandler()
+			admissionCtx, cancelAdmission := context.WithCancel(context.Background())
+			defer cancelAdmission()
+
+			var attempts atomic.Int32
+			failed := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- HandleWithRetry(handlerCtx, admissionCtx, func(context.Context, Message) error {
+					if attempts.Add(1) == 1 {
+						close(failed)
+					}
+					return errors.New("transient")
+				}, Message{Topic: "t", Partition: 0, Offset: 1})
+			}()
+
+			<-failed
+			synctest.Wait()
+			start := time.Now()
+			cancelAdmission()
+			err := <-done
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("HandleWithRetry = %v, want context.Canceled", err)
+			}
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("HandleWithRetry waited %v after admission cancel, want 0", elapsed)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("attempts = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("active handler runs under handlerCtx and skips retry on error after admission stops", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handlerCtx, cancelHandler := context.WithCancel(context.Background())
+			defer cancelHandler()
+			admissionCtx, cancelAdmission := context.WithCancel(context.Background())
+			defer cancelAdmission()
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var attempts atomic.Int32
+			var hctxErr atomic.Value
+			done := make(chan error, 1)
+			go func() {
+				done <- HandleWithRetry(handlerCtx, admissionCtx, func(ctx context.Context, _ Message) error {
+					if attempts.Add(1) == 1 {
+						close(started)
+					}
+					<-release
+					hctxErr.Store(ctx.Err() == nil)
+					return errors.New("failed during drain")
+				}, Message{Topic: "t", Partition: 0, Offset: 2})
+			}()
+
+			<-started
+			cancelAdmission()
+			close(release)
+			err := <-done
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("HandleWithRetry = %v, want context.Canceled", err)
+			}
+			if ok, _ := hctxErr.Load().(bool); !ok {
+				t.Fatal("handler ctx canceled prematurely during admission stop")
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("attempts = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("active handler succeeds after admission stops", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handlerCtx, cancelHandler := context.WithCancel(context.Background())
+			defer cancelHandler()
+			admissionCtx, cancelAdmission := context.WithCancel(context.Background())
+			defer cancelAdmission()
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- HandleWithRetry(handlerCtx, admissionCtx, func(ctx context.Context, _ Message) error {
+					close(started)
+					<-release
+					return ctx.Err()
+				}, Message{Topic: "t", Partition: 0, Offset: 3})
+			}()
+
+			<-started
+			cancelAdmission()
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("HandleWithRetry = %v, want nil", err)
+			}
+		})
+	})
 }

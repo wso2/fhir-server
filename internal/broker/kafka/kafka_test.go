@@ -30,7 +30,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -166,7 +168,7 @@ func TestKafkaStuckPartitionGauge(t *testing.T) {
 	before := read()
 	first := true
 	var during float64
-	ok := handleRecord(t.Context(), func(_ context.Context, _ broker.Message) error {
+	ok := handleRecord(t.Context(), t.Context(), func(_ context.Context, _ broker.Message) error {
 		if first {
 			first = false
 			return io.ErrUnexpectedEOF
@@ -201,5 +203,52 @@ func TestKafkaPublishDeadline(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("publish kept waiting for an acknowledgement after the deadline")
+	}
+}
+
+func TestHandleRecordStopsRetryOnAdmissionCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handlerCtx, cancelHandler := context.WithCancel(context.Background())
+		defer cancelHandler()
+		admissionCtx, cancelAdmission := context.WithCancel(context.Background())
+		defer cancelAdmission()
+
+		var attempts atomic.Int32
+		failed := make(chan struct{})
+		done := make(chan bool, 1)
+		go func() {
+			done <- handleRecord(handlerCtx, admissionCtx, func(context.Context, broker.Message) error {
+				if attempts.Add(1) == 1 {
+					close(failed)
+				}
+				return errors.New("boom")
+			}, &kgo.Record{Topic: "matching", Partition: 0, Offset: 1})
+		}()
+
+		<-failed
+		cancelAdmission()
+		synctest.Wait()
+		if ok := <-done; ok {
+			t.Fatal("expected handleRecord to return false when aborted on admission cancel")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1", got)
+		}
+	})
+}
+
+func TestGroupConsumerDrainPausesFetchTopic(t *testing.T) {
+	cl, err := kgo.NewClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+
+	c := &groupConsumer{topic: "test-topic", handlerCtx: t.Context()}
+	c.drain(cl)
+
+	paused := cl.PauseFetchTopics()
+	if len(paused) != 1 || paused[0] != "test-topic" {
+		t.Fatalf("paused topics = %v, want [test-topic]", paused)
 	}
 }

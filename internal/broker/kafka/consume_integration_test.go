@@ -212,7 +212,7 @@ func consumeGroup(t *testing.T, ctx context.Context, b *kafka.Broker, topic, gro
 }
 
 func TestKafkaGracefulDrainAndDeadline(t *testing.T) {
-	addrs := testutil.MustKafka(t, 2, "drain-ok", "drain-deadline", "drain-rebalance")
+	addrs := testutil.MustKafka(t, 2, "drain-ok", "drain-deadline", "drain-rebalance", "drain-retry")
 	newBroker := func(t *testing.T) *kafka.Broker {
 		t.Helper()
 		b, err := kafka.New(config.KafkaConfig{Brokers: addrs})
@@ -363,6 +363,7 @@ func TestKafkaGracefulDrainAndDeadline(t *testing.T) {
 
 		started1 := make(chan int32, 2)
 		revoked1 := make(chan int32, 2)
+		retained1 := make(chan int32, 2)
 		release1 := make(chan struct{})
 		done1 := consumeGroup(t, broker.WithDrainContext(admission1, hard1), b1, topic, group, func(hctx context.Context, m broker.Message) error {
 			started1 <- m.Partition
@@ -371,6 +372,11 @@ func TestKafkaGracefulDrainAndDeadline(t *testing.T) {
 				revoked1 <- m.Partition
 				return hctx.Err()
 			case <-release1:
+				if err := hctx.Err(); err != nil {
+					t.Errorf("retained partition %d handler ctx canceled: %v", m.Partition, err)
+					return err
+				}
+				retained1 <- m.Partition
 				return nil
 			}
 		})
@@ -394,14 +400,77 @@ func TestKafkaGracefulDrainAndDeadline(t *testing.T) {
 		if got := receive(t, ctx, transferred); got != revokedPart {
 			t.Fatalf("member 2 got partition %d, member 1 revoked %d", got, revokedPart)
 		}
+		if len(revoked1) != 0 {
+			t.Fatalf("expected only 1 revoked partition, got %d extra", len(revoked1))
+		}
 
 		close(release1)
 		if err := receive(t, ctx, done1); !errors.Is(err, context.Canceled) {
 			t.Fatalf("member 1 Consume returned %v", err)
 		}
+		if len(revoked1) != 0 {
+			t.Fatalf("unexpected revoked partition after drain: %d", <-revoked1)
+		}
+		if len(retained1) != 1 {
+			t.Fatalf("retained partitions = %d, want 1", len(retained1))
+		}
+		if retainedPart := <-retained1; retainedPart == revokedPart {
+			t.Fatalf("retained partition %d == revoked partition %d", retainedPart, revokedPart)
+		}
 		stop2()
 		if err := receive(t, ctx, done2); !errors.Is(err, context.Canceled) {
 			t.Fatalf("member 2 Consume returned %v", err)
+		}
+	})
+
+	t.Run("stops retrying in backoff on admission stop and redelivers", func(t *testing.T) {
+		const topic, group = "drain-retry", "drain-retry-group"
+		b := newBroker(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		if err := b.Publish(ctx, topic, "same-key", []byte("retry-me"), nil); err != nil {
+			t.Fatal(err)
+		}
+
+		admissionCtx, stopAdmission := context.WithCancel(ctx)
+		defer stopAdmission()
+		hardCtx, cancelHard := context.WithCancel(ctx)
+		defer cancelHard()
+
+		var attempts atomic.Int32
+		failed := make(chan struct{})
+		done := consumeGroup(t, broker.WithDrainContext(admissionCtx, hardCtx), b, topic, group, func(context.Context, broker.Message) error {
+			if attempts.Add(1) == 1 {
+				close(failed)
+			}
+			return errors.New("transient")
+		})
+
+		receive(t, ctx, failed)
+		stopAdmission()
+		drainCtx, drainCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer drainCancel()
+		if err := receive(t, drainCtx, done); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consume returned %v, want context.Canceled", err)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("handler attempts = %d, want 1", got)
+		}
+
+		rejoinCtx, stopRejoin := context.WithCancel(ctx)
+		defer stopRejoin()
+		redelivered := make(chan string, 1)
+		done2 := consumeGroup(t, rejoinCtx, b, topic, group, func(_ context.Context, m broker.Message) error {
+			redelivered <- string(m.Value)
+			return nil
+		})
+		if got := receive(t, ctx, redelivered); got != "retry-me" {
+			t.Fatalf("redelivered = %q, want %q", got, "retry-me")
+		}
+		stopRejoin()
+		if err := receive(t, ctx, done2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("rejoined Consume returned %v", err)
 		}
 	})
 }

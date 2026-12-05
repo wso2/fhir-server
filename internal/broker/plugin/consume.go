@@ -236,7 +236,7 @@ func (s *consumeSession) dispatch(topic string, d *brokerpb.Delivery) error {
 
 func (s *consumeSession) handleDelivery(d *brokerpb.Delivery) {
 	defer s.workers.Done()
-	if err := broker.HandleWithRetry(s.handlerCtx, s.handler, decodeDelivery(d)); err != nil {
+	if err := broker.HandleWithRetry(s.handlerCtx, s.admissionCtx, s.handler, decodeDelivery(d)); err != nil {
 		// Leave failed offsets pending until EOF so a nack cannot interrupt other partitions' successful acks.
 		return
 	}

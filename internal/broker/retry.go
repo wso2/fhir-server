@@ -27,14 +27,21 @@ const (
 	maxHandlerBackoff     = 5 * time.Second
 )
 
-func HandleWithRetry(ctx context.Context, h Handler, msg Message) error {
-	for delay := initialHandlerBackoff; ctx.Err() == nil; delay = min(delay*2, maxHandlerBackoff) {
+// HandleWithRetry retries h under ctx until it succeeds or admissionCtx or ctx is canceled.
+func HandleWithRetry(ctx, admissionCtx context.Context, h Handler, msg Message) error {
+	if admissionCtx == nil {
+		admissionCtx = ctx
+	}
+	for delay := initialHandlerBackoff; ctx.Err() == nil && admissionCtx.Err() == nil; delay = min(delay*2, maxHandlerBackoff) {
 		err := h(ctx, msg)
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
-			break
+			return ctx.Err()
+		}
+		if admissionCtx.Err() != nil {
+			return admissionCtx.Err()
 		}
 		slog.WarnContext(ctx, "retrying broker record", "topic", msg.Topic, "partition", msg.Partition, "offset", msg.Offset, "err", err)
 
@@ -43,8 +50,14 @@ func HandleWithRetry(ctx context.Context, h Handler, msg Message) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-admissionCtx.Done():
+			timer.Stop()
+			return admissionCtx.Err()
 		case <-timer.C:
 		}
 	}
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return admissionCtx.Err()
 }
