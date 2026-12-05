@@ -61,6 +61,13 @@ func (p *pluginProcess) stop(ctx context.Context, graceful func() error) error {
 		if p.runner != nil {
 			killErr = p.runner.Kill(context.Background())
 		}
+		// Wait briefly for client.Kill() to close the conn, reap the child, and remove socketDir.
+		timer := time.NewTimer(processPipeTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 		return fmt.Errorf("terminate broker plugin: %w", errors.Join(ctx.Err(), killErr))
 	}
 }

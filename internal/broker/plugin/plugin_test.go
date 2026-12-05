@@ -539,24 +539,38 @@ func TestPluginProcessDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("Close", func(t *testing.T) {
+		socketTmp := t.TempDir()
+		t.Setenv("TMPDIR", socketTmp)
 		b, err := Open(bin, map[string]any{"stall": true})
 		if err != nil {
 			t.Fatal(err)
 		}
+		pb := b.(*pluginBroker)
+		socketDir := pb.process.socketDir
 		done := make(chan error, 1)
 		go func() { done <- b.Close() }()
 		if err := await(t, done); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Close returned %v, want deadline", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		err = b.(*pluginBroker).process.runner.Wait(ctx)
-		if _, ok := err.(*exec.ExitError); !ok {
-			t.Fatalf("plugin process returned %v, want killed process", err)
+		if !pb.process.client.Exited() {
+			t.Fatal("expected go-plugin client to report Exited right after Close returned")
+		}
+		if _, err := os.Stat(socketDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("socket dir %q not removed right after Close returned: %v", socketDir, err)
+		}
+		select {
+		case <-pb.process.runner.done:
+			if _, ok := pb.process.runner.waitErr.(*exec.ExitError); !ok {
+				t.Fatalf("plugin process returned %v, want killed process", pb.process.runner.waitErr)
+			}
+		default:
+			t.Fatal("plugin process not reaped right after Close returned")
 		}
 	})
 	t.Run("ConfigureFailure", func(t *testing.T) {
 		pidPath := filepath.Join(t.TempDir(), "pid")
+		socketTmp := t.TempDir()
+		t.Setenv("TMPDIR", socketTmp)
 		done := make(chan error, 1)
 		go func() {
 			_, err := Open(bin, map[string]any{"stall": true, "pidFile": pidPath})
@@ -573,16 +587,15 @@ func TestPluginProcessDeadline(t *testing.T) {
 		if err != nil || pid <= 0 {
 			t.Fatalf("invalid plugin PID %q", rawPID)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		tick := time.NewTicker(10 * time.Millisecond)
-		defer tick.Stop()
-		for syscall.Kill(pid, 0) == nil {
-			select {
-			case <-ctx.Done():
-				t.Fatalf("plugin process %d survived startup cleanup", pid)
-			case <-tick.C:
-			}
+		if syscall.Kill(pid, 0) == nil {
+			t.Fatalf("plugin process %d survived startup cleanup", pid)
+		}
+		entries, err := os.ReadDir(socketTmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("socket dir leaked after failed Open: %v", entries)
 		}
 	})
 }
