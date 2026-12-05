@@ -353,7 +353,7 @@ func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
 	enterCall3 := make(chan struct{})
 
 	loops.start(ctx, "delivery", func(ctx context.Context) error {
-		return consumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 20*time.Millisecond, func(ctx context.Context) error {
+		return consumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 20*time.Millisecond, 10*time.Millisecond, func(ctx context.Context) error {
 			switch attempts.Add(1) {
 			case 1:
 				return errors.New("plugin unavailable")
@@ -370,12 +370,16 @@ func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
 	})
 
 	<-enterCall2
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !loops.healthy() {
+		time.Sleep(time.Millisecond)
+	}
 	if !loops.healthy() {
-		t.Fatal("expected healthy while attempt 2 is running")
+		t.Fatal("expected healthy after attempt 2 stays connected past healthyAfter")
 	}
 
 	close(unblockCall2)
-	deadline := time.Now().Add(time.Second)
+	deadline = time.Now().Add(time.Second)
 	sawUnhealthy := false
 	for time.Now().Before(deadline) {
 		if !loops.healthy() {
@@ -389,8 +393,12 @@ func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
 	}
 
 	<-enterCall3
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !loops.healthy() {
+		time.Sleep(time.Millisecond)
+	}
 	if !loops.healthy() {
-		t.Fatal("expected healthy again once attempt 3 is running")
+		t.Fatal("expected healthy again once attempt 3 stays connected past healthyAfter")
 	}
 
 	cancel()
@@ -468,7 +476,7 @@ func TestRuntimeShutdownSeparatesAdmissionAndHardCancel(t *testing.T) {
 		var hardErrDuringDrain atomic.Value
 
 		rt.loops.start(runCtx, "delivery", func(ctx context.Context) error {
-			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, func(ctx context.Context) error {
+			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, time.Millisecond, func(ctx context.Context) error {
 				close(entered)
 				drainCtx := broker.WithDrainContext(ctx, hardCtx)
 				<-drainCtx.Done()
@@ -505,7 +513,7 @@ func TestRuntimeShutdownSeparatesAdmissionAndHardCancel(t *testing.T) {
 		defer close(unblock)
 
 		rt.loops.start(runCtx, "delivery", func(ctx context.Context) error {
-			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, func(ctx context.Context) error {
+			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, time.Millisecond, func(ctx context.Context) error {
 				close(entered)
 				drainCtx := broker.WithDrainContext(ctx, hardCtx)
 				<-drainCtx.Done()
@@ -528,4 +536,117 @@ func TestRuntimeShutdownSeparatesAdmissionAndHardCancel(t *testing.T) {
 			t.Fatal("hardCancel did not fire at shutdown deadline")
 		}
 	})
+}
+
+func TestConsumeLoopDoesNotFlickerHealthyWhileFailing(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	loops := newLoopGroup(log)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts atomic.Int32
+	var sawHealthy atomic.Bool
+	done := make(chan struct{})
+
+	loops.setHealthy("delivery", false)
+	loops.start(ctx, "delivery", func(ctx context.Context) error {
+		return consumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 10*time.Millisecond, 40*time.Millisecond, func(context.Context) error {
+			if loops.healthy() {
+				sawHealthy.Store(true)
+			}
+			if attempts.Add(1) >= 6 {
+				cancel()
+			}
+			return errors.New("broker unreachable")
+		})
+	})
+
+	stopPoll := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+				if loops.healthy() {
+					sawHealthy.Store(true)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	if err := loops.wait(waitCtx); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	close(stopPoll)
+	<-done
+
+	if sawHealthy.Load() {
+		t.Fatal("consumeLoop flickered healthy while broker was unreachable")
+	}
+}
+
+func TestLoopGroupWaitPrefersDoneOverCanceledCtx(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	g := &loopGroup{
+		active:   1,
+		done:     done,
+		degraded: make(map[string]bool),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for range 100 {
+		if err := g.wait(canceledCtx); err != nil {
+			t.Fatalf("wait on finished loop returned %v, want nil", err)
+		}
+	}
+}
+
+func TestRuntimeShutdownTimeoutClosesDelivererOnceLoopsFinish(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runCtx, cancel := context.WithCancel(context.Background())
+	hardCtx, hardCancel := context.WithCancel(context.Background())
+	var closed atomic.Bool
+
+	rt := &Runtime{
+		cancel:     cancel,
+		hardCancel: hardCancel,
+		loops:      newLoopGroup(log),
+		closeFn: func() error {
+			closed.Store(true)
+			return nil
+		},
+	}
+
+	release := make(chan struct{})
+	rt.loops.start(runCtx, "delivery", func(context.Context) error {
+		<-hardCtx.Done()
+		<-release
+		return hardCtx.Err()
+	})
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	if err := rt.Shutdown(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want DeadlineExceeded", err)
+	}
+	if closed.Load() {
+		t.Fatal("deliverer closed before blocked loop exited")
+	}
+
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !closed.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	if !closed.Load() {
+		t.Fatal("deliverer was never closed after timed-out Shutdown loops exited")
+	}
 }

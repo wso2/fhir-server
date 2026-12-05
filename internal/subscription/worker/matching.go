@@ -28,7 +28,6 @@ import (
 
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/index"
-	"github.com/wso2/fhir-server/internal/searchparam"
 	"github.com/wso2/fhir-server/internal/subscription"
 	"github.com/wso2/fhir-server/internal/tenant"
 )
@@ -51,7 +50,6 @@ type MatcherConfig struct {
 	Publisher           Publisher
 	Cache               TreeCache
 	Extractor           *index.Extractor
-	Registry            *searchparam.Registry
 	Fallback            func(subscription.MatchEvent) subscription.Fallback
 	Topic               string
 	DeleteNotifications bool
@@ -65,7 +63,6 @@ type Matcher struct {
 	publisher           Publisher
 	cache               TreeCache
 	ext                 *index.Extractor
-	registry            *searchparam.Registry
 	fallback            func(subscription.MatchEvent) subscription.Fallback
 	topic               string
 	deleteNotifications bool
@@ -81,7 +78,6 @@ func NewMatcher(cfg MatcherConfig) *Matcher {
 		publisher:           cfg.Publisher,
 		cache:               cfg.Cache,
 		ext:                 cfg.Extractor,
-		registry:            cfg.Registry,
 		fallback:            cfg.Fallback,
 		topic:               cfg.Topic,
 		deleteNotifications: cfg.DeleteNotifications,
@@ -100,7 +96,7 @@ func (m *Matcher) Handle(ctx context.Context, msg broker.Message) error {
 		m.skip(ctx, ev, "decode", msg, err)
 		return nil
 	}
-	if err := m.validateEvent(ev); err != nil {
+	if err := validateEvent(ev); err != nil {
 		m.skip(ctx, ev, "invalid", msg, err)
 		return nil
 	}
@@ -164,15 +160,12 @@ func (m *Matcher) Handle(ctx context.Context, msg broker.Message) error {
 	return nil
 }
 
-func (m *Matcher) validateEvent(ev subscription.MatchEvent) error {
+func validateEvent(ev subscription.MatchEvent) error {
 	if !tenant.Valid(ev.Tenant) {
 		return fmt.Errorf("invalid tenant %q", ev.Tenant)
 	}
 	if !resourceTypePattern.MatchString(ev.ResourceType) {
 		return fmt.Errorf("invalid resource type %q", ev.ResourceType)
-	}
-	if m.registry != nil && !subscription.KnownType(m.registry, ev.ResourceType) {
-		return fmt.Errorf("unknown resource type %q", ev.ResourceType)
 	}
 	if ev.ID == "" {
 		return errors.New("missing resource id")

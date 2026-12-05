@@ -29,14 +29,12 @@ type loopGroup struct {
 	mu       sync.Mutex
 	active   int
 	done     chan struct{}
-	failed   map[string]error
 	degraded map[string]bool
 	log      *slog.Logger
 }
 
 func newLoopGroup(log *slog.Logger) *loopGroup {
 	return &loopGroup{
-		failed:   make(map[string]error),
 		degraded: make(map[string]bool),
 		log:      log,
 	}
@@ -62,9 +60,7 @@ func (g *loopGroup) start(ctx context.Context, name string, run func(context.Con
 		}()
 		err := run(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			g.mu.Lock()
-			g.failed[name] = err
-			g.mu.Unlock()
+			g.setHealthy(name, false)
 			g.log.Error("subscription worker loop failed", "loop", name, "err", err)
 		}
 	}()
@@ -83,7 +79,7 @@ func (g *loopGroup) setHealthy(name string, ok bool) {
 func (g *loopGroup) healthy() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return len(g.failed) == 0 && len(g.degraded) == 0
+	return len(g.degraded) == 0
 }
 
 func (g *loopGroup) wait(ctx context.Context) error {
@@ -98,7 +94,18 @@ func (g *loopGroup) wait(ctx context.Context) error {
 	select {
 	case <-done:
 		return nil
+	default:
+	}
+
+	select {
+	case <-done:
+		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		select {
+		case <-done:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }

@@ -136,11 +136,8 @@ func newTestMatcher(cfg MatcherConfig) *Matcher {
 	if cfg.Topic == "" {
 		cfg.Topic = "delivery"
 	}
-	if cfg.Registry == nil && cfg.Extractor == nil {
-		cfg.Registry = testRegistry()
-	}
 	if cfg.Extractor == nil {
-		cfg.Extractor = index.New(cfg.Registry)
+		cfg.Extractor = index.New(testRegistry())
 	}
 	return NewMatcher(cfg)
 }
@@ -308,7 +305,6 @@ func TestMatcherPoisonEnvelopeSkipsBeforeCacheAndWarns(t *testing.T) {
 	}{
 		{"invalid nonempty tenant", func(ev *subscription.MatchEvent) { ev.Tenant = "bad/tenant" }},
 		{"invalid resource type syntax", func(ev *subscription.MatchEvent) { ev.ResourceType = "bad/type" }},
-		{"unknown resource type", func(ev *subscription.MatchEvent) { ev.ResourceType = "Patient" }},
 		{"empty id", func(ev *subscription.MatchEvent) { ev.ID = "" }},
 		{"unknown op", func(ev *subscription.MatchEvent) { ev.Op = "patch" }},
 		{"null resource", func(ev *subscription.MatchEvent) { ev.Resource = json.RawMessage("null") }},
@@ -322,7 +318,6 @@ func TestMatcherPoisonEnvelopeSkipsBeforeCacheAndWarns(t *testing.T) {
 			m := newTestMatcher(MatcherConfig{
 				Publisher: pub,
 				Cache:     cache,
-				Registry:  reg,
 				Extractor: index.New(reg),
 				Logger:    slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})),
 			})
@@ -345,6 +340,35 @@ func TestMatcherPoisonEnvelopeSkipsBeforeCacheAndWarns(t *testing.T) {
 				t.Fatalf("published jobs for invalid envelope: %+v", pub.jobs())
 			}
 		})
+	}
+}
+
+func TestMatcherAcceptsTypeNotYetInRegistry(t *testing.T) {
+	reg := testRegistry() // knows Observation only, simulating a restarting pod before IG load
+	cache := &countingCache{inner: &fakeCache{}}
+	pub := &fakePublisher{}
+	m := newTestMatcher(MatcherConfig{
+		Publisher: pub,
+		Cache:     cache,
+		Extractor: index.New(reg),
+	})
+	ev := testEvent(subscription.OpCreate)
+	ev.ResourceType = "CustomIGResource"
+	ev.Resource = json.RawMessage(`{"resourceType":"CustomIGResource","id":"ig-1"}`)
+
+	beforeInvalid := testutil.ToFloat64(skippedTotal.WithLabelValues("invalid"))
+	beforeNoTree := testutil.ToFloat64(skippedTotal.WithLabelValues("no-tree"))
+	if err := m.Handle(context.Background(), eventMessage(t, ev)); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if cache.calls != 1 {
+		t.Fatalf("cache.Get called %d times, want 1", cache.calls)
+	}
+	if got := testutil.ToFloat64(skippedTotal.WithLabelValues("invalid")); got != beforeInvalid {
+		t.Fatalf("skip counter invalid = %v, want unchanged %v", got, beforeInvalid)
+	}
+	if got := testutil.ToFloat64(skippedTotal.WithLabelValues("no-tree")); got != beforeNoTree+1 {
+		t.Fatalf("skip counter no-tree = %v, want %v", got, beforeNoTree+1)
 	}
 }
 
