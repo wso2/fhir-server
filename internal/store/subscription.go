@@ -34,9 +34,13 @@ const subscriptionType = "Subscription"
 
 // SubscriptionCriteriaError is returned when a Subscription asks to be active
 // but its criteria cannot be parsed.
-type SubscriptionCriteriaError struct{ Msg string }
+type SubscriptionCriteriaError struct {
+	Msg string
+	Err error
+}
 
 func (e SubscriptionCriteriaError) Error() string { return e.Msg }
+func (e SubscriptionCriteriaError) Unwrap() error { return e.Err }
 
 // subTree is a tree this transaction has locked. dirty marks one that must be
 // written back at flush: it changed, or its row was created by this transaction.
@@ -132,6 +136,7 @@ func (s *Store) subscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter
 // another. Locks stay per Subscription row and per tenant and resource type.
 func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter, ops []bundleOp) error {
 	seen := map[string]bool{}
+	canActivate := map[string]bool{}
 	var ids []string
 	for _, op := range ops {
 		if op.skip || op.resourceType != subscriptionType {
@@ -139,7 +144,12 @@ func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *b
 		}
 		if op.body != nil {
 			criteria, _ := op.body["criteria"].(string)
-			seen[criteriaResourceType(criteria)] = true
+			if rt := criteriaResourceType(criteria); rt != "" {
+				seen[rt] = true
+			}
+			if status, _ := op.body["status"].(string); status == "active" || status == "requested" {
+				canActivate[op.id] = true
+			}
 		}
 		if op.id != "" && (op.method == "PUT" || op.method == "PATCH" || op.method == "DELETE") {
 			ids = append(ids, op.id)
@@ -151,7 +161,7 @@ func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *b
 	if len(ids) > 0 {
 		sort.Strings(ids)
 		rows, err := tx.Query(ctx,
-			`SELECT resource_json, is_deleted FROM resources
+			`SELECT fhir_id, resource_json, is_deleted FROM resources
 			 WHERE tenant_id = current_setting('app.current_tenant', true)
 			   AND resource_type = $1 AND fhir_id = ANY($2)
 			 ORDER BY fhir_id FOR UPDATE`,
@@ -161,15 +171,23 @@ func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *b
 			return fmt.Errorf("lock subscriptions: %w", err)
 		}
 		for rows.Next() {
+			var id string
 			var raw []byte
 			var deleted bool
-			if err := rows.Scan(&raw, &deleted); err != nil {
+			if err := rows.Scan(&id, &raw, &deleted); err != nil {
 				rows.Close()
 				return fmt.Errorf("lock subscriptions: %w", err)
 			}
 			var body map[string]any
 			if !deleted && json.Unmarshal(raw, &body) == nil {
-				seen[criteriaType(body)] = true
+				if rt := criteriaType(body); rt != "" {
+					seen[rt] = true
+				} else if canActivate[id] {
+					criteria, _ := body["criteria"].(string)
+					if rt := criteriaResourceType(criteria); rt != "" {
+						seen[rt] = true
+					}
+				}
 			}
 		}
 		rows.Close()
@@ -215,7 +233,7 @@ func saveSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter) erro
 func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscription.Criteria, error) {
 	c, err := subscription.ParseCriteria(criteria, s.registry)
 	if err != nil {
-		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", err)}
+		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", err), Err: err}
 	}
 	b := s.newQueryBuilder(ctx, c.ResourceType)
 	b.writeBase()
@@ -230,7 +248,7 @@ func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscriptio
 		}
 	}
 	if b.err != nil {
-		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", b.err)}
+		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", b.err), Err: b.err}
 	}
 	return c, nil
 }
@@ -336,6 +354,10 @@ func (s *Store) buildSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceTy
 		criteria, _ := sub.body["criteria"].(string)
 		c, err := s.parseCriteria(ctx, criteria)
 		if err != nil {
+			var termErr *TerminologyError
+			if errors.As(err, &termErr) {
+				return nil, fmt.Errorf("build subscription tree: %w", err)
+			}
 			slog.Warn("active Subscription left out of its tree", "id", sub.id, "err", err)
 			continue
 		}
