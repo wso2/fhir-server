@@ -490,14 +490,13 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 		defer cancel()
 
 		var (
-			mu          sync.Mutex
-			paths       []string
 			slowStarted = make(chan struct{})
 			slowOnce    sync.Once
 			slowDone    atomic.Bool
 			slowCtxErr  atomic.Value
 			markerReady atomic.Bool
 		)
+		rec := &webhookRecorder{notify: make(chan struct{}, 16)}
 		hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !markerReady.Load() {
 				slowOnce.Do(func() { close(slowStarted) })
@@ -510,12 +509,16 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 					return
 				}
 			}
-			mu.Lock()
-			paths = append(paths, r.URL.Path)
-			mu.Unlock()
+			rec.mu.Lock()
+			rec.requests = append(rec.requests, recordedDelivery{Method: r.Method, Path: r.URL.Path})
+			rec.mu.Unlock()
+			select {
+			case rec.notify <- struct{}{}:
+			default:
+			}
 			w.WriteHeader(http.StatusNoContent)
 		}))
-		defer hookSrv.Close()
+		t.Cleanup(hookSrv.Close)
 
 		const prefix = "/t/t-drainok/fhir/r4"
 		stack1 := startE2EStack(t, pool, reg, addrs, "drainok", false)
@@ -543,31 +546,21 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 		stack2 := startE2EStack(t, pool, reg, addrs, "drainok", false)
 		marker := createObservation(t, stack2.httpSrv, prefix, "final", "1975-2", "marker")
 
-		var got []string
-		deadline := time.Now().Add(20 * time.Second)
-		for time.Now().Before(deadline) {
-			mu.Lock()
-			got = append([]string(nil), paths...)
-			mu.Unlock()
-			hasMarker := false
-			obs1Count := 0
-			for _, p := range got {
-				if p == "/hook/Observation/"+obs1 {
-					obs1Count++
-				}
-				if p == "/hook/Observation/"+marker {
-					hasMarker = true
-				}
+		waitCtx, waitCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer waitCancel()
+		got := rec.waitFor(t, waitCtx, hasFullPut("/hook/Observation/"+marker))
+		obs1Count := 0
+		for _, d := range got {
+			if d.Path == "/hook/Observation/"+obs1 {
+				obs1Count++
 			}
-			if hasMarker {
-				if obs1Count != 1 {
-					t.Fatalf("obs1 delivery count = %d, want 1 (paths=%v)", obs1Count, got)
-				}
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for marker delivery after restart (paths=%v)", got)
+		if obs1Count != 1 {
+			t.Fatalf("obs1 delivery count = %d, want 1 (deliveries=%+v)", obs1Count, got)
+		}
+		if err := stack2.shutdown(); err != nil {
+			t.Fatalf("shutdown restarted stack: %v", err)
+		}
 	})
 
 	t.Run("drain deadline exceeded cancels in-flight webhook and redelivers after restart", func(t *testing.T) {
@@ -598,7 +591,7 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 			redelivered <- r.URL.Path
 			w.WriteHeader(http.StatusNoContent)
 		}))
-		defer hookSrv.Close()
+		t.Cleanup(hookSrv.Close)
 
 		const prefix = "/t/t-drainexp/fhir/r4"
 		stack1 := startE2EStack(t, pool, reg, addrs, "drainexp", false)
