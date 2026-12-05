@@ -172,6 +172,8 @@ config:
     LOG_LEVEL: info
     SUBSCRIPTIONS_ENABLED: "false"
     SUBSCRIPTIONS_AUDIT_PATH: /data/subscriptions/subscription-audit.log
+    SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS: "false"
+    # SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS: "*.example.org,10.0.0.0/8"
     # SUBSCRIPTIONS_KAFKA_BROKERS: kafka:9092
 
 # -- Additional environment variables as raw {name, value|valueFrom} entries.

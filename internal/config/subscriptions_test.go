@@ -41,7 +41,8 @@ func TestSubscriptionDefaultsMatchExample(t *testing.T) {
 		t.Fatal("subscription example and defaults differ")
 	}
 	if cfg.Enabled || cfg.DeleteNotifications || cfg.Broker.Type != "kafka" ||
-		cfg.Broker.Kafka.MetadataRefresh != time.Minute || cfg.Delivery.Retry.MaxRetries != 5 {
+		cfg.Broker.Kafka.MetadataRefresh != time.Minute || cfg.Delivery.Retry.MaxRetries != 5 ||
+		len(cfg.Delivery.AllowedEndpoints) != 0 || cfg.Delivery.AllowPrivateNetworks {
 		t.Fatal("unexpected subscription defaults")
 	}
 }
@@ -63,6 +64,8 @@ subscriptions:
       sasl: {mechanism: SCRAM-SHA-256, username: configured, password: configured}
       metadataRefresh: 2m
   delivery:
+    allowedEndpoints: [yaml.example.org, "10.0.0.0/8"]
+    allowPrivateNetworks: true
     retry: {maxRetries: 4, jitter: 0.3}
   audit: {maxBackups: 4}
 `
@@ -76,6 +79,8 @@ subscriptions:
 	t.Setenv("SUBSCRIPTIONS_KAFKA_TLS_ENABLED", "false")
 	t.Setenv("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM", "SCRAM-SHA-512")
 	t.Setenv("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "45s")
+	t.Setenv("SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS", "*.example.org, 192.0.2.0/24")
+	t.Setenv("SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS", "false")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "0")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_JITTER", "0")
 	t.Setenv("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "0")
@@ -103,6 +108,9 @@ subscriptions:
 	}
 	if s.Delivery.Retry.MaxRetries != 0 || s.Delivery.Retry.Jitter != 0 || s.Audit.MaxBackups != 0 {
 		t.Fatal("zero-valued overrides were not applied")
+	}
+	if !reflect.DeepEqual(s.Delivery.AllowedEndpoints, []string{"*.example.org", "192.0.2.0/24"}) || s.Delivery.AllowPrivateNetworks {
+		t.Fatal("delivery network policy overrides were not resolved as expected")
 	}
 }
 
@@ -138,6 +146,9 @@ func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
 		{map[string]string{"SUBSCRIPTIONS_WORKERS_DELIVERY": "0"}, "SUBSCRIPTIONS_WORKERS_DELIVERY"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY": "500ms"}, "subscriptions.delivery.retry.maxDelay"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_JITTER": "NaN"}, "SUBSCRIPTIONS_DELIVERY_RETRY_JITTER"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS": "example.org,"}, "SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS": "https://example.org"}, "SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS": "maybe"}, "SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.want, func(t *testing.T) {

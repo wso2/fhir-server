@@ -160,6 +160,9 @@ subscriptions:
     delivery: 8                     # SUBSCRIPTIONS_WORKERS_DELIVERY
   delivery:
     timeout: 10s                    # SUBSCRIPTIONS_DELIVERY_TIMEOUT
+    # Exact hosts, *.example.org patterns, IPs, or CIDRs. Empty allows any public destination.
+    allowedEndpoints: []            # SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS (comma-separated)
+    allowPrivateNetworks: false     # SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS
     retry:
       maxRetries: 5                 # SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES
       initialDelay: 1s              # SUBSCRIPTIONS_DELIVERY_RETRY_INITIAL_DELAY
