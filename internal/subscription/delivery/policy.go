@@ -102,6 +102,9 @@ func newEndpointPolicy(allowed []string, allowPrivate bool, rawProxy string) (*e
 			continue
 		}
 		if network, err := netip.ParsePrefix(entry); err == nil {
+			if network.Addr().Is4In6() && network.Bits() >= 96 {
+				network = netip.PrefixFrom(network.Addr().Unmap(), network.Bits()-96)
+			}
 			p.networks = append(p.networks, network)
 			continue
 		}
