@@ -18,8 +18,10 @@ package delivery
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -84,6 +86,51 @@ func TestAuditPermissions(t *testing.T) {
 	}
 }
 
+func TestAuditPermissionsTightensBackupsOnOpenAndRotate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	for _, suffix := range []string{".1", ".2"} {
+		if err := os.WriteFile(path+suffix, []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path+suffix, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := newRotatingFile(path, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, suffix := range []string{".1", ".2"} {
+		info, err := os.Stat(path + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("backup%s mode after open = %#o, want 0600", suffix, info.Mode().Perm())
+		}
+	}
+	if err := os.Chmod(path+".1", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.maxSize = 2
+	if err := r.Append(context.Background(), []byte("1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Append(context.Background(), []byte("2\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{path, path + ".1", path + ".2"} {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode after rotate = %#o, want 0600", name, info.Mode().Perm())
+		}
+	}
+}
+
 func TestRotatingFile(t *testing.T) {
 	for _, backups := range []int{0, 2} {
 		t.Run(strconv.Itoa(backups), func(t *testing.T) {
@@ -95,7 +142,7 @@ func TestRotatingFile(t *testing.T) {
 			defer r.Close()
 			r.maxSize = 2
 			for i := 1; i <= 4; i++ {
-				if err := r.Append([]byte(fmt.Sprintf("%d\n", i))); err != nil {
+				if err := r.Append(context.Background(), []byte(fmt.Sprintf("%d\n", i))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -130,7 +177,7 @@ func TestOversizeRecordDoesNotRotateEmptyFile(t *testing.T) {
 	}
 	defer r.Close()
 	r.maxSize = 2
-	if err := r.Append([]byte("first\n")); err != nil {
+	if err := r.Append(context.Background(), []byte("first\n")); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
@@ -146,24 +193,37 @@ func TestOversizeRecordDoesNotRotateEmptyFile(t *testing.T) {
 }
 
 func TestRotationPropagatesRenameErrors(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "audit.log")
-	if err := os.Mkdir(path+".1", 0o700); err != nil {
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(path+".1", "keep"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+	})
+	path := filepath.Join(dir, "audit.log")
 	r, err := newRotatingFile(path, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
 	r.maxSize = 2
-	if err := r.Append([]byte("1\n")); err != nil {
+	if err := r.Append(context.Background(), []byte("1\n")); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Append([]byte("2\n")); err == nil {
-		t.Fatal("rotation succeeded despite a backup rename failure")
+	if os.Geteuid() != 0 {
+		// With audit.log.1 absent, os.Remove gets ENOENT and os.Rename fails with EACCES.
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		r.renameFile = func(oldpath, newpath string) error {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrPermission}
+		}
+	}
+	err = r.Append(context.Background(), []byte("2\n"))
+	var linkErr *os.LinkError
+	if !errors.As(err, &linkErr) || linkErr.Op != "rename" {
+		t.Fatalf("rotation error = %v, want rename *os.LinkError", err)
 	}
 }
 
@@ -177,7 +237,7 @@ func TestPartialTailRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if err := r.Append([]byte("{\"ok\":true}\n")); err != nil {
+	if err := r.Append(context.Background(), []byte("{\"ok\":true}\n")); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
@@ -203,7 +263,7 @@ func TestAuditAppendConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			line := []byte(strconv.Itoa(i) + "\n")
-			if err := r.Append(line); err != nil {
+			if err := r.Append(context.Background(), line); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -226,10 +286,173 @@ func TestRotationMissingSourceIsNotAnError(t *testing.T) {
 	}
 	defer r.Close()
 	r.maxSize = 2
-	if err := r.Append([]byte("1\n")); err != nil {
+	if err := r.Append(context.Background(), []byte("1\n")); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Append([]byte("2\n")); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := r.Append(context.Background(), []byte("2\n")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestAuditDirSyncRequiredAfterCreateFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	syncCalls := 0
+	failSync := true
+	r := &rotatingFile{
+		path:       path,
+		maxSize:    1 << 20,
+		maxBackups: 1,
+		syncDir: func(string) error {
+			syncCalls++
+			if failSync {
+				return errors.New("dir fsync failed")
+			}
+			return nil
+		},
+	}
+	defer r.Close()
+
+	if err := r.open(); err == nil {
+		t.Fatal("open succeeded despite dir fsync failure")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected file to exist after failed dir sync: %v", err)
+	}
+	if err := r.Append(context.Background(), []byte("{\"n\":1}\n")); err == nil {
+		t.Fatal("Append succeeded while dir entry was still unsynced")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("audit file written before dir sync succeeded: %q", data)
+	}
+
+	failSync = false
+	if err := r.Append(context.Background(), []byte("{\"n\":1}\n")); err != nil {
+		t.Fatalf("Append after dir sync recovery: %v", err)
+	}
+	if syncCalls != 3 {
+		t.Fatalf("syncDir calls = %d, want 3", syncCalls)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "{\"n\":1}\n" {
+		t.Fatalf("audit = %q", data)
+	}
+}
+
+func TestAuditRotationDirSyncFailureClosesFileAndBlocksAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	r, err := newRotatingFile(path, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	r.maxSize = 2
+	if err := r.Append(context.Background(), []byte("1\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	failSync := true
+	r.syncDir = func(string) error {
+		if failSync {
+			return errors.New("dir fsync failed")
+		}
+		return nil
+	}
+	if err := r.Append(context.Background(), []byte("2\n")); err == nil {
+		t.Fatal("Append succeeded despite dir sync failure on rotation")
+	}
+	if r.f != nil {
+		t.Fatal("rotation dir sync failure left file open")
+	}
+	if err := r.Append(context.Background(), []byte("2\n")); err == nil {
+		t.Fatal("retry Append succeeded while rotated dir entry was still unsynced")
+	}
+
+	failSync = false
+	if err := r.Append(context.Background(), []byte("2\n")); err != nil {
+		t.Fatalf("Append after dir sync recovery: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "2\n" {
+		t.Fatalf("audit = %q, want 2\\n", data)
+	}
+}
+
+func TestAuditAppendChecksContextAfterAcquiringLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	r, err := newRotatingFile(path, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Append(ctx, []byte("{\"canceled\":true}\n"))
+	}()
+	cancel()
+	r.mu.Unlock()
+
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Append = %v, want context.Canceled", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("canceled Append wrote %q", data)
+	}
+}
+
+func TestAuditRollbackFailureClosesAndRepairsTailOnReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	r, err := newRotatingFile(path, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	r.writeFile = func(f *os.File, p []byte) (int, error) {
+		n, _ := f.Write(p[:5])
+		return n, io.ErrShortWrite
+	}
+	r.truncateFile = func(*os.File, int64) error {
+		return errors.New("truncate failed")
+	}
+	err = r.Append(context.Background(), []byte("{\"broken\":true}\n"))
+	if err == nil || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("Append = %v, want short write + rollback error", err)
+	}
+	if r.f != nil {
+		t.Fatal("failed rollback left audit file open")
+	}
+
+	r.writeFile = nil
+	r.truncateFile = nil
+	if err := r.Append(context.Background(), []byte("{\"ok\":true}\n")); err != nil {
+		t.Fatalf("Append after rollback reopen: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{\"bro\n{\"ok\":true}\n"
+	if string(data) != want {
+		t.Fatalf("audit = %q, want %q", data, want)
+	}
+	if r.size != int64(len(want)) {
+		t.Fatalf("r.size = %d, want %d", r.size, len(want))
 	}
 }

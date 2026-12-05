@@ -88,8 +88,8 @@ func newTestDelivererWithLogger(t *testing.T, lookup SubscriptionLookup, client 
 
 type failingAudit struct{}
 
-func (failingAudit) Append([]byte) error { return errors.New("audit unavailable") }
-func (failingAudit) Close() error        { return nil }
+func (failingAudit) Append(context.Context, []byte) error { return errors.New("audit unavailable") }
+func (failingAudit) Close() error                         { return nil }
 
 type fakeLookup struct {
 	subs  map[string]map[string]any

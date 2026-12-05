@@ -165,7 +165,7 @@ func (d *Deliverer) auditMalformedMessage(ctx context.Context, m broker.Message,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := d.audit.Append(append(line, '\n')); err != nil {
+	if err := d.audit.Append(ctx, append(line, '\n')); err != nil {
 		return fmt.Errorf("delivery: append malformed-message audit record: %w", err)
 	}
 	auditedTotal.Inc()
@@ -463,7 +463,7 @@ func (d *Deliverer) writeAudit(ctx context.Context, job *subscription.DeliveryJo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := d.audit.Append(append(line, '\n')); err != nil {
+	if err := d.audit.Append(ctx, append(line, '\n')); err != nil {
 		return fmt.Errorf("delivery: append audit record: %w", err)
 	}
 	auditedTotal.Inc()
