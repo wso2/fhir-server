@@ -285,23 +285,37 @@ func (r *rotatingFile) rotate() error {
 		}
 		return r.open()
 	}
-	for i := r.maxBackups; i >= 1; i-- {
-		src := r.path
-		if i > 1 {
-			src = fmt.Sprintf("%s.%d", r.path, i-1)
+	// Move the active file aside first so a failed backup shift can restore it
+	// instead of leaving the newest records unreachable.
+	tmp := r.path + ".rotating"
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := r.rename(r.path, tmp); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return r.open()
 		}
-		dst := fmt.Sprintf("%s.%d", r.path, i)
-		if i == r.maxBackups {
-			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
+		return err
+	}
+	restore := func() error { return r.rename(tmp, r.path) }
+	if err := os.Remove(fmt.Sprintf("%s.%d", r.path, r.maxBackups)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = restore()
+		return err
+	}
+	for i := r.maxBackups - 1; i >= 1; i-- {
+		src := fmt.Sprintf("%s.%d", r.path, i)
+		dst := fmt.Sprintf("%s.%d", r.path, i+1)
 		if err := r.rename(src, dst); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
+			_ = restore()
 			return err
 		}
+	}
+	if err := r.rename(tmp, fmt.Sprintf("%s.1", r.path)); err != nil {
+		_ = restore()
+		return err
 	}
 	return r.open()
 }

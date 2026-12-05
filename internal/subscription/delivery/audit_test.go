@@ -229,6 +229,53 @@ func TestRotationPropagatesRenameErrors(t *testing.T) {
 	}
 }
 
+func TestRotationRenameFailureKeepsNewestRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	r, err := newRotatingFile(path, 2, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	r.maxSize = 2
+	for _, line := range []string{"1\n", "2\n"} {
+		if err := r.Append(context.Background(), []byte(line)); err != nil {
+			t.Fatalf("append %q: %v", line, err)
+		}
+	}
+	renamed := 0
+	r.renameFile = func(oldpath, newpath string) error {
+		renamed++
+		if newpath == r.path+".1" && oldpath == r.path+".rotating" {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrPermission}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	if err := r.Append(context.Background(), []byte("3\n")); err == nil {
+		t.Fatal("append across a failed rotation must return the rename error")
+	}
+	if renamed == 0 {
+		t.Fatal("test did not exercise a rename failure")
+	}
+	active, err := os.ReadFile(r.path)
+	if err != nil {
+		t.Fatalf("active file: %v", err)
+	}
+	if string(active) != "2\n" {
+		t.Fatalf("active file = %q, want the pre-rotation contents %q", active, "2\n")
+	}
+	r.renameFile = nil
+	if err := r.Append(context.Background(), []byte("3\n")); err != nil {
+		t.Fatalf("append after restoring rename: %v", err)
+	}
+	backup, err := os.ReadFile(path + ".1")
+	if err != nil {
+		t.Fatalf("newest backup: %v", err)
+	}
+	if string(backup) != "2\n" {
+		t.Fatalf("newest backup = %q, want %q", backup, "2\n")
+	}
+}
+
 func TestPartialTailRepair(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
 	if err := os.WriteFile(path, []byte(`{"partial":`), 0o600); err != nil {
