@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -48,9 +49,15 @@ type partitionConsumer struct {
 }
 
 type groupConsumer struct {
-	ctx        context.Context
-	handler    broker.Handler
+	admissionCtx context.Context
+	handlerCtx   context.Context
+	handler      broker.Handler
+
+	mu         sync.Mutex
 	partitions map[int32]*partitionConsumer
+	draining   bool
+	active     int
+	idle       chan struct{}
 }
 
 func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Handler) error {
@@ -67,12 +74,22 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 	b.mu.Unlock()
 	defer b.consumers.Done()
 
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(b.ctx, cancel)
-	defer stop()
-	defer cancel()
+	admissionCtx, cancelAdmission := context.WithCancel(ctx)
+	stopAdmission := context.AfterFunc(b.ctx, cancelAdmission)
+	defer stopAdmission()
+	defer cancelAdmission()
 
-	c := groupConsumer{ctx: ctx, handler: h, partitions: make(map[int32]*partitionConsumer)}
+	handlerCtx, cancelHandlers := context.WithCancel(broker.HardCancelContext(ctx))
+	stopHandlers := context.AfterFunc(b.ctx, cancelHandlers)
+	defer stopHandlers()
+	defer cancelHandlers()
+
+	c := &groupConsumer{
+		admissionCtx: admissionCtx,
+		handlerCtx:   handlerCtx,
+		handler:      h,
+		partitions:   make(map[int32]*partitionConsumer),
+	}
 	opts := append([]kgo.Opt{}, b.opts...)
 	cl, err := kgo.NewClient(append(opts,
 		kgo.ConsumerGroup(group),
@@ -88,22 +105,28 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 		return fmt.Errorf("configure Kafka consumer for group %q: %w", group, err)
 	}
 	defer func() {
-		cancel()
+		cancelHandlers()
 		cl.CloseAllowingRebalance()
 	}()
 
-	for ctx.Err() == nil {
-		fetches := cl.PollRecords(ctx, pollBatchSize)
+	for admissionCtx.Err() == nil {
+		fetches := cl.PollRecords(admissionCtx, pollBatchSize)
+		if admissionCtx.Err() != nil {
+			cl.AllowRebalance()
+			break
+		}
 		err := c.dispatch(cl, fetches)
 		cl.AllowRebalance()
-		if ctx.Err() != nil {
+		if admissionCtx.Err() != nil {
 			break
 		}
 		if err != nil {
 			return fmt.Errorf("consume Kafka topic %q in group %q: %w", topic, group, err)
 		}
 	}
-	return ctx.Err()
+
+	c.drain(cl)
+	return admissionCtx.Err()
 }
 
 func (c *groupConsumer) dispatch(cl *kgo.Client, fetches kgo.Fetches) error {
@@ -111,16 +134,26 @@ func (c *groupConsumer) dispatch(cl *kgo.Client, fetches kgo.Fetches) error {
 		if fatalFetchError(failure.Err) {
 			return fmt.Errorf("fetch partition %d: %w", failure.Partition, failure.Err)
 		}
-		slog.WarnContext(c.ctx, "Kafka fetch will retry", "topic", failure.Topic, "partition", failure.Partition, "err", failure.Err)
+		slog.WarnContext(c.admissionCtx, "Kafka fetch will retry", "topic", failure.Topic, "partition", failure.Partition, "err", failure.Err)
 	}
 
 	// Pausing each dispatched partition bounds its queue while other partitions continue polling.
 	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-		if len(p.Records) == 0 {
+		if len(p.Records) == 0 || c.admissionCtx.Err() != nil {
+			return
+		}
+		c.mu.Lock()
+		pc := c.partitions[p.Partition]
+		c.mu.Unlock()
+		if pc == nil {
 			return
 		}
 		cl.PauseFetchPartitions(map[string][]int32{p.Topic: {p.Partition}})
-		c.partitions[p.Partition].work <- p.Records
+		select {
+		case pc.work <- p.Records:
+		case <-c.admissionCtx.Done():
+		case <-c.handlerCtx.Done():
+		}
 	})
 	return nil
 }
@@ -143,13 +176,52 @@ func fatalFetchError(err error) bool {
 }
 
 func (c *groupConsumer) assigned(_ context.Context, cl *kgo.Client, assigned map[string][]int32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.draining || c.admissionCtx.Err() != nil {
+		return
+	}
 	for topic, partitions := range assigned {
 		for _, partition := range partitions {
-			ctx, cancel := context.WithCancel(c.ctx)
+			ctx, cancel := context.WithCancel(c.handlerCtx)
 			w := &partitionConsumer{cancel: cancel, done: make(chan struct{}), work: make(chan []*kgo.Record, 1)}
 			c.partitions[partition] = w
-			go w.run(ctx, cl, topic, partition, c.handler)
+			c.active++
+			go func(topic string, partition int32, w *partitionConsumer) {
+				defer c.partitionDone()
+				w.run(ctx, c.admissionCtx, cl, topic, partition, c.handler)
+			}(topic, partition, w)
 		}
+	}
+}
+
+func (c *groupConsumer) partitionDone() {
+	c.mu.Lock()
+	c.active--
+	if c.active == 0 && c.idle != nil {
+		close(c.idle)
+	}
+	c.mu.Unlock()
+}
+
+func (c *groupConsumer) drain(cl *kgo.Client) {
+	c.mu.Lock()
+	c.draining = true
+	idle := make(chan struct{})
+	c.idle = idle
+	if c.active == 0 {
+		close(idle)
+	}
+	c.mu.Unlock()
+
+	select {
+	case <-idle:
+		commitCtx, cancel := context.WithTimeout(c.handlerCtx, revokeTimeout)
+		defer cancel()
+		if err := cl.CommitMarkedOffsets(commitCtx); err != nil && c.handlerCtx.Err() == nil {
+			slog.Error("commit Kafka offsets on shutdown drain", "err", err)
+		}
+	case <-c.handlerCtx.Done():
 	}
 }
 
@@ -167,6 +239,7 @@ func (c *groupConsumer) lost(_ context.Context, cl *kgo.Client, lost map[string]
 }
 
 func (c *groupConsumer) stop(cl *kgo.Client, assignments map[string][]int32) {
+	c.mu.Lock()
 	var stopped []*partitionConsumer
 	for _, partitions := range assignments {
 		for _, partition := range partitions {
@@ -177,26 +250,34 @@ func (c *groupConsumer) stop(cl *kgo.Client, assignments map[string][]int32) {
 			}
 		}
 	}
+	c.mu.Unlock()
 	for _, p := range stopped {
 		<-p.done
 	}
 	cl.ResumeFetchPartitions(assignments)
 }
 
-func (w *partitionConsumer) run(ctx context.Context, cl *kgo.Client, topic string, partition int32, handler broker.Handler) {
+func (w *partitionConsumer) run(ctx, admissionCtx context.Context, cl *kgo.Client, topic string, partition int32, handler broker.Handler) {
 	defer close(w.done)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-admissionCtx.Done():
+			return
 		case records := <-w.work:
 			for _, record := range records {
+				if ctx.Err() != nil || admissionCtx.Err() != nil {
+					return
+				}
 				if !handleRecord(ctx, handler, record) {
 					return
 				}
 				cl.MarkCommitRecords(record)
 			}
-			cl.ResumeFetchPartitions(map[string][]int32{topic: {partition}})
+			if admissionCtx.Err() == nil {
+				cl.ResumeFetchPartitions(map[string][]int32{topic: {partition}})
+			}
 		}
 	}
 }

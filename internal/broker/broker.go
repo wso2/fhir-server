@@ -45,3 +45,24 @@ type Broker interface {
 	Consume(ctx context.Context, topic, group string, h Handler) error
 	Close() error
 }
+
+type drainContextKey struct{}
+
+// WithDrainContext separates admission stop (ctx) from handler cancellation (hardCtx) during Consume; unset falls back to ctx.
+func WithDrainContext(ctx, hardCtx context.Context) context.Context {
+	if ctx == nil || hardCtx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, drainContextKey{}, hardCtx)
+}
+
+// HardCancelContext returns the handler cancellation context attached by WithDrainContext, or ctx when unset.
+func HardCancelContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if hardCtx, ok := ctx.Value(drainContextKey{}).(context.Context); ok && hardCtx != nil {
+		return hardCtx
+	}
+	return ctx
+}

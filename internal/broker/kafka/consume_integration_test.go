@@ -203,3 +203,205 @@ func TestKafkaRebalanceDuringRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func consumeGroup(t *testing.T, ctx context.Context, b *kafka.Broker, topic, group string, h broker.Handler) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- b.Consume(ctx, topic, group, h) }()
+	return done
+}
+
+func TestKafkaGracefulDrainAndDeadline(t *testing.T) {
+	addrs := testutil.MustKafka(t, 2, "drain-ok", "drain-deadline", "drain-rebalance")
+	newBroker := func(t *testing.T) *kafka.Broker {
+		t.Helper()
+		b, err := kafka.New(config.KafkaConfig{Brokers: addrs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		return b
+	}
+
+	t.Run("completes in-flight handler, stops queued batch admission, and avoids redelivery", func(t *testing.T) {
+		const topic, group = "drain-ok", "drain-ok-group"
+		b := newBroker(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		for _, v := range []string{"first", "second"} {
+			if err := b.Publish(ctx, topic, "same-key", []byte(v), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		admissionCtx, stopAdmission := context.WithCancel(ctx)
+		defer stopAdmission()
+		hardCtx, cancelHard := context.WithCancel(ctx)
+		defer cancelHard()
+
+		inFlight := make(chan struct{})
+		release := make(chan struct{})
+		var handlerErrDuringDrain atomic.Value
+		done := consumeGroup(t, broker.WithDrainContext(admissionCtx, hardCtx), b, topic, group, func(hctx context.Context, m broker.Message) error {
+			if string(m.Value) != "first" {
+				t.Errorf("unexpected record %q dispatched during drain", m.Value)
+				return nil
+			}
+			close(inFlight)
+			<-release
+			handlerErrDuringDrain.Store(hctx.Err() == nil)
+			return hctx.Err()
+		})
+
+		receive(t, ctx, inFlight)
+		stopAdmission()
+		time.Sleep(150 * time.Millisecond)
+		close(release)
+
+		if err := receive(t, ctx, done); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consume returned %v, want context.Canceled", err)
+		}
+		if ok, _ := handlerErrDuringDrain.Load().(bool); !ok {
+			t.Fatal("handler ctx was canceled before in-flight record finished draining")
+		}
+
+		rejoinCtx, stopRejoin := context.WithCancel(ctx)
+		defer stopRejoin()
+		redelivered := make(chan string, 2)
+		done2 := consumeGroup(t, rejoinCtx, b, topic, group, func(_ context.Context, m broker.Message) error {
+			redelivered <- string(m.Value)
+			return nil
+		})
+		if got := receive(t, ctx, redelivered); got != "second" {
+			t.Fatalf("first message after restart = %q, want %q (first must not redeliver)", got, "second")
+		}
+		stopRejoin()
+		if err := receive(t, ctx, done2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("rejoined Consume returned %v", err)
+		}
+	})
+
+	t.Run("cancels in-flight handler at drain deadline and redelivers", func(t *testing.T) {
+		const topic, group = "drain-deadline", "drain-deadline-group"
+		b := newBroker(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		if err := b.Publish(ctx, topic, "same-key", []byte("slow"), nil); err != nil {
+			t.Fatal(err)
+		}
+
+		admissionCtx, stopAdmission := context.WithCancel(ctx)
+		defer stopAdmission()
+		hardCtx, cancelHard := context.WithCancel(ctx)
+		defer cancelHard()
+
+		inFlight := make(chan struct{})
+		handlerDone := make(chan error, 1)
+		done := consumeGroup(t, broker.WithDrainContext(admissionCtx, hardCtx), b, topic, group, func(hctx context.Context, _ broker.Message) error {
+			close(inFlight)
+			<-hctx.Done()
+			handlerDone <- hctx.Err()
+			return hctx.Err()
+		})
+
+		receive(t, ctx, inFlight)
+		stopAdmission()
+		select {
+		case err := <-handlerDone:
+			t.Fatalf("handler canceled before drain deadline: %v", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		cancelHard()
+		if err := receive(t, ctx, handlerDone); !errors.Is(err, context.Canceled) {
+			t.Fatalf("handler err = %v, want context.Canceled", err)
+		}
+		if err := receive(t, ctx, done); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consume returned %v, want context.Canceled", err)
+		}
+
+		rejoinCtx, stopRejoin := context.WithCancel(ctx)
+		defer stopRejoin()
+		redelivered := make(chan string, 1)
+		done2 := consumeGroup(t, rejoinCtx, b, topic, group, func(_ context.Context, m broker.Message) error {
+			redelivered <- string(m.Value)
+			return nil
+		})
+		if got := receive(t, ctx, redelivered); got != "slow" {
+			t.Fatalf("redelivered = %q, want %q", got, "slow")
+		}
+		stopRejoin()
+		if err := receive(t, ctx, done2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("rejoined Consume returned %v", err)
+		}
+	})
+
+	t.Run("rebalance during drain cancels revoked partition immediately", func(t *testing.T) {
+		const topic, group = "drain-rebalance", "drain-rebalance-group"
+		b1 := newBroker(t)
+		b2 := newBroker(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+
+		var keys [2]string
+		for i := 0; keys[0] == "" || keys[1] == ""; i++ {
+			key := fmt.Sprint(i)
+			keys[broker.Murmur2Partition([]byte(key), 2)] = key
+		}
+		for _, k := range keys {
+			if err := b1.Publish(ctx, topic, k, []byte("msg-"+k), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		admission1, stopAdmission1 := context.WithCancel(ctx)
+		defer stopAdmission1()
+		hard1, cancelHard1 := context.WithCancel(ctx)
+		defer cancelHard1()
+
+		started1 := make(chan int32, 2)
+		revoked1 := make(chan int32, 2)
+		release1 := make(chan struct{})
+		done1 := consumeGroup(t, broker.WithDrainContext(admission1, hard1), b1, topic, group, func(hctx context.Context, m broker.Message) error {
+			started1 <- m.Partition
+			select {
+			case <-hctx.Done():
+				revoked1 <- m.Partition
+				return hctx.Err()
+			case <-release1:
+				return nil
+			}
+		})
+
+		p0, p1 := receive(t, ctx, started1), receive(t, ctx, started1)
+		if p0 == p1 {
+			t.Fatal("expected member 1 to handle both partitions")
+		}
+
+		stopAdmission1()
+
+		ctx2, stop2 := context.WithCancel(ctx)
+		defer stop2()
+		transferred := make(chan int32, 2)
+		done2 := consumeGroup(t, ctx2, b2, topic, group, func(_ context.Context, m broker.Message) error {
+			transferred <- m.Partition
+			return nil
+		})
+
+		revokedPart := receive(t, ctx, revoked1)
+		if got := receive(t, ctx, transferred); got != revokedPart {
+			t.Fatalf("member 2 got partition %d, member 1 revoked %d", got, revokedPart)
+		}
+
+		close(release1)
+		if err := receive(t, ctx, done1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("member 1 Consume returned %v", err)
+		}
+		stop2()
+		if err := receive(t, ctx, done2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("member 2 Consume returned %v", err)
+		}
+	})
+}
