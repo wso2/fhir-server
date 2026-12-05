@@ -226,10 +226,14 @@ func TestHandleRecordStopsRetryOnAdmissionCancel(t *testing.T) {
 		}()
 
 		<-failed
-		cancelAdmission()
 		synctest.Wait()
+		start := time.Now()
+		cancelAdmission()
 		if ok := <-done; ok {
 			t.Fatal("expected handleRecord to return false when aborted on admission cancel")
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("handleRecord waited %v after admission cancel, want 0", elapsed)
 		}
 		if got := attempts.Load(); got != 1 {
 			t.Fatalf("attempts = %d, want 1", got)
