@@ -18,7 +18,7 @@ Supported today:
   accepts. Predicates that cannot be decided in memory fall back to a bounded database search.
 - Multi-tenant matching and delivery. A notification is only sent for a subscription in the same
   tenant as the changed resource.
-- Kafka, or an external broker plugin (see [Broker plugins](../broker-plugins.md)).
+- Kafka, or an external broker plugin (see [Broker plugins](https://github.com/wso2/fhir-server/blob/main/docs/broker-plugins.md)).
 
 Not supported:
 
@@ -38,9 +38,13 @@ Not supported:
 4. The worker sends the request. Permanent failures and exhausted retries are appended to the audit
    file, and the event is acknowledged.
 
-Delivery is at least once. A crash after the subscriber accepts a request but before the broker
-offset commits repeats that notification. Subscribers must be idempotent: use the resource id with
-`versionId` or `meta.lastUpdated`.
+Delivery is at least once after a matching event reaches the broker. A crash after the subscriber
+accepts a request but before the offset commits repeats that notification. Subscribers must be
+idempotent: use the resource id with `versionId` or `meta.lastUpdated`.
+
+The guarantee starts at the broker. If a write commits but its matching event cannot be published,
+the failure is logged and counted and the event is not retried, so that write produces no
+notification. This window is the cost of not writing an outbox in the resource transaction.
 
 ## Enable
 
@@ -60,6 +64,13 @@ environment. The Helm chart sets `SUBSCRIPTIONS_ENABLED` and `SUBSCRIPTIONS_AUDI
 Both broker topics must exist, or the broker must auto-create them. Matching and delivery use
 separate consumer groups, so each stage scales independently. Run more than one replica to spread
 consumer partitions; delivery order per partition is still one at a time.
+
+Subscription settings are validated at startup even when `enabled` is false. A malformed proxy URL,
+retry value or allowlist fails startup; disabling subscriptions does not bypass validation.
+
+Existing deployments may already hold stored `Subscription` resources from before this feature. A
+matching tree is created when a Subscription for that resource type is written, so re-save each
+active Subscription after enabling, or notifications for that type will not start.
 
 ## Notification request
 
@@ -103,6 +114,10 @@ Known limits:
 - URL userinfo, the query string and the fragment are removed from the endpoint before it is logged
   or audited, but tokens in the path stay visible. Prefer Basic auth or a header.
 - Delivery ignores `HTTP_PROXY` and `HTTPS_PROXY`. Only `delivery.proxy` enables a proxy.
+- Opt-in delete notifications are not delivered when the matching criteria need the database
+  fallback (chains, `_has`, terminology). In-memory criteria still match deletes normally.
+- A committed write whose matching event cannot be published is not retried. See the delivery
+  guarantee above.
 
 ### Egress proxy
 
@@ -127,6 +142,10 @@ The mount must be writable.
 Each record contains the tenant, subscription id, resource type and id, version, operation, sanitized
 endpoint, attempts, last status, last error, and the full delivery job. Replay is manual: publish the
 `job` value to the delivery topic with the `tenant|resourceType` key.
+
+The `job.resource` field is redacted for Subscription payload deliveries. Those records can be
+replayed as notifications, but not as an exact resource replay. Fetch the original version from
+resource history if the subscriber needs the body.
 
 ## Health and metrics
 
