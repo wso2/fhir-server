@@ -442,6 +442,7 @@ func TestMatcherFallback(t *testing.T) {
 }
 
 func TestMatcherMetricsHaveFHIRPrefix(t *testing.T) {
+	_ = skippedTotal.WithLabelValues("invalid")
 	reg := testRegistry()
 	m := newTestMatcher(MatcherConfig{
 		Publisher: &fakePublisher{},
