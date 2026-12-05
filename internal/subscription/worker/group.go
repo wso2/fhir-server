@@ -24,22 +24,42 @@ import (
 )
 
 // loopGroup runs the long-lived subscription loops (cache listener, consumers)
-// and records the first fatal error of each so readiness can report it.
+// and tracks whether every loop is currently healthy.
 type loopGroup struct {
-	wg     sync.WaitGroup
-	mu     sync.Mutex
-	failed map[string]error
-	log    *slog.Logger
+	mu       sync.Mutex
+	active   int
+	done     chan struct{}
+	failed   map[string]error
+	degraded map[string]bool
+	log      *slog.Logger
 }
 
 func newLoopGroup(log *slog.Logger) *loopGroup {
-	return &loopGroup{failed: make(map[string]error), log: log}
+	return &loopGroup{
+		failed:   make(map[string]error),
+		degraded: make(map[string]bool),
+		log:      log,
+	}
 }
 
 func (g *loopGroup) start(ctx context.Context, name string, run func(context.Context) error) {
-	g.wg.Add(1)
+	g.mu.Lock()
+	if g.active == 0 {
+		g.done = make(chan struct{})
+	}
+	g.active++
+	done := g.done
+	g.mu.Unlock()
+
 	go func() {
-		defer g.wg.Done()
+		defer func() {
+			g.mu.Lock()
+			g.active--
+			if g.active == 0 {
+				close(done)
+			}
+			g.mu.Unlock()
+		}()
 		err := run(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			g.mu.Lock()
@@ -50,22 +70,31 @@ func (g *loopGroup) start(ctx context.Context, name string, run func(context.Con
 	}()
 }
 
+func (g *loopGroup) setHealthy(name string, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ok {
+		delete(g.degraded, name)
+	} else {
+		g.degraded[name] = true
+	}
+}
+
 func (g *loopGroup) healthy() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return len(g.failed) == 0
+	return len(g.failed) == 0 && len(g.degraded) == 0
 }
 
 func (g *loopGroup) wait(ctx context.Context) error {
-	return waitGroup(ctx, &g.wg)
-}
+	g.mu.Lock()
+	if g.active == 0 {
+		g.mu.Unlock()
+		return nil
+	}
+	done := g.done
+	g.mu.Unlock()
 
-func waitGroup(ctx context.Context, wg *sync.WaitGroup) error {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 		return nil
