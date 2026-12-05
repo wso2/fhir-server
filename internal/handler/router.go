@@ -68,6 +68,10 @@ type Options struct {
 	// client; when set, export requests must carry it and jobs are visible only
 	// to the client that started them. Empty scopes jobs by tenant only.
 	ExportClientIDHeader string
+	// SubscriptionsHealthy reports whether the subscription worker loops are
+	// running; nil when subscriptions are disabled. Readiness fails when it
+	// returns false so a pod with dead consumers stops receiving traffic.
+	SubscriptionsHealthy func() bool
 }
 
 // NewRouter constructs the chi router. An optional Options controls validation
@@ -120,7 +124,8 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 		w.WriteHeader(http.StatusOK)
 	})
 	r.Get("/health/ready", func(w http.ResponseWriter, req *http.Request) {
-		if igReady == nil || igReady.Load() != 1 || !dbReachable(req.Context(), probeDB, readinessPingTimeout) {
+		if igReady == nil || igReady.Load() != 1 || !dbReachable(req.Context(), probeDB, readinessPingTimeout) ||
+			(opt.SubscriptionsHealthy != nil && !opt.SubscriptionsHealthy()) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
