@@ -707,6 +707,7 @@ func TestSubscriptionMatchEquivalence(t *testing.T) {
 		"Patient?gender=male&birthdate=ge1970&organization.name=Mass":           true,
 		"Patient?gender=male&family=Smith&_has:Observation:subject:code=8480-6": true,
 		"Observation?subject:Patient.family=Smith":                              true,
+		"Observation?subject:Patient.name:exact=Smith":                          true,
 		"Observation?subject:Patient.organization.name=Mass":                    true,
 		"Observation?status=final&code=http://loinc.org|8480-6&subject:Patient.family=Smith&date=ge2020-06-01&value-quantity=gt100": true,
 		"Observation?_filter=status%20eq%20final%20and%20value-quantity%20gt%20100":                                                 true,
