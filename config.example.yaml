@@ -163,6 +163,9 @@ subscriptions:
     # Exact hosts, *.example.org patterns, IPs, or CIDRs. Empty allows any public destination.
     allowedEndpoints: []            # SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS (comma-separated)
     allowPrivateNetworks: false     # SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS
+    # Explicit http/https proxy URL; empty disables proxying and ignores HTTP_PROXY/HTTPS_PROXY.
+    # Destination checks run before sending, but the proxy resolves again and owns final egress policy.
+    proxy: ""                       # SUBSCRIPTIONS_DELIVERY_PROXY
     retry:
       maxRetries: 5                 # SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES
       initialDelay: 1s              # SUBSCRIPTIONS_DELIVERY_RETRY_INITIAL_DELAY
