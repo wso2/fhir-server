@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -121,9 +122,11 @@ func hasFullPut(path string) func([]recordedDelivery) bool {
 }
 
 type e2eStack struct {
-	httpSrv  *httptest.Server
-	runtime  *worker.Runtime
-	shutdown func() error
+	httpSrv         *httptest.Server
+	runtime         *worker.Runtime
+	broker          *kafka.Broker
+	shutdown        func() error
+	shutdownTimeout func(time.Duration) error
 }
 
 func startE2EStack(
@@ -195,21 +198,28 @@ func startE2EStack(
 		t.Fatalf("start subscription workers: %v", err)
 	}
 	var (
-		shutOnce sync.Once
-		shutErr  error
+		shutStarted atomic.Bool
+		shutOnce    sync.Once
+		shutErr     error
 	)
-	shutdown := func() error {
+	shutdownTimeout := func(d time.Duration) error {
+		shutStarted.Store(true)
 		shutOnce.Do(func() {
 			cancelWorkers()
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), d)
 			defer shutCancel()
 			shutErr = rt.Shutdown(shutCtx)
 		})
 		return shutErr
 	}
+	shutdown := func() error {
+		return shutdownTimeout(10 * time.Second)
+	}
 	t.Cleanup(func() {
-		if err := shutdown(); err != nil {
-			t.Errorf("shutdown workers: %v", err)
+		if !shutStarted.Load() {
+			if err := shutdown(); err != nil {
+				t.Errorf("shutdown workers: %v", err)
+			}
 		}
 	})
 
@@ -220,7 +230,7 @@ func startE2EStack(
 	}))
 	t.Cleanup(httpSrv.Close)
 
-	return &e2eStack{httpSrv: httpSrv, runtime: rt, shutdown: shutdown}
+	return &e2eStack{httpSrv: httpSrv, runtime: rt, broker: kb, shutdown: shutdown, shutdownTimeout: shutdownTimeout}
 }
 
 func doFHIRJSON(t *testing.T, srv *httptest.Server, method, path string, body any) (int, map[string]any) {
@@ -305,6 +315,8 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 	addrs := testutil.MustKafka(t, 4,
 		"e2e.matching.delon", "e2e.delivery.delon",
 		"e2e.matching.deloff", "e2e.delivery.deloff",
+		"e2e.matching.drainok", "e2e.delivery.drainok",
+		"e2e.matching.drainexp", "e2e.delivery.drainexp",
 	)
 
 	t.Run("matching, ordering, payload modes, and delete notifications", func(t *testing.T) {
@@ -457,6 +469,158 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 			if d.Method == http.MethodDelete || d.FHIREvent == "delete" {
 				t.Fatalf("unexpected delete notification at index %d: %+v", i, d)
 			}
+		}
+	})
+
+	t.Run("graceful drain completes slow webhook and does not redeliver after restart", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+
+		var (
+			mu          sync.Mutex
+			paths       []string
+			slowStarted = make(chan struct{})
+			slowOnce    sync.Once
+			slowDone    atomic.Bool
+			slowCtxErr  atomic.Value
+			markerReady atomic.Bool
+		)
+		hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !markerReady.Load() {
+				slowOnce.Do(func() { close(slowStarted) })
+				select {
+				case <-time.After(2 * time.Second):
+					slowCtxErr.Store("")
+					slowDone.Store(true)
+				case <-r.Context().Done():
+					slowCtxErr.Store(r.Context().Err().Error())
+					return
+				}
+			}
+			mu.Lock()
+			paths = append(paths, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer hookSrv.Close()
+
+		const prefix = "/t/t-drainok/fhir/r4"
+		stack1 := startE2EStack(t, pool, reg, addrs, "drainok", false)
+		createRestHookSub(t, stack1.httpSrv, prefix, "sub-drain-ok", hookSrv.URL+"/hook", "application/fhir+json", "X-Custom-Hook: drain")
+
+		obs1 := createObservation(t, stack1.httpSrv, prefix, "final", "1975-2", "drain-ok")
+		select {
+		case <-slowStarted:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for slow webhook to start")
+		}
+
+		if err := stack1.shutdown(); err != nil {
+			t.Fatalf("shutdown during slow webhook: %v", err)
+		}
+		if !slowDone.Load() {
+			t.Fatalf("slow webhook did not complete during 10s drain (ctx err=%v)", slowCtxErr.Load())
+		}
+		if err := stack1.broker.Close(); err != nil {
+			t.Fatalf("close first broker: %v", err)
+		}
+
+		// Re-open consumer on the same group and send a marker to prove obs1 is not redelivered.
+		markerReady.Store(true)
+		stack2 := startE2EStack(t, pool, reg, addrs, "drainok", false)
+		marker := createObservation(t, stack2.httpSrv, prefix, "final", "1975-2", "marker")
+
+		var got []string
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			got = append([]string(nil), paths...)
+			mu.Unlock()
+			hasMarker := false
+			obs1Count := 0
+			for _, p := range got {
+				if p == "/hook/Observation/"+obs1 {
+					obs1Count++
+				}
+				if p == "/hook/Observation/"+marker {
+					hasMarker = true
+				}
+			}
+			if hasMarker {
+				if obs1Count != 1 {
+					t.Fatalf("obs1 delivery count = %d, want 1 (paths=%v)", obs1Count, got)
+				}
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for marker delivery after restart (paths=%v)", got)
+	})
+
+	t.Run("drain deadline exceeded cancels in-flight webhook and redelivers after restart", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+
+		var (
+			attempts    atomic.Int32
+			firstIn     = make(chan struct{})
+			canceled    = make(chan struct{})
+			redelivered = make(chan string, 2)
+		)
+		hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Drain request body so net/http starts backgroundRead and surfaces client disconnect via r.Context().Done().
+			_, _ = io.Copy(io.Discard, r.Body)
+			n := attempts.Add(1)
+			if n == 1 {
+				close(firstIn)
+				select {
+				case <-r.Context().Done():
+					close(canceled)
+					return
+				case <-time.After(10 * time.Second):
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+			redelivered <- r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer hookSrv.Close()
+
+		const prefix = "/t/t-drainexp/fhir/r4"
+		stack1 := startE2EStack(t, pool, reg, addrs, "drainexp", false)
+		createRestHookSub(t, stack1.httpSrv, prefix, "sub-drain-exp", hookSrv.URL+"/hook", "application/fhir+json", "X-Custom-Hook: exp")
+
+		obsID := createObservation(t, stack1.httpSrv, prefix, "final", "1975-2", "drain-exp")
+		select {
+		case <-firstIn:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for first webhook attempt")
+		}
+
+		if err := stack1.shutdownTimeout(250 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownTimeout = %v, want context.DeadlineExceeded", err)
+		}
+		select {
+		case <-canceled:
+		case <-ctx.Done():
+			t.Fatal("in-flight webhook context was not canceled at drain deadline")
+		}
+		if err := stack1.broker.Close(); err != nil {
+			t.Fatalf("close first broker: %v", err)
+		}
+
+		stack2 := startE2EStack(t, pool, reg, addrs, "drainexp", false)
+		select {
+		case gotPath := <-redelivered:
+			if want := "/hook/Observation/" + obsID; gotPath != want {
+				t.Fatalf("redelivered path = %q, want %q", gotPath, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for redelivery after restart")
+		}
+		if err := stack2.shutdown(); err != nil {
+			t.Fatalf("shutdown restarted stack: %v", err)
 		}
 	})
 }

@@ -64,6 +64,7 @@ type Options struct {
 // closing the deliverer.
 type Runtime struct {
 	cancel        context.CancelFunc
+	hardCancel    context.CancelFunc
 	loops         *loopGroup
 	deliverer     *delivery.Deliverer
 	listenerState func() (bool, time.Duration)
@@ -112,8 +113,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
+	hardCtx, hardCancel := context.WithCancel(context.Background())
 	r := &Runtime{
 		cancel:        cancel,
+		hardCancel:    hardCancel,
 		loops:         newLoopGroup(log),
 		deliverer:     deliverer,
 		listenerState: cache.Listening,
@@ -125,12 +128,12 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	r.loops.start(runCtx, "cache", cache.Run)
 	r.loops.start(runCtx, "matching", func(ctx context.Context) error {
 		return consumeLoop(ctx, r.loops, log, "matching", minConsumeBackoff, maxConsumeBackoff, func(ctx context.Context) error {
-			return opts.Broker.Consume(ctx, cfg.Topics.Matching, cfg.ConsumerGroups.Matching, matching.wrap(matcher.Handle))
+			return opts.Broker.Consume(broker.WithDrainContext(ctx, hardCtx), cfg.Topics.Matching, cfg.ConsumerGroups.Matching, matching.wrap(matcher.Handle))
 		})
 	})
 	r.loops.start(runCtx, "delivery", func(ctx context.Context) error {
 		return consumeLoop(ctx, r.loops, log, "delivery", minConsumeBackoff, maxConsumeBackoff, func(ctx context.Context) error {
-			return opts.Broker.Consume(ctx, cfg.Topics.Delivery, cfg.ConsumerGroups.Delivery, deliveryLim.wrap(deliverer.Handle))
+			return opts.Broker.Consume(broker.WithDrainContext(ctx, hardCtx), cfg.Topics.Delivery, cfg.ConsumerGroups.Delivery, deliveryLim.wrap(deliverer.Handle))
 		})
 	})
 	log.Info("subscription workers started",
@@ -189,12 +192,19 @@ func (r *Runtime) Healthy() bool {
 	return true
 }
 
-// Shutdown cancels the worker loops, waits for them and their active callbacks
-// until ctx is done, and closes the deliverer only after loops have stopped.
+// Shutdown stops consumer admission, waits for active handlers to drain until
+// ctx is done, force-cancels any remaining handlers at the deadline, and closes
+// the deliverer only after loops have stopped.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.cancel()
 	if err := r.loops.wait(ctx); err != nil {
+		if r.hardCancel != nil {
+			r.hardCancel()
+		}
 		return err
+	}
+	if r.hardCancel != nil {
+		r.hardCancel()
 	}
 	return r.deliverer.Close()
 }
