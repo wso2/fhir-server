@@ -19,6 +19,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
@@ -82,8 +83,10 @@ type SubscriptionWorkers struct {
 }
 
 type SubscriptionDeliveryConfig struct {
-	Timeout time.Duration
-	Retry   SubscriptionRetryConfig
+	Timeout              time.Duration
+	AllowedEndpoints     []string
+	AllowPrivateNetworks bool
+	Retry                SubscriptionRetryConfig
 }
 
 type SubscriptionRetryConfig struct {
@@ -115,8 +118,10 @@ type fileSubscriptions struct {
 		Delivery *int `yaml:"delivery"`
 	} `yaml:"workers"`
 	Delivery struct {
-		Timeout string `yaml:"timeout"`
-		Retry   struct {
+		Timeout              string   `yaml:"timeout"`
+		AllowedEndpoints     []string `yaml:"allowedEndpoints"`
+		AllowPrivateNetworks *bool    `yaml:"allowPrivateNetworks"`
+		Retry                struct {
 			MaxRetries   *int     `yaml:"maxRetries"`
 			InitialDelay string   `yaml:"initialDelay"`
 			Multiplier   *float64 `yaml:"multiplier"`
@@ -283,6 +288,19 @@ func resolveSubscriptionDelivery(f fileSubscriptions) (SubscriptionDeliveryConfi
 	if d.Timeout, err = subscriptionDuration("SUBSCRIPTIONS_DELIVERY_TIMEOUT", "subscriptions.delivery.timeout", f.Delivery.Timeout, 10*time.Second); err != nil {
 		return d, err
 	}
+	d.AllowedEndpoints = append([]string{}, f.Delivery.AllowedEndpoints...)
+	if raw := os.Getenv("SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"); raw != "" {
+		d.AllowedEndpoints = strings.Split(raw, ",")
+	}
+	for i, endpoint := range d.AllowedEndpoints {
+		d.AllowedEndpoints[i] = strings.TrimSpace(endpoint)
+		if !validAllowedSubscriptionEndpoint(d.AllowedEndpoints[i]) {
+			return d, fmt.Errorf("invalid endpoint %q in SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS or subscriptions.delivery.allowedEndpoints", endpoint)
+		}
+	}
+	if d.AllowPrivateNetworks, err = resolveBoolSetting(false, f.Delivery.AllowPrivateNetworks, "SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS"); err != nil {
+		return d, err
+	}
 	r := &d.Retry
 	rf := f.Delivery.Retry
 	if r.MaxRetries, err = resolveIntTunable("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "subscriptions.delivery.retry.maxRetries", rf.MaxRetries, 5, 0, math.MaxInt); err != nil {
@@ -302,6 +320,33 @@ func resolveSubscriptionDelivery(f fileSubscriptions) (SubscriptionDeliveryConfi
 	}
 	r.Jitter, err = subscriptionFloat("SUBSCRIPTIONS_DELIVERY_RETRY_JITTER", "subscriptions.delivery.retry.jitter", rf.Jitter, 0.2, 0, 1)
 	return d, err
+}
+
+func validAllowedSubscriptionEndpoint(entry string) bool {
+	if entry == "" {
+		return false
+	}
+	if net.ParseIP(entry) != nil {
+		return true
+	}
+	if _, _, err := net.ParseCIDR(entry); err == nil {
+		return true
+	}
+	host := strings.TrimPrefix(entry, "*.")
+	if host == "" || len(host) > 253 || strings.Contains(host, "*") || strings.ContainsAny(host, ":/@") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if r != '-' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func subscriptionDuration(envVar, fileKey, raw string, def time.Duration) (time.Duration, error) {
