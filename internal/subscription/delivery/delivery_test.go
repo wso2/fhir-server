@@ -25,6 +25,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -344,6 +345,12 @@ func TestInvalidChannelHeadersAreTerminal(t *testing.T) {
 		{"missing colon", []any{"Authorization"}},
 		{"invalid name", []any{"Bad Name: value"}},
 		{"invalid value", []any{"X-Api-Key: bad\nvalue"}},
+		{"forbidden Host", []any{"Host: evil.example"}},
+		{"forbidden Content-Length", []any{"Content-Length: 0"}},
+		{"forbidden Transfer-Encoding", []any{"Transfer-Encoding: chunked"}},
+		{"forbidden Connection", []any{"Connection: close"}},
+		{"forbidden Proxy-Authorization", []any{"Proxy-Authorization: Basic secret"}},
+		{"forbidden Upgrade", []any{"Upgrade: websocket"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -506,28 +513,34 @@ func TestRequestTimeoutStatusIsRetried(t *testing.T) {
 func TestRetryAfterVariants(t *testing.T) {
 	d := newTestDeliverer(t, &fakeLookup{}, nil, testOptions())
 	cases := []struct {
-		name  string
-		value string
-		want  time.Duration
+		name   string
+		value  string
+		want   time.Duration
+		wantOK bool
 	}{
-		{"seconds", "30", 10 * time.Second},
-		{"HTTP date", fixedTime.Add(7 * time.Second).Format(http.TimeFormat), 7 * time.Second},
-		{"past HTTP date", fixedTime.Add(-time.Second).Format(http.TimeFormat), 0},
-		{"overflow", "9223372036854775807", 10 * time.Second},
-		{"invalid", "later", 0},
+		{"zero", "0", 0, true},
+		{"seconds", "30", 10 * time.Second, true},
+		{"HTTP date", fixedTime.Add(7 * time.Second).Format(http.TimeFormat), 7 * time.Second, true},
+		{"past HTTP date", fixedTime.Add(-time.Second).Format(http.TimeFormat), 0, true},
+		{"overflow", "9223372036854775807", 10 * time.Second, true},
+		{"negative", "-5", 0, false},
+		{"invalid", "later", 0, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			response := &http.Response{Header: http.Header{"Retry-After": []string{tc.value}}}
-			if got := d.retryAfter(response); got != tc.want {
-				t.Fatalf("retryAfter = %v, want %v", got, tc.want)
+			if got, ok := d.retryAfter(response); got != tc.want || ok != tc.wantOK {
+				t.Fatalf("retryAfter = (%v, %v), want (%v, %v)", got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
 	d.opts.Jitter = 0.5
 	d.randFrac = func() float64 { return 0.999 }
-	if got := d.backoff(0, 30*time.Second); got != 10*time.Second {
+	if got := d.backoff(0, 30*time.Second, true); got != 10*time.Second {
 		t.Fatalf("jittered Retry-After = %v, want cap 10s", got)
+	}
+	if got := d.backoff(0, 0, true); got != 0 {
+		t.Fatalf("zero Retry-After = %v, want 0", got)
 	}
 }
 
@@ -560,13 +573,13 @@ func TestRetryAfterOn503(t *testing.T) {
 
 func TestBackoffSaturates(t *testing.T) {
 	d := newTestDeliverer(t, &fakeLookup{}, nil, testOptions())
-	if got := d.backoff(64, 0); got != d.opts.MaxDelay {
+	if got := d.backoff(64, 0, false); got != d.opts.MaxDelay {
 		t.Fatalf("backoff = %v, want %v", got, d.opts.MaxDelay)
 	}
 	d.opts.MaxDelay = time.Duration(math.MaxInt64)
 	d.opts.InitialDelay = time.Duration(math.MaxInt64 / 2)
 	d.opts.Multiplier = 4
-	if got := d.backoff(4, 0); got != d.opts.MaxDelay {
+	if got := d.backoff(4, 0, false); got != d.opts.MaxDelay {
 		t.Fatalf("overflow backoff = %v, want %v", got, d.opts.MaxDelay)
 	}
 	d.opts.MaxDelay = 0
@@ -574,7 +587,7 @@ func TestBackoffSaturates(t *testing.T) {
 	d.opts.Multiplier = 1
 	d.opts.Jitter = 0.5
 	d.randFrac = func() float64 { return 0.5 }
-	if got := d.backoff(1, 0); got != time.Duration(math.MaxInt64) {
+	if got := d.backoff(1, 0, false); got != time.Duration(math.MaxInt64) {
 		t.Fatalf("maxInt64 jitter backoff = %v, want %v", got, time.Duration(math.MaxInt64))
 	}
 }
@@ -588,14 +601,14 @@ func TestBackoffJitterBounds(t *testing.T) {
 	d := newTestDeliverer(t, &fakeLookup{}, nil, opts)
 
 	d.randFrac = func() float64 { return 0 }
-	if got := d.backoff(0, 0); got != 800*time.Millisecond {
+	if got := d.backoff(0, 0, false); got != 800*time.Millisecond {
 		t.Fatalf("min jittered backoff = %v, want 800ms", got)
 	}
 	d.randFrac = func() float64 { return 1 }
-	if got := d.backoff(0, 0); got != 1200*time.Millisecond {
+	if got := d.backoff(0, 0, false); got != 1200*time.Millisecond {
 		t.Fatalf("max jittered backoff = %v, want 1.2s", got)
 	}
-	if got := d.backoff(4, 0); got != 10*time.Second {
+	if got := d.backoff(4, 0, false); got != 10*time.Second {
 		t.Fatalf("capped jittered backoff = %v, want 10s", got)
 	}
 }
@@ -1019,7 +1032,7 @@ func TestAuditRedactsSecrets(t *testing.T) {
 	endpoint, _ := url.Parse(server.URL + "/hook")
 	endpoint.User = url.UserPassword("user", "password")
 	endpoint.RawQuery = "token=url-secret"
-	resource := json.RawMessage(`{"resourceType":"Subscription","id":"sub-1","channel":{"type":"rest-hook","header":["Authorization: Bearer header-secret"]}}`)
+	resource := json.RawMessage(`{"resourceType":"Subscription","id":"sub-1","channel":{"type":"rest-hook","endpoint":"https://subuser:resource-endpoint-secret@sub.example/hook?api_key=resource-query-secret#frag","header":["Authorization: Bearer header-secret"]}}`)
 	lookup := &fakeLookup{subs: map[string]map[string]any{"tenant-1/sub-1": activeSub(restHookChannel(endpoint.String(), "", []string{"Authorization: Bearer channel-auth-secret"}))}}
 	path := filepath.Join(t.TempDir(), "audit.log")
 	opts := testOptions()
@@ -1037,7 +1050,7 @@ func TestAuditRedactsSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"header-secret", "channel-auth-secret", "password", "url-secret"} {
+	for _, secret := range []string{"header-secret", "channel-auth-secret", "password", "url-secret", "resource-endpoint-secret", "resource-query-secret"} {
 		if bytes.Contains(data, []byte(secret)) {
 			t.Fatalf("audit contains %q: %s", secret, data)
 		}
@@ -1053,5 +1066,197 @@ func TestAuditRedactsSecrets(t *testing.T) {
 	channel := auditedResource["channel"].(map[string]any)
 	if !reflect.DeepEqual(channel["header"], []any{"[redacted]"}) {
 		t.Fatalf("audited channel = %+v", channel)
+	}
+	if channel["endpoint"] != "https://sub.example/hook" {
+		t.Fatalf("audited channel.endpoint = %q, want https://sub.example/hook", channel["endpoint"])
+	}
+}
+
+func TestMalformedRedirectIsTerminalWithoutLeakingLocation(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Location", "http://user:loc-secret@evil.example/bad%ZZ?token=loc-leak")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "audit.log")
+	lookup := &fakeLookup{subs: map[string]map[string]any{
+		"tenant-1/sub-1": activeSub(restHookChannel(server.URL, "", nil)),
+	}}
+	opts := testOptions()
+	opts.AuditPath = path
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	d := newTestDelivererWithLogger(t, lookup, server.Client(), opts, log)
+	if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, json.RawMessage(`{}`)))); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || lookup.calls != 1 {
+		t.Fatalf("HTTP calls = %d, lookups = %d; want 1 each", calls, lookup.calls)
+	}
+	records := readAuditRecords(t, path)
+	if len(records) != 1 || records[0].Attempts != 1 || records[0].LastStatus != http.StatusFound {
+		t.Fatalf("audit records = %+v", records)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"loc-secret", "loc-leak", "bad%ZZ"} {
+		if bytes.Contains(data, []byte(secret)) {
+			t.Fatalf("audit contains %q: %s", secret, data)
+		}
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("logs contain %q: %s", secret, logs.String())
+		}
+	}
+}
+
+func TestTransportErrorDoesNotLeakRawURL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	lookup := &fakeLookup{subs: map[string]map[string]any{
+		"tenant-1/sub-1": activeSub(restHookChannel("http://receiver.example/hook", "", nil)),
+	}}
+	opts := testOptions()
+	opts.MaxRetries = 0
+	opts.AuditPath = path
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	d := newTestDelivererWithLogger(t, lookup, nil, opts, log)
+	d.client = &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("upstream error for https://user:transport-secret@receiver.example/hook?token=url-leak")
+		}),
+	}
+	if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, json.RawMessage(`{}`)))); err != nil {
+		t.Fatal(err)
+	}
+	records := readAuditRecords(t, path)
+	if len(records) != 1 || records[0].LastError != "delivery: transport error" {
+		t.Fatalf("audit records = %+v", records)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"transport-secret", "url-leak"} {
+		if bytes.Contains(data, []byte(secret)) {
+			t.Fatalf("audit contains %q: %s", secret, data)
+		}
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("logs contain %q: %s", secret, logs.String())
+		}
+	}
+}
+
+func TestPayloadPreservesEscapedBasePath(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		basePath     string
+		resourceType string
+		id           string
+		wantURI      string
+	}{
+		{"escaped slash in base", "/fhir/a%2Fb", "Patient", "p1", "/fhir/a%2Fb/Patient/p1"},
+		{"escaped slash with trailing slash", "/fhir/a%2Fb/", "Patient", "p1", "/fhir/a%2Fb/Patient/p1"},
+		{"trailing escaped slash and slash in id", "/fhir/a%2F", "Patient", "p/1", "/fhir/a%2F/Patient/p%2F1"},
+		{"escaped base with query", "/fhir/a%2Fb?k=v", "Patient", "p1", "/fhir/a%2Fb/Patient/p1?k=v"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotURI string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotURI = r.URL.RequestURI()
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			lookup := &fakeLookup{subs: map[string]map[string]any{
+				"tenant-1/sub-1": activeSub(restHookChannel(server.URL+tc.basePath, "application/fhir+json", nil)),
+			}}
+			d := newTestDeliverer(t, lookup, server.Client(), testOptions())
+			job := deliveryJob(subscription.OpUpdate, json.RawMessage(`{"resourceType":"Patient","id":"p1"}`))
+			job.ResourceType = tc.resourceType
+			job.ID = tc.id
+			if err := d.Handle(context.Background(), message(job)); err != nil {
+				t.Fatal(err)
+			}
+			if gotURI != tc.wantURI {
+				t.Fatalf("RequestURI = %q, want %q", gotURI, tc.wantURI)
+			}
+		})
+	}
+}
+
+func TestInvalidEndpointPortIsTerminal(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://receiver.example:70000/hook",
+		"http://receiver.example:0/hook",
+		"http://receiver.example:99999999999999999999/hook",
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			lookup := &fakeLookup{subs: map[string]map[string]any{
+				"tenant-1/sub-1": activeSub(restHookChannel(endpoint, "", nil)),
+			}}
+			opts := testOptions()
+			opts.AuditPath = path
+			d := newTestDeliverer(t, lookup, nil, opts)
+			dials := 0
+			d.policy.dialIP = func(context.Context, string, string) (net.Conn, error) {
+				dials++
+				return nil, errors.New("unexpected dial")
+			}
+			if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, json.RawMessage(`{}`)))); err != nil {
+				t.Fatal(err)
+			}
+			if lookup.calls != 1 || dials != 0 {
+				t.Fatalf("lookups = %d, dials = %d; want 1 and 0", lookup.calls, dials)
+			}
+			records := readAuditRecords(t, path)
+			if len(records) != 1 || records[0].Attempts != 1 || !strings.Contains(records[0].LastError, "invalid endpoint port") {
+				t.Fatalf("audit records = %+v", records)
+			}
+		})
+	}
+}
+
+func TestRetryAfterZeroRetriesImmediatelyBoundedByMaxRetries(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "audit.log")
+			lookup := &fakeLookup{subs: map[string]map[string]any{
+				"tenant-1/sub-1": activeSub(restHookChannel(server.URL, "", nil)),
+			}}
+			opts := testOptions()
+			opts.MaxRetries = 2
+			opts.InitialDelay = 5 * time.Second
+			opts.AuditPath = path
+			d := newTestDeliverer(t, lookup, server.Client(), opts)
+			var sleeps []time.Duration
+			d.sleep = func(_ context.Context, delay time.Duration) error {
+				sleeps = append(sleeps, delay)
+				return nil
+			}
+			if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, json.RawMessage(`{}`)))); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 3 {
+				t.Fatalf("calls = %d, want 3", calls)
+			}
+			if want := []time.Duration{0, 0}; !reflect.DeepEqual(sleeps, want) {
+				t.Fatalf("sleeps = %v, want %v", sleeps, want)
+			}
+			records := readAuditRecords(t, path)
+			if len(records) != 1 || records[0].Attempts != 3 {
+				t.Fatalf("audit records = %+v", records)
+			}
+		})
 	}
 }
