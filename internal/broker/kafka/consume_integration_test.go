@@ -249,7 +249,10 @@ func TestKafkaGracefulDrainAndDeadline(t *testing.T) {
 				return nil
 			}
 			close(inFlight)
-			<-release
+			select {
+			case <-release:
+			case <-hctx.Done():
+			}
 			handlerErrDuringDrain.Store(hctx.Err() == nil)
 			return hctx.Err()
 		})
