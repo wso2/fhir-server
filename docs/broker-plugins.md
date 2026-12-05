@@ -9,8 +9,8 @@ support is built into the server.
 
 Implement [`brokerplugin.Broker`](../pkg/brokerplugin/broker.go) and call
 `brokerplugin.Serve` from the executable's `main`. In `Consume`, canceling the
-`context.Context` passed to `brokerplugin.Handler` aborts only before the
-delivery is sent; once sent, the handler blocks until the host acknowledges it
+`context.Context` passed to `brokerplugin.Handler` aborts only if it is
+observed before the send starts; once sending begins, the handler blocks until the host acknowledges it
 or the stream ends.
 
 The optional `brokerplugin.Configurable` interface declares
@@ -49,7 +49,8 @@ covers the serialized protobuf request or response, including its metadata.
 The host calls `Configure` once before processing traffic. `Publish` returns
 after the underlying broker acknowledges the write. The host calls `Close`
 during shutdown and gives draining and process exit up to 5 seconds in total
-before force-killing the plugin.
+before force-killing the plugin. After the kill, `Close` waits up to 1 more
+second for process cleanup; slower cleanup can finish after `Close` returns.
 
 ## 3. Partition ownership and acknowledgements
 
