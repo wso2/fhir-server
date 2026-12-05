@@ -314,7 +314,7 @@ func resolveSubscriptionDelivery(f fileSubscriptions) (SubscriptionDeliveryConfi
 	}
 	r := &d.Retry
 	rf := f.Delivery.Retry
-	if r.MaxRetries, err = resolveIntTunable("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "subscriptions.delivery.retry.maxRetries", rf.MaxRetries, 5, 0, math.MaxInt); err != nil {
+	if r.MaxRetries, err = resolveIntTunable("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "subscriptions.delivery.retry.maxRetries", rf.MaxRetries, 5, 0, math.MaxInt-1); err != nil {
 		return d, err
 	}
 	if r.InitialDelay, err = subscriptionDuration("SUBSCRIPTIONS_DELIVERY_RETRY_INITIAL_DELAY", "subscriptions.delivery.retry.initialDelay", rf.InitialDelay, time.Second); err != nil {

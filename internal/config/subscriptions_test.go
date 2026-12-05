@@ -17,9 +17,11 @@
 package config_test
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -149,6 +151,7 @@ func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
 		{map[string]string{"SUBSCRIPTIONS_WORKERS_DELIVERY": "0"}, "SUBSCRIPTIONS_WORKERS_DELIVERY"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY": "500ms"}, "subscriptions.delivery.retry.maxDelay"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_JITTER": "NaN"}, "SUBSCRIPTIONS_DELIVERY_RETRY_JITTER"},
+		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES": strconv.Itoa(math.MaxInt)}, "SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS": "example.org,"}, "SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS": "https://example.org"}, "SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS": "maybe"}, "SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS"},
