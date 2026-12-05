@@ -17,8 +17,12 @@
 package delivery
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -73,7 +78,7 @@ func TestPolicyRefusesNonPublicDestinationsAtDial(t *testing.T) {
 		"ff02::1",
 	} {
 		t.Run(ip, func(t *testing.T) {
-			policy, err := newEndpointPolicy(nil, false)
+			policy, err := newEndpointPolicy(nil, false, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -107,7 +112,7 @@ func TestPolicyAllowsConfiguredDestinations(t *testing.T) {
 		{"host and CIDR allowlist", "receiver.example.org", "127.0.0.1", []string{"*.example.org", "127.0.0.0/8"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policy, err := newEndpointPolicy(tc.allowed, tc.allowPrivate)
+			policy, err := newEndpointPolicy(tc.allowed, tc.allowPrivate, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -142,7 +147,7 @@ func TestHostAllowlistStillBlocksDNSRebindingToPrivateIP(t *testing.T) {
 		{"wildcard does not match apex", "example.org", "93.184.216.34", []string{"*.example.org"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policy, err := newEndpointPolicy(tc.allowed, false)
+			policy, err := newEndpointPolicy(tc.allowed, false, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,7 +167,7 @@ func TestHostAllowlistStillBlocksDNSRebindingToPrivateIP(t *testing.T) {
 }
 
 func TestAllowlistRestrictsUnlistedPublicDestinations(t *testing.T) {
-	policy, err := newEndpointPolicy([]string{"example.org"}, false)
+	policy, err := newEndpointPolicy([]string{"example.org"}, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +230,7 @@ func TestPolicyAllowsPublicIPv4AndIPv6(t *testing.T) {
 		"2001:4860:4860::8888",
 	} {
 		t.Run(ip, func(t *testing.T) {
-			policy, err := newEndpointPolicy(nil, false)
+			policy, err := newEndpointPolicy(nil, false, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -330,7 +335,7 @@ func TestPolicyPreservesTLSSNIWithDialContext(t *testing.T) {
 
 func TestPolicyTrailingDotAndCheckedDialAddress(t *testing.T) {
 	t.Run("trailing dot on IPv4 literal is not dialed raw", func(t *testing.T) {
-		policy, err := newEndpointPolicy(nil, true)
+		policy, err := newEndpointPolicy(nil, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -355,7 +360,7 @@ func TestPolicyTrailingDotAndCheckedDialAddress(t *testing.T) {
 	})
 
 	t.Run("trailing dot on public IPv4 cannot bypass via DNS rebinding", func(t *testing.T) {
-		policy, err := newEndpointPolicy(nil, false)
+		policy, err := newEndpointPolicy(nil, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -376,7 +381,7 @@ func TestPolicyTrailingDotAndCheckedDialAddress(t *testing.T) {
 	})
 
 	t.Run("localhost with trailing dot preserves dot for lookup", func(t *testing.T) {
-		policy, err := newEndpointPolicy(nil, false)
+		policy, err := newEndpointPolicy(nil, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -399,7 +404,7 @@ func TestPolicyTrailingDotAndCheckedDialAddress(t *testing.T) {
 	})
 
 	t.Run("hostname with trailing dot preserves dot for lookup and matches allowlist", func(t *testing.T) {
-		policy, err := newEndpointPolicy([]string{"receiver.example"}, false)
+		policy, err := newEndpointPolicy([]string{"receiver.example"}, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -424,7 +429,7 @@ func TestPolicyTrailingDotAndCheckedDialAddress(t *testing.T) {
 	})
 
 	t.Run("IPv4-mapped IPv6 literal dials canonical unmapped address", func(t *testing.T) {
-		policy, err := newEndpointPolicy(nil, false)
+		policy, err := newEndpointPolicy(nil, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -440,4 +445,503 @@ func TestPolicyTrailingDotAndCheckedDialAddress(t *testing.T) {
 			t.Fatalf("dialed = %q, want 93.184.216.34:443", dialed)
 		}
 	})
+}
+
+func TestDeliveryProxyHTTPAndHTTPSConnect(t *testing.T) {
+	wantProxyAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("proxyuser:proxy-secret"))
+	wantHookAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("hookuser:hook-secret"))
+
+	t.Run("http target via authenticated private proxy", func(t *testing.T) {
+		var gotHookAuth, gotProxyAuthAtTarget string
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHookAuth = r.Header.Get("Authorization")
+			gotProxyAuthAtTarget = r.Header.Get("Proxy-Authorization")
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer target.Close()
+
+		var gotProxyAuth, gotMethod, gotTargetHost string
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotProxyAuth = r.Header.Get("Proxy-Authorization")
+			gotMethod = r.Method
+			gotTargetHost = r.URL.Host
+			fwd, err := http.NewRequestWithContext(r.Context(), r.Method, target.URL+r.URL.RequestURI(), r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			for k, vals := range r.Header {
+				if strings.EqualFold(k, "Proxy-Authorization") || strings.EqualFold(k, "Proxy-Connection") {
+					continue
+				}
+				for _, v := range vals {
+					fwd.Header.Add(k, v)
+				}
+			}
+			resp, err := http.DefaultTransport.RoundTrip(fwd)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			w.WriteHeader(resp.StatusCode)
+		}))
+		defer proxy.Close()
+
+		proxyURL, err := url.Parse(proxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyURL.User = url.UserPassword("proxyuser", "proxy-secret")
+
+		lookup := &fakeLookup{subs: map[string]map[string]any{
+			"tenant-1/sub-1": activeSub(restHookChannel("http://hookuser:hook-secret@hooks.example.org/notify", "", nil)),
+		}}
+		opts := testOptions()
+		opts.AllowPrivateNetworks = false
+		opts.AllowedEndpoints = []string{"hooks.example.org"}
+		opts.Proxy = proxyURL.String()
+		d := newTestDeliverer(t, lookup, nil, opts)
+		d.policy.lookupIP = func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host != "hooks.example.org" {
+				t.Fatalf("unexpected lookup for %q", host)
+			}
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+
+		if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, []byte(`{}`)))); err != nil {
+			t.Fatal(err)
+		}
+		if gotMethod != http.MethodPost || gotTargetHost != "hooks.example.org" {
+			t.Fatalf("proxy saw %s %q, want POST hooks.example.org", gotMethod, gotTargetHost)
+		}
+		if gotProxyAuth != wantProxyAuth {
+			t.Fatalf("proxy Proxy-Authorization = %q, want %q", gotProxyAuth, wantProxyAuth)
+		}
+		if gotHookAuth != wantHookAuth {
+			t.Fatalf("target Authorization = %q, want %q", gotHookAuth, wantHookAuth)
+		}
+		if gotProxyAuthAtTarget != "" {
+			t.Fatalf("target received Proxy-Authorization %q", gotProxyAuthAtTarget)
+		}
+	})
+
+	t.Run("https target via CONNECT tunnel on private proxy", func(t *testing.T) {
+		var gotSNI, gotHookAuth, gotProxyAuthAtTarget string
+		target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.TLS != nil {
+				gotSNI = r.TLS.ServerName
+			}
+			gotHookAuth = r.Header.Get("Authorization")
+			gotProxyAuthAtTarget = r.Header.Get("Proxy-Authorization")
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer target.Close()
+
+		targetParsed, err := url.Parse(target.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		var gotConnectHost, gotProxyAuth string
+		var tunnelConns []net.Conn
+		var wg sync.WaitGroup
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "expected CONNECT", http.StatusMethodNotAllowed)
+				return
+			}
+			mu.Lock()
+			gotConnectHost = r.Host
+			gotProxyAuth = r.Header.Get("Proxy-Authorization")
+			mu.Unlock()
+			if r.Header.Get("Proxy-Authorization") != wantProxyAuth {
+				w.WriteHeader(http.StatusProxyAuthRequired)
+				return
+			}
+			upstream, err := net.Dial("tcp", target.Listener.Addr().String())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				upstream.Close()
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			clientConn, _, err := hj.Hijack()
+			if err != nil {
+				upstream.Close()
+				return
+			}
+			mu.Lock()
+			tunnelConns = append(tunnelConns, clientConn, upstream)
+			mu.Unlock()
+			if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+				clientConn.Close()
+				upstream.Close()
+				return
+			}
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(upstream, clientConn)
+				if tc, ok := upstream.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(clientConn, upstream)
+				_ = clientConn.Close()
+				_ = upstream.Close()
+			}()
+		}))
+		defer func() {
+			mu.Lock()
+			conns := append([]net.Conn{}, tunnelConns...)
+			mu.Unlock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			proxy.Close()
+			wg.Wait()
+		}()
+
+		proxyURL, err := url.Parse(proxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyURL.User = url.UserPassword("proxyuser", "proxy-secret")
+
+		endpoint := "https://hookuser:hook-secret@example.com:" + targetParsed.Port() + "/hook"
+		lookup := &fakeLookup{subs: map[string]map[string]any{
+			"tenant-1/sub-1": activeSub(restHookChannel(endpoint, "", nil)),
+		}}
+		opts := testOptions()
+		opts.AllowPrivateNetworks = false
+		opts.AllowedEndpoints = []string{"example.com"}
+		opts.Proxy = proxyURL.String()
+		d := newTestDeliverer(t, lookup, target.Client(), opts)
+		d.policy.lookupIP = func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host != "example.com" {
+				t.Fatalf("unexpected lookup for %q", host)
+			}
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+
+		if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, []byte(`{}`)))); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		connectHost, proxyAuth := gotConnectHost, gotProxyAuth
+		mu.Unlock()
+		if connectHost != "example.com:"+targetParsed.Port() {
+			t.Fatalf("CONNECT host = %q, want example.com:%s", connectHost, targetParsed.Port())
+		}
+		if proxyAuth != wantProxyAuth {
+			t.Fatalf("CONNECT Proxy-Authorization = %q, want %q", proxyAuth, wantProxyAuth)
+		}
+		if gotSNI != "example.com" {
+			t.Fatalf("TLS SNI = %q, want example.com", gotSNI)
+		}
+		if gotHookAuth != wantHookAuth {
+			t.Fatalf("target Authorization = %q, want %q", gotHookAuth, wantHookAuth)
+		}
+		if gotProxyAuthAtTarget != "" {
+			t.Fatalf("target received Proxy-Authorization %q", gotProxyAuthAtTarget)
+		}
+	})
+
+	t.Run("redirects are not followed through proxy", func(t *testing.T) {
+		var proxyHits atomic.Int64
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyHits.Add(1)
+			w.Header().Set("Location", "http://169.254.169.254/latest/meta-data")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer proxy.Close()
+
+		path := filepath.Join(t.TempDir(), "audit.log")
+		lookup := &fakeLookup{subs: map[string]map[string]any{
+			"tenant-1/sub-1": activeSub(restHookChannel("http://hooks.example.org/notify", "", nil)),
+		}}
+		opts := testOptions()
+		opts.AllowPrivateNetworks = false
+		opts.Proxy = proxy.URL
+		opts.AuditPath = path
+		d := newTestDeliverer(t, lookup, nil, opts)
+		d.policy.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+		if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, []byte(`{}`)))); err != nil {
+			t.Fatal(err)
+		}
+		if proxyHits.Load() != 1 {
+			t.Fatalf("proxy hits = %d, want 1", proxyHits.Load())
+		}
+		records := readAuditRecords(t, path)
+		if len(records) != 1 || records[0].Attempts != 1 || records[0].LastStatus != http.StatusFound {
+			t.Fatalf("audit records = %+v", records)
+		}
+	})
+}
+
+func TestDeliveryProxyRefusesDisallowedDestinationBeforeProxy(t *testing.T) {
+	var proxyHits atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+
+	cases := []struct {
+		name      string
+		endpoint  string
+		allowed   []string
+		resolved  []netip.Addr
+		forbidDNS bool
+	}{
+		{
+			name:     "metadata IP literal",
+			endpoint: "http://169.254.169.254/latest/meta-data",
+		},
+		{
+			name:     "proxy own loopback address as target",
+			endpoint: proxy.URL + "/hook",
+		},
+		{
+			name:     "hostname resolving to private IP",
+			endpoint: "http://internal.example/hook",
+			resolved: []netip.Addr{netip.MustParseAddr("10.0.0.5")},
+		},
+		{
+			name:     "hostname resolving to public and private IPs",
+			endpoint: "http://mixed.example/hook",
+			resolved: []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("169.254.169.254")},
+		},
+		{
+			name:     "allowlisted hostname resolving to private IP",
+			endpoint: "http://hooks.example.org/hook",
+			allowed:  []string{"*.example.org"},
+			resolved: []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		},
+		{
+			name:      "unlisted hostname blocked before DNS",
+			endpoint:  "http://unlisted.example/hook",
+			allowed:   []string{"hooks.example.org"},
+			forbidDNS: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyHits.Store(0)
+			path := filepath.Join(t.TempDir(), "audit.log")
+			lookup := &fakeLookup{subs: map[string]map[string]any{
+				"tenant-1/sub-1": activeSub(restHookChannel(tc.endpoint, "", nil)),
+			}}
+			opts := testOptions()
+			opts.AllowPrivateNetworks = false
+			opts.AllowedEndpoints = tc.allowed
+			opts.Proxy = proxy.URL
+			opts.AuditPath = path
+			d := newTestDeliverer(t, lookup, nil, opts)
+			d.policy.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+				if tc.forbidDNS {
+					t.Fatal("unexpected DNS lookup for unlisted host")
+				}
+				return tc.resolved, nil
+			}
+			if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, []byte(`{}`)))); err != nil {
+				t.Fatal(err)
+			}
+			if proxyHits.Load() != 0 {
+				t.Fatalf("proxy hits = %d, want 0", proxyHits.Load())
+			}
+			records := readAuditRecords(t, path)
+			if len(records) != 1 || records[0].Attempts != 1 || !strings.Contains(records[0].LastError, "refused by network policy") {
+				t.Fatalf("audit records = %+v", records)
+			}
+		})
+	}
+}
+
+func TestPolicyDialGuardExemptsOnlyConfiguredProxyHostPort(t *testing.T) {
+	t.Run("IP proxy", func(t *testing.T) {
+		policy, err := newEndpointPolicy([]string{"hooks.example.org"}, false, "http://127.0.0.1:3128")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dialed string
+		policy.dialIP = func(_ context.Context, _, address string) (net.Conn, error) {
+			dialed = address
+			return nil, nil
+		}
+		if _, err := policy.dialContext(context.Background(), "tcp", "127.0.0.1:3128"); err != nil {
+			t.Fatalf("proxy dial failed: %v", err)
+		}
+		if dialed != "127.0.0.1:3128" {
+			t.Fatalf("dialed = %q, want 127.0.0.1:3128", dialed)
+		}
+		for _, other := range []string{"127.0.0.1:8080", "169.254.169.254:3128", "10.0.0.1:3128"} {
+			dialed = ""
+			if _, err := policy.dialContext(context.Background(), "tcp", other); !errors.Is(err, errDestinationNotAllowed) || dialed != "" {
+				t.Fatalf("dialContext(%s) = %v, dialed = %q; want refused", other, err, dialed)
+			}
+		}
+	})
+
+	t.Run("hostname proxy with private resolution and default https port", func(t *testing.T) {
+		policy, err := newEndpointPolicy([]string{"hooks.example.org"}, false, "https://proxy.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy.lookupIP = func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "proxy.internal" {
+				return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("10.0.0.9")}, nil
+		}
+		var dialed string
+		policy.dialIP = func(_ context.Context, _, address string) (net.Conn, error) {
+			dialed = address
+			return nil, nil
+		}
+		if _, err := policy.dialContext(context.Background(), "tcp", "proxy.internal:443"); err != nil {
+			t.Fatalf("proxy dial failed: %v", err)
+		}
+		if dialed != "10.0.0.5:443" {
+			t.Fatalf("dialed = %q, want 10.0.0.5:443", dialed)
+		}
+		for _, other := range []string{"proxy.internal:80", "10.0.0.5:443", "other.internal:443"} {
+			dialed = ""
+			if _, err := policy.dialContext(context.Background(), "tcp", other); !errors.Is(err, errDestinationNotAllowed) || dialed != "" {
+				t.Fatalf("dialContext(%s) = %v, dialed = %q; want refused", other, err, dialed)
+			}
+		}
+	})
+}
+
+func TestDeliveryProxyCredentialsNeverLeak(t *testing.T) {
+	secrets := []string{
+		"proxyuser",
+		"proxy-secret-xyz",
+		base64.StdEncoding.EncodeToString([]byte("proxyuser:proxy-secret-xyz")),
+	}
+
+	t.Run("New rejects invalid proxy without echoing credentials", func(t *testing.T) {
+		for _, raw := range []string{
+			"socks5://proxyuser:proxy-secret-xyz@proxy.internal:1080",
+			"http://proxyuser:proxy-secret-xyz@bad host:3128",
+			"http://proxyuser:proxy-secret-xyz@proxy.internal:99999",
+		} {
+			opts := testOptions()
+			opts.AuditPath = filepath.Join(t.TempDir(), "audit.log")
+			opts.Proxy = raw
+			_, err := New(opts, &fakeLookup{}, nil, nil)
+			if err == nil {
+				t.Fatalf("New accepted invalid proxy %q", raw)
+			}
+			for _, secret := range secrets {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("New error leaked %q: %v", secret, err)
+				}
+			}
+		}
+	})
+
+	t.Run("unreachable proxy and 407 CONNECT do not leak credentials to logs or audit", func(t *testing.T) {
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusProxyAuthRequired)
+		}))
+		defer proxy.Close()
+		proxyURL, err := url.Parse(proxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyURL.User = url.UserPassword("proxyuser", "proxy-secret-xyz")
+
+		for _, tc := range []struct {
+			name     string
+			endpoint string
+			closeNow bool
+		}{
+			{"407 on CONNECT", "https://hooks.example.org/hook", false},
+			{"proxy unreachable", "http://hooks.example.org/hook", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.closeNow {
+					proxy.Close()
+				}
+				var logs bytes.Buffer
+				log := slog.New(slog.NewTextHandler(&logs, nil))
+				path := filepath.Join(t.TempDir(), "audit.log")
+				lookup := &fakeLookup{subs: map[string]map[string]any{
+					"tenant-1/sub-1": activeSub(restHookChannel(tc.endpoint, "", nil)),
+				}}
+				opts := testOptions()
+				opts.MaxRetries = 0
+				opts.AllowPrivateNetworks = false
+				opts.Proxy = proxyURL.String()
+				opts.AuditPath = path
+				d := newTestDelivererWithLogger(t, lookup, nil, opts, log)
+				d.policy.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+				}
+				if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, []byte(`{}`)))); err != nil {
+					t.Fatal(err)
+				}
+				auditData, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(auditData) == 0 {
+					t.Fatal("expected audit record")
+				}
+				for _, secret := range secrets {
+					if bytes.Contains(auditData, []byte(secret)) {
+						t.Fatalf("audit leaked %q: %s", secret, auditData)
+					}
+					if strings.Contains(logs.String(), secret) {
+						t.Fatalf("logs leaked %q: %s", secret, logs.String())
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestEmptyProxyIgnoresEnvironmentProxyVars(t *testing.T) {
+	var proxyHits, targetHits atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+
+	lookup := &fakeLookup{subs: map[string]map[string]any{
+		"tenant-1/sub-1": activeSub(restHookChannel(target.URL+"/hook", "", nil)),
+	}}
+	opts := testOptions()
+	opts.AllowPrivateNetworks = true
+	opts.Proxy = ""
+	d := newTestDeliverer(t, lookup, nil, opts)
+	if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, []byte(`{}`)))); err != nil {
+		t.Fatal(err)
+	}
+	if targetHits.Load() != 1 || proxyHits.Load() != 0 {
+		t.Fatalf("targetHits = %d, proxyHits = %d; want 1 and 0", targetHits.Load(), proxyHits.Load())
+	}
 }

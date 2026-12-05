@@ -23,6 +23,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -60,12 +62,36 @@ type endpointPolicy struct {
 	hostPatterns []string
 	addresses    []netip.Addr
 	networks     []netip.Prefix
+	proxyURL     *url.URL
+	proxyHost    string
+	proxyIP      netip.Addr
+	proxyPort    string
 	lookupIP     func(ctx context.Context, host string) ([]netip.Addr, error)
 	dialIP       func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-func newEndpointPolicy(allowed []string, allowPrivate bool) (*endpointPolicy, error) {
-	p := &endpointPolicy{allowPrivate: allowPrivate}
+func newEndpointPolicy(allowed []string, allowPrivate bool, rawProxy string) (*endpointPolicy, error) {
+	proxyURL, err := parseProxyURL(rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	p := &endpointPolicy{allowPrivate: allowPrivate, proxyURL: proxyURL}
+	if proxyURL != nil {
+		p.proxyPort = proxyURL.Port()
+		if p.proxyPort == "" {
+			if proxyURL.Scheme == "https" {
+				p.proxyPort = "443"
+			} else {
+				p.proxyPort = "80"
+			}
+		}
+		host := proxyURL.Hostname()
+		if addr, err := netip.ParseAddr(host); err == nil {
+			p.proxyIP = addr.Unmap()
+		} else {
+			p.proxyHost = strings.ToLower(host)
+		}
+	}
 	for _, raw := range allowed {
 		entry := strings.ToLower(strings.TrimSpace(raw))
 		if entry == "" {
@@ -92,6 +118,82 @@ func newEndpointPolicy(allowed []string, allowPrivate bool) (*endpointPolicy, er
 	return p, nil
 }
 
+func parseProxyURL(raw string) (*url.URL, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	// Never echo the raw URL or url.Parse error because proxy URLs may carry credentials.
+	if strings.TrimSpace(raw) != raw {
+		return nil, errors.New("delivery: invalid proxy URL: must be an http or https URL with a host")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Hostname() == "" {
+		return nil, errors.New("delivery: invalid proxy URL: must be an http or https URL with a host")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("delivery: invalid proxy URL: invalid port")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, errors.New("delivery: invalid proxy URL: invalid port")
+		}
+	}
+	return u, nil
+}
+
+func (p *endpointPolicy) hasProxy() bool {
+	return p.proxyURL != nil
+}
+
+func (p *endpointPolicy) isProxyIP(addr netip.Addr, port string) bool {
+	return p.proxyURL != nil && p.proxyIP.IsValid() && port == p.proxyPort && addr.Unmap() == p.proxyIP
+}
+
+func (p *endpointPolicy) isProxyHost(host, port string) bool {
+	return p.proxyURL != nil && p.proxyHost != "" && port == p.proxyPort && strings.ToLower(host) == p.proxyHost
+}
+
+// checkDestination enforces the destination policy before proxying; the proxy
+// resolves again and owns final egress policy (DNS rebinding between checks is a known limit).
+func (p *endpointPolicy) checkDestination(ctx context.Context, host string) error {
+	if host == "" {
+		return fmt.Errorf("%w: empty host", errDestinationNotAllowed)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		checkAddr := addr.WithZone("").Unmap()
+		if !p.allowResolved(false, checkAddr) {
+			return fmt.Errorf("%w: %s", errDestinationNotAllowed, checkAddr)
+		}
+		return nil
+	}
+	normalized := normalizeHost(host)
+	hostAllowed := p.allowedHost(normalized)
+	if p.hasAllowlist() && !hostAllowed && len(p.addresses) == 0 && len(p.networks) == 0 {
+		return fmt.Errorf("%w: %s", errDestinationNotAllowed, normalized)
+	}
+	if p.allowPrivate && (!p.hasAllowlist() || hostAllowed) {
+		return nil
+	}
+	addrs, err := p.lookupIP(ctx, host)
+	if err != nil {
+		return err
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("%w: %s", errDestinationNotAllowed, normalized)
+	}
+	for _, addr := range addrs {
+		if !addr.IsValid() {
+			return fmt.Errorf("%w: %s", errDestinationNotAllowed, normalized)
+		}
+		checkAddr := addr.WithZone("").Unmap()
+		if !p.allowResolved(hostAllowed, checkAddr) {
+			return fmt.Errorf("%w: %s", errDestinationNotAllowed, checkAddr)
+		}
+	}
+	return nil
+}
+
 func validHostPattern(pattern string) bool {
 	host := strings.TrimPrefix(pattern, "*.")
 	if host == "" || len(host) > 253 || strings.Contains(host, "*") || strings.ContainsAny(host, ":/@") {
@@ -116,6 +218,9 @@ func (p *endpointPolicy) dialContext(ctx context.Context, network, address strin
 		return nil, fmt.Errorf("delivery: invalid dial address: %w", err)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if p.isProxyIP(addr, port) {
+			return p.dialIP(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+		}
 		checkAddr := addr.WithZone("").Unmap()
 		if !p.allowResolved(false, checkAddr) {
 			return nil, fmt.Errorf("%w: %s", errDestinationNotAllowed, checkAddr)
@@ -128,6 +233,23 @@ func (p *endpointPolicy) dialContext(ctx context.Context, network, address strin
 	addrs, err := p.lookupIP(ctx, host)
 	if err != nil {
 		return nil, err
+	}
+	if p.isProxyHost(host, port) {
+		var dialErrors []error
+		for _, addr := range addrs {
+			if !addr.IsValid() {
+				continue
+			}
+			conn, err := p.dialIP(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			dialErrors = append(dialErrors, err)
+		}
+		if len(dialErrors) > 0 {
+			return nil, errors.Join(dialErrors...)
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 	}
 	normalized := normalizeHost(host)
 	hostAllowed := p.allowedHost(normalized)
@@ -235,8 +357,12 @@ func secureHTTPClient(client *http.Client, policy *endpointPolicy) (*http.Client
 	default:
 		return nil, fmt.Errorf("delivery: client transport must be *http.Transport")
 	}
-	// Egress HTTP proxies bypass the dial guard and are unsupported for delivery.
-	transport.Proxy = nil
+	if policy.proxyURL != nil {
+		transport.Proxy = http.ProxyURL(policy.proxyURL)
+	} else {
+		// Ignore process proxy env vars so only an explicit proxy config can route delivery.
+		transport.Proxy = nil
+	}
 	transport.Dial = nil //nolint:staticcheck // Clear deprecated hook so DialContext always runs.
 	transport.DialContext = policy.dialContext
 	transport.DialTLS = nil //nolint:staticcheck // Clear deprecated hook so DialContext always runs.
