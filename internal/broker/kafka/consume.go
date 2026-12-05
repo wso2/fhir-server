@@ -43,11 +43,12 @@ var stuckPartitions = promauto.NewGauge(prometheus.GaugeOpts{
 })
 
 type consumerHealth struct {
-	mu          sync.Mutex
-	joined      bool
-	unhealthyAt time.Time
-	grace       time.Duration
-	now         func() time.Time
+	mu               sync.Mutex
+	joined           bool
+	pingUnhealthyAt  time.Time
+	groupUnhealthyAt time.Time
+	grace            time.Duration
+	now              func() time.Time
 }
 
 func (h *consumerHealth) clock() time.Time {
@@ -60,20 +61,29 @@ func (h *consumerHealth) clock() time.Time {
 func (h *consumerHealth) onAssigned() {
 	h.mu.Lock()
 	h.joined = true
-	h.unhealthyAt = time.Time{}
+	h.pingUnhealthyAt = time.Time{}
+	h.groupUnhealthyAt = time.Time{}
 	h.mu.Unlock()
 }
 
 func (h *consumerHealth) onPingOK() {
 	h.mu.Lock()
-	h.unhealthyAt = time.Time{}
+	h.pingUnhealthyAt = time.Time{}
 	h.mu.Unlock()
 }
 
-func (h *consumerHealth) onError() {
+func (h *consumerHealth) onPingError() {
 	h.mu.Lock()
-	if h.unhealthyAt.IsZero() {
-		h.unhealthyAt = h.clock()
+	if h.pingUnhealthyAt.IsZero() {
+		h.pingUnhealthyAt = h.clock()
+	}
+	h.mu.Unlock()
+}
+
+func (h *consumerHealth) onGroupError() {
+	h.mu.Lock()
+	if h.groupUnhealthyAt.IsZero() {
+		h.groupUnhealthyAt = h.clock()
 	}
 	h.mu.Unlock()
 }
@@ -88,7 +98,11 @@ func (h *consumerHealth) healthy() bool {
 	if grace <= 0 {
 		grace = defaultHealthGrace
 	}
-	if !h.unhealthyAt.IsZero() && h.clock().Sub(h.unhealthyAt) > grace {
+	now := h.clock()
+	if !h.pingUnhealthyAt.IsZero() && now.Sub(h.pingUnhealthyAt) > grace {
+		return false
+	}
+	if !h.groupUnhealthyAt.IsZero() && now.Sub(h.groupUnhealthyAt) > grace {
 		return false
 	}
 	return true
@@ -99,7 +113,7 @@ type consumerHooks struct {
 }
 
 func (h *consumerHooks) OnGroupManageError(error) {
-	h.health.onError()
+	h.health.onGroupError()
 }
 
 type partitionConsumer struct {
@@ -253,7 +267,7 @@ func (b *Broker) Consume(ctx context.Context, topic, group string, h broker.Hand
 					return
 				}
 				if err != nil {
-					c.health.onError()
+					c.health.onPingError()
 				} else {
 					c.health.onPingOK()
 				}
@@ -294,7 +308,7 @@ func (c *groupConsumer) dispatch(cl *kgo.Client, fetches kgo.Fetches) error {
 		slog.WarnContext(c.admissionCtx, "Kafka fetch will retry", "topic", failure.Topic, "partition", failure.Partition, "err", failure.Err)
 	}
 	if len(errs) > 0 {
-		c.health.onError()
+		c.health.onPingError()
 	} else if fetches.NumRecords() > 0 {
 		c.health.onPingOK()
 	}

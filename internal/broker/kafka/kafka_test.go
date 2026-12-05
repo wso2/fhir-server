@@ -310,7 +310,7 @@ func TestConsumerHealthGraceAndRecovery(t *testing.T) {
 		t.Fatal("expected healthy after partition assignment")
 	}
 
-	h.onError()
+	h.onPingError()
 	now = now.Add(29 * time.Second)
 	if !h.healthy() {
 		t.Fatal("expected healthy within broker error grace")
@@ -324,5 +324,17 @@ func TestConsumerHealthGraceAndRecovery(t *testing.T) {
 	h.onPingOK()
 	if !h.healthy() {
 		t.Fatal("expected healthy again after successful ping")
+	}
+
+	h.onGroupError()
+	now = now.Add(31 * time.Second)
+	h.onPingOK()
+	if h.healthy() {
+		t.Fatal("successful ping must not clear a group-management error past grace")
+	}
+
+	h.onAssigned()
+	if !h.healthy() {
+		t.Fatal("expected healthy again after rejoining the group")
 	}
 }
