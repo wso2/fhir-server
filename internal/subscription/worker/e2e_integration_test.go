@@ -87,12 +87,11 @@ func newWebhookRecorder(t *testing.T) (*httptest.Server, *webhookRecorder) {
 	return srv, rec
 }
 
-func (w *webhookRecorder) waitForCount(t *testing.T, ctx context.Context, want int) []recordedDelivery {
+func (w *webhookRecorder) waitFor(t *testing.T, ctx context.Context, ready func([]recordedDelivery) bool) []recordedDelivery {
 	t.Helper()
 	for {
 		w.mu.Lock()
-		n := len(w.requests)
-		if n >= want {
+		if ready(w.requests) {
 			out := append([]recordedDelivery(nil), w.requests...)
 			w.mu.Unlock()
 			return out
@@ -105,8 +104,19 @@ func (w *webhookRecorder) waitForCount(t *testing.T, ctx context.Context, want i
 			w.mu.Lock()
 			got := len(w.requests)
 			w.mu.Unlock()
-			t.Fatalf("timed out waiting for %d webhook deliveries, got %d", want, got)
+			t.Fatalf("timed out waiting for webhook deliveries (got %d)", got)
 		}
+	}
+}
+
+func hasFullPut(path string) func([]recordedDelivery) bool {
+	return func(reqs []recordedDelivery) bool {
+		for _, d := range reqs {
+			if d.Method == http.MethodPut && d.Path == path {
+				return true
+			}
+		}
+		return false
 	}
 }
 
@@ -266,7 +276,7 @@ func createObservation(t *testing.T, srv *httptest.Server, prefix, status, code,
 	return res["id"].(string)
 }
 
-func createRestHookSub(t *testing.T, srv *httptest.Server, prefix, endpoint, payload, header string) {
+func createRestHookSub(t *testing.T, srv *httptest.Server, prefix, id, endpoint, payload, header string) {
 	t.Helper()
 	channel := map[string]any{
 		"type":     "rest-hook",
@@ -276,15 +286,16 @@ func createRestHookSub(t *testing.T, srv *httptest.Server, prefix, endpoint, pay
 	if payload != "" {
 		channel["payload"] = payload
 	}
-	statusCode, res := doFHIRJSON(t, srv, http.MethodPost, prefix+"/Subscription", map[string]any{
+	statusCode, res := doFHIRJSON(t, srv, http.MethodPut, prefix+"/Subscription/"+id, map[string]any{
 		"resourceType": "Subscription",
+		"id":           id,
 		"status":       "requested",
 		"reason":       "e2e test",
 		"criteria":     "Observation?code=http://loinc.org|1975-2&status=final",
 		"channel":      channel,
 	})
 	if statusCode != http.StatusCreated || res["status"] != "active" {
-		t.Fatalf("create Subscription: want 201 active, got %d: %v", statusCode, res)
+		t.Fatalf("create Subscription %s: want 201 active, got %d: %v", id, statusCode, res)
 	}
 }
 
@@ -313,8 +324,10 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 		}
 
 		const prefix = "/fhir/r4"
-		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/empty", "", "X-Custom-Hook: alpha")
-		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/full", "application/fhir+json", "X-Custom-Hook: beta")
+		// IDs sort sub-a-empty before sub-z-full, so waiting on sub-z-full's marker
+		// delivery guarantees every prior request on the partition has landed.
+		createRestHookSub(t, stack.httpSrv, prefix, "sub-a-empty", hookSrv.URL+"/empty", "", "X-Custom-Hook: alpha")
+		createRestHookSub(t, stack.httpSrv, prefix, "sub-z-full", hookSrv.URL+"/full", "application/fhir+json", "X-Custom-Hook: beta")
 
 		// Non-matching Observations written first share the tenant partition, so
 		// receiving deliveries for the matching Observation proves these were skipped.
@@ -344,9 +357,11 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 			t.Fatalf("delete Observation: want 204, got %d", delCode)
 		}
 
-		deliveries := hook.waitForCount(t, ctx, 8)
-		if len(deliveries) != 8 {
-			t.Fatalf("expected 8 deliveries, got %d", len(deliveries))
+		markerID := createObservation(t, stack.httpSrv, prefix, "final", "1975-2", "marker")
+		markerPath := "/full/Observation/" + markerID
+		deliveries := hook.waitFor(t, ctx, hasFullPut(markerPath))
+		if len(deliveries) != 10 {
+			t.Fatalf("expected 10 deliveries (8 lifecycle + 2 marker), got %d", len(deliveries))
 		}
 
 		var emptyReqs, fullReqs []recordedDelivery
@@ -360,8 +375,8 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 				t.Fatalf("unexpected webhook path %q", d.Path)
 			}
 		}
-		if len(emptyReqs) != 4 || len(fullReqs) != 4 {
-			t.Fatalf("got %d empty and %d full deliveries, want 4 each", len(emptyReqs), len(fullReqs))
+		if len(emptyReqs) != 5 || len(fullReqs) != 5 {
+			t.Fatalf("got %d empty and %d full deliveries, want 5 each", len(emptyReqs), len(fullReqs))
 		}
 
 		for i, req := range emptyReqs {
@@ -403,6 +418,9 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 			len(delReq.Body) != 0 || delReq.CustomHook != "beta" || delReq.FHIREvent != "" {
 			t.Fatalf("full delete delivery = %+v", delReq)
 		}
+		if markerReq := fullReqs[4]; markerReq.Method != http.MethodPut || markerReq.Path != markerPath {
+			t.Fatalf("full marker delivery = %+v, want PUT %s", markerReq, markerPath)
+		}
 
 		if err := stack.shutdown(); err != nil {
 			t.Fatalf("shutdown runtime: %v", err)
@@ -417,11 +435,11 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 		stack := startE2EStack(t, pool, reg, addrs, "deloff", false)
 
 		const prefix = "/t/t-nodel/fhir/r4"
-		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/empty", "", "X-Custom-Hook: alpha")
-		createRestHookSub(t, stack.httpSrv, prefix, hookSrv.URL+"/full", "application/fhir+json", "X-Custom-Hook: beta")
+		createRestHookSub(t, stack.httpSrv, prefix, "sub-a-empty", hookSrv.URL+"/empty", "", "X-Custom-Hook: alpha")
+		createRestHookSub(t, stack.httpSrv, prefix, "sub-z-full", hookSrv.URL+"/full", "application/fhir+json", "X-Custom-Hook: beta")
 
 		obsA := createObservation(t, stack.httpSrv, prefix, "final", "1975-2", "a")
-		hook.waitForCount(t, ctx, 2)
+		hook.waitFor(t, ctx, hasFullPut("/full/Observation/"+obsA))
 
 		delCode, _ := doFHIRJSON(t, stack.httpSrv, http.MethodDelete, prefix+"/Observation/"+obsA, nil)
 		if delCode != http.StatusNoContent {
@@ -431,7 +449,7 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 		// A sentinel matching Observation in the same tenant/resourceType partition
 		// proves the delete was already processed without generating deliveries.
 		obsB := createObservation(t, stack.httpSrv, prefix, "final", "1975-2", "b")
-		deliveries := hook.waitForCount(t, ctx, 4)
+		deliveries := hook.waitFor(t, ctx, hasFullPut("/full/Observation/"+obsB))
 		if len(deliveries) != 4 {
 			t.Fatalf("expected 4 deliveries (2 creates, 0 deletes), got %d", len(deliveries))
 		}
@@ -439,15 +457,6 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 			if d.Method == http.MethodDelete || d.FHIREvent == "delete" {
 				t.Fatalf("unexpected delete notification at index %d: %+v", i, d)
 			}
-		}
-		var sawSentinel bool
-		for _, d := range deliveries {
-			if d.Path == "/full/Observation/"+obsB && d.Method == http.MethodPut {
-				sawSentinel = true
-			}
-		}
-		if !sawSentinel {
-			t.Fatalf("missing sentinel Observation/%s delivery in %+v", obsB, deliveries)
 		}
 	})
 }
