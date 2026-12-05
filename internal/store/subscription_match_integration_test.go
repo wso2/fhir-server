@@ -647,6 +647,7 @@ func TestSubscriptionMatchEquivalence(t *testing.T) {
 			"Observation?code-value-concept=72166-2$266919005",
 			// Chains, _filter, _list, multi-level Go + fallback.
 			"Observation?subject:Patient.family=Smith",
+			"Observation?subject:Patient.name:exact=Smith",
 			"Observation?subject:Patient.organization.name=Mass",
 			"Observation?status=final&code=http://loinc.org|8480-6&subject:Patient.family=Smith&date=ge2020-06-01&value-quantity=gt100",
 			"Observation?_filter=status%20eq%20final%20and%20value-quantity%20gt%20100",
