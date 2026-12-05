@@ -341,9 +341,12 @@ func checkHas(rt, modifier string, reg *searchparam.Registry) error {
 	}
 	next, nextMod, _ := strings.Cut(rest, ":")
 	if next == "_has" {
-		return checkHas(source, nextMod, reg)
+		return &CriteriaError{Msg: "_has does not support nested reverse chains"}
 	}
-	_, err := checkParam(source, next, nextMod, reg)
+	if nextMod != "" {
+		return &CriteriaError{Msg: "_has does not support modifiers on the terminal parameter"}
+	}
+	_, err := checkParam(source, next, "", reg)
 	return err
 }
 

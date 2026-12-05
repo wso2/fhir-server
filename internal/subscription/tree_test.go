@@ -141,7 +141,10 @@ func TestParseCriteriaErrors(t *testing.T) {
 		// a type modifier outside the param's targets
 		"Observation?subject:Medication=123",
 		"Observation?_has:Provenance:target:foo=x", "Observation?_has:Provenance:nope:agent=x", "Observation?_has:Nope:target:agent=x",
-		"Observation?_has:Provenance=x"} {
+		"Observation?_has:Provenance=x",
+		// reverse-chain forms the SQL fallback cannot evaluate
+		"Observation?_has:Provenance:target:agent:identifier=urn:example|A1",
+		"Observation?_has:Provenance:target:_has:Observation:subject:code=x"} {
 		if _, err := ParseCriteria(c, reg); err == nil {
 			t.Errorf("ParseCriteria(%q): want error", c)
 		}
