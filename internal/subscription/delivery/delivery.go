@@ -21,6 +21,8 @@ package delivery
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -30,10 +32,12 @@ import (
 	"math"
 	"math/rand/v2"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/wso2/fhir-server/internal/broker"
@@ -102,6 +106,9 @@ func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog
 	client, err = secureHTTPClient(client, policy)
 	if err != nil {
 		return nil, err
+	}
+	if client.Timeout > 0 && (opts.Timeout <= 0 || client.Timeout < opts.Timeout) {
+		opts.Timeout = client.Timeout
 	}
 	audit, err := newRotatingFile(opts.AuditPath, opts.AuditMaxSizeMB, opts.AuditMaxBackups)
 	if err != nil {
@@ -212,7 +219,7 @@ func (d *Deliverer) handle(ctx context.Context, job *subscription.DeliveryJob) e
 			d.log.Error("delivery: build request", "tenant", job.Tenant, "subscription", job.SubscriptionID, "err", safeErrorString(err))
 			return d.writeAudit(ctx, job, endpoint, attempt, 0, safeErrorString(err))
 		}
-		status, retryAfter, err := d.send(req)
+		status, retryAfter, hasRetryAfter, err := d.send(req)
 		cancel()
 		lastStatus, lastErr = status, err
 		d.logAttempt(job, attempt, status, err, attemptStart)
@@ -231,7 +238,7 @@ func (d *Deliverer) handle(ctx context.Context, job *subscription.DeliveryJob) e
 		if attempt == maxAttempts {
 			break
 		}
-		if err := d.sleep(ctx, d.backoff(attempt-1, retryAfter)); err != nil {
+		if err := d.sleep(ctx, d.backoff(attempt-1, retryAfter, hasRetryAfter)); err != nil {
 			return err
 		}
 		retriedTotal.Inc()
@@ -263,8 +270,14 @@ func (d *Deliverer) inactiveReason(sub map[string]any, found bool, job *subscrip
 func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, channel map[string]any) (*http.Request, error) {
 	endpoint, _ := channel["endpoint"].(string)
 	target, err := url.Parse(endpoint)
-	if err != nil || target.Host == "" || target.Scheme != "http" && target.Scheme != "https" {
+	if err != nil || target.Hostname() == "" || target.Scheme != "http" && target.Scheme != "https" {
 		return nil, permanentError{errors.New("delivery: invalid HTTP endpoint")}
+	}
+	if port := target.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, permanentError{errors.New("delivery: invalid endpoint port")}
+		}
 	}
 	payload, _ := channel["payload"].(string)
 	method := http.MethodPost
@@ -281,8 +294,11 @@ func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, 
 		if job.ResourceType == "" || job.ID == "" {
 			return nil, permanentError{errors.New("delivery: missing resource type or id for payload delivery")}
 		}
-		target.Path = strings.TrimRight(target.Path, "/") + "/" + url.PathEscape(job.ResourceType) + "/" + url.PathEscape(job.ID)
-		target.RawPath = ""
+		rawBase := strings.TrimRight(target.EscapedPath(), "/")
+		trimmed := len(target.EscapedPath()) - len(rawBase)
+		basePath := target.Path[:len(target.Path)-trimmed]
+		target.Path = basePath + "/" + job.ResourceType + "/" + job.ID
+		target.RawPath = rawBase + "/" + url.PathEscape(job.ResourceType) + "/" + url.PathEscape(job.ID)
 		method = http.MethodPut
 		if job.Op == subscription.OpDelete {
 			method = http.MethodDelete
@@ -301,7 +317,7 @@ func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target.String(), bodyReader)
 	if err != nil {
-		return nil, permanentError{err}
+		return nil, permanentError{errors.New("delivery: invalid HTTP request")}
 	}
 	for _, h := range headers {
 		req.Header.Add(h.name, h.value)
@@ -315,23 +331,28 @@ func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, 
 	return req, nil
 }
 
-func (d *Deliverer) send(req *http.Request) (int, time.Duration, error) {
-	resp, err := d.client.Do(req)
+func (d *Deliverer) send(req *http.Request) (int, time.Duration, bool, error) {
+	// Use Transport.RoundTrip directly so malformed 3xx Location headers are neither parsed nor retried.
+	resp, err := d.client.Transport.RoundTrip(req)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-		return resp.StatusCode, d.retryAfter(resp), nil
+		delay, ok := d.retryAfter(resp)
+		return resp.StatusCode, delay, ok, nil
 	}
-	return resp.StatusCode, 0, nil
+	return resp.StatusCode, 0, false, nil
 }
 
 // backoff caps exponential growth before multiplication and uses server hints
 // without jitter so their upper bound remains exact.
-func (d *Deliverer) backoff(n int, retryAfter time.Duration) time.Duration {
-	if retryAfter > 0 {
+func (d *Deliverer) backoff(n int, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
+	if hasRetryAfter {
+		if retryAfter <= 0 {
+			return 0
+		}
 		if d.opts.MaxDelay > 0 && retryAfter > d.opts.MaxDelay {
 			return d.opts.MaxDelay
 		}
@@ -382,28 +403,30 @@ func (d *Deliverer) jittered(delay time.Duration) time.Duration {
 	return delay
 }
 
-func (d *Deliverer) retryAfter(resp *http.Response) time.Duration {
+func (d *Deliverer) retryAfter(resp *http.Response) (time.Duration, bool) {
 	value := strings.TrimSpace(resp.Header.Get("Retry-After"))
 	if value == "" {
-		return 0
+		return 0, false
 	}
 	var delay time.Duration
 	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds < 0 {
+			return 0, false
+		}
 		if seconds > math.MaxInt64/int64(time.Second) {
 			delay = time.Duration(math.MaxInt64)
-		} else if seconds > 0 {
+		} else {
 			delay = time.Duration(seconds) * time.Second
 		}
 	} else if at, err := http.ParseTime(value); err == nil {
-		delay = at.Sub(d.now())
-	}
-	if delay <= 0 {
-		return 0
+		delay = max(at.Sub(d.now()), 0)
+	} else {
+		return 0, false
 	}
 	if d.opts.MaxDelay > 0 && delay > d.opts.MaxDelay {
-		return d.opts.MaxDelay
+		return d.opts.MaxDelay, true
 	}
-	return delay
+	return delay, true
 }
 
 func (d *Deliverer) discard(ctx context.Context, job *subscription.DeliveryJob, reason string) error {
@@ -461,6 +484,9 @@ func auditedJob(job *subscription.DeliveryJob) subscription.DeliveryJob {
 		if _, ok := channel["header"]; ok {
 			channel["header"] = []any{"[redacted]"}
 		}
+		if endpoint, ok := channel["endpoint"].(string); ok && endpoint != "" {
+			channel["endpoint"] = sanitizeURL(endpoint)
+		}
 	}
 	encoded, err := json.Marshal(resource)
 	if err != nil {
@@ -512,15 +538,58 @@ func safeErrorString(err error) string {
 	if err == nil {
 		return ""
 	}
-	var urlError *url.Error
-	if errors.As(err, &urlError) {
-		return fmt.Sprintf("%s %s: %s", urlError.Op, sanitizeURL(urlError.URL), safeErrorString(urlError.Err))
+	if errors.Is(err, errDestinationNotAllowed) {
+		return errDestinationNotAllowed.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded.Error()
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled.Error()
 	}
 	var permanent permanentError
 	if errors.As(err, &permanent) {
-		return safeErrorString(permanent.err)
+		return permanent.err.Error()
 	}
-	return err.Error()
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		switch {
+		case dnsErr.IsTimeout:
+			return "delivery: dns lookup timeout"
+		case dnsErr.IsNotFound:
+			return "delivery: dns host not found"
+		default:
+			return "delivery: dns lookup failed"
+		}
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Timeout() {
+			return "delivery: network timeout"
+		}
+		var errno syscall.Errno
+		if errors.As(opErr.Err, &errno) {
+			return fmt.Sprintf("delivery: %s failed: %s", opErr.Op, errno)
+		}
+		return fmt.Sprintf("delivery: %s failed", opErr.Op)
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "delivery: unexpected EOF"
+	}
+	var certErr *tls.CertificateVerificationError
+	var recordErr tls.RecordHeaderError
+	var unknownAuth x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var invalidCert x509.CertificateInvalidError
+	if errors.As(err, &certErr) || errors.As(err, &recordErr) ||
+		errors.As(err, &unknownAuth) || errors.As(err, &hostnameErr) || errors.As(err, &invalidCert) {
+		return "delivery: tls error"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "delivery: network timeout"
+	}
+	return "delivery: transport error"
 }
 
 func sanitizeURL(raw string) string {
@@ -546,6 +615,20 @@ func channelType(channel map[string]any) string {
 	return t
 }
 
+var forbiddenChannelHeaders = map[string]struct{}{
+	"host":                {},
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"te":                  {},
+	"trailer":             {},
+	"upgrade":             {},
+}
+
 func headerList(channel map[string]any, hasPayload bool) ([]header, error) {
 	raw, exists := channel["header"]
 	if !exists || raw == nil {
@@ -568,6 +651,9 @@ func headerList(channel map[string]any, hasPayload bool) ([]header, error) {
 		h := header{strings.TrimSpace(name), strings.TrimSpace(value)}
 		if !httpguts.ValidHeaderFieldName(h.name) {
 			return nil, errors.New("delivery: invalid channel.header name")
+		}
+		if _, forbidden := forbiddenChannelHeaders[strings.ToLower(h.name)]; forbidden {
+			return nil, errors.New("delivery: forbidden channel.header name")
 		}
 		if !httpguts.ValidHeaderFieldValue(h.value) {
 			return nil, errors.New("delivery: invalid channel.header value")
