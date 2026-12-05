@@ -326,13 +326,20 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 		hookSrv, hook := newWebhookRecorder(t)
 		stack := startE2EStack(t, pool, reg, addrs, "delon", true)
 
-		readyResp, err := stack.httpSrv.Client().Get(stack.httpSrv.URL + "/health/ready")
-		if err != nil {
-			t.Fatalf("get /health/ready: %v", err)
-		}
-		readyResp.Body.Close()
-		if readyResp.StatusCode != http.StatusOK {
-			t.Fatalf("ready probe = %d, want 200", readyResp.StatusCode)
+		readyDeadline := time.Now().Add(15 * time.Second)
+		for {
+			readyResp, err := stack.httpSrv.Client().Get(stack.httpSrv.URL + "/health/ready")
+			if err != nil {
+				t.Fatalf("get /health/ready: %v", err)
+			}
+			readyResp.Body.Close()
+			if readyResp.StatusCode == http.StatusOK {
+				break
+			}
+			if !time.Now().Before(readyDeadline) {
+				t.Fatalf("ready probe = %d, want 200", readyResp.StatusCode)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 
 		const prefix = "/fhir/r4"
@@ -436,6 +443,12 @@ func TestIntegration_Subscriptions_E2E(t *testing.T) {
 
 		if err := stack.shutdown(); err != nil {
 			t.Fatalf("shutdown runtime: %v", err)
+		}
+		hook.mu.Lock()
+		afterShutdown := len(hook.requests)
+		hook.mu.Unlock()
+		if afterShutdown != 10 {
+			t.Fatalf("expected 10 deliveries after shutdown, got %d", afterShutdown)
 		}
 	})
 

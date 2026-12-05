@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -44,6 +45,7 @@ import (
 const (
 	minConsumeBackoff    = 250 * time.Millisecond
 	maxConsumeBackoff    = 30 * time.Second
+	minHealthyUptime     = 5 * time.Second
 	defaultListenerGrace = 30 * time.Second
 )
 
@@ -69,6 +71,11 @@ type Runtime struct {
 	deliverer     *delivery.Deliverer
 	listenerState func() (bool, time.Duration)
 	listenerGrace time.Duration
+
+	closeOnce sync.Once
+	closeErr  error
+	closeWait sync.Once
+	closeFn   func() error // nil uses deliverer.Close; overridable in tests
 }
 
 // Start launches the cache listener and one consumer per stage. The loops run
@@ -88,7 +95,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Publisher:           opts.Broker,
 		Cache:               cache,
 		Extractor:           index.New(opts.Registry),
-		Registry:            opts.Registry,
 		Fallback:            opts.Store.NewSubscriptionFallback,
 		Topic:               cfg.Topics.Delivery,
 		DeleteNotifications: cfg.DeleteNotifications,
@@ -126,13 +132,15 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	deliveryLim := newLimiter(cfg.Workers.Delivery)
 
 	r.loops.start(runCtx, "cache", cache.Run)
+	r.loops.setHealthy("matching", false)
 	r.loops.start(runCtx, "matching", func(ctx context.Context) error {
-		return consumeLoop(ctx, r.loops, log, "matching", minConsumeBackoff, maxConsumeBackoff, func(ctx context.Context) error {
+		return consumeLoop(ctx, r.loops, log, "matching", minConsumeBackoff, maxConsumeBackoff, minHealthyUptime, func(ctx context.Context) error {
 			return opts.Broker.Consume(broker.WithDrainContext(ctx, hardCtx), cfg.Topics.Matching, cfg.ConsumerGroups.Matching, matching.wrap(matcher.Handle))
 		})
 	})
+	r.loops.setHealthy("delivery", false)
 	r.loops.start(runCtx, "delivery", func(ctx context.Context) error {
-		return consumeLoop(ctx, r.loops, log, "delivery", minConsumeBackoff, maxConsumeBackoff, func(ctx context.Context) error {
+		return consumeLoop(ctx, r.loops, log, "delivery", minConsumeBackoff, maxConsumeBackoff, minHealthyUptime, func(ctx context.Context) error {
 			return opts.Broker.Consume(broker.WithDrainContext(ctx, hardCtx), cfg.Topics.Delivery, cfg.ConsumerGroups.Delivery, deliveryLim.wrap(deliverer.Handle))
 		})
 	})
@@ -147,14 +155,34 @@ func consumeLoop(
 	loops *loopGroup,
 	log *slog.Logger,
 	name string,
-	minBackoff, maxBackoff time.Duration,
+	minBackoff, maxBackoff, healthyAfter time.Duration,
 	consume func(context.Context) error,
 ) error {
+	loops.setHealthy(name, false)
 	backoff := minBackoff
 	for ctx.Err() == nil {
-		loops.setHealthy(name, true)
+		var mu sync.Mutex
+		exited := false
+		var healthyTimer *time.Timer
+		if healthyAfter <= 0 {
+			loops.setHealthy(name, true)
+		} else {
+			healthyTimer = time.AfterFunc(healthyAfter, func() {
+				mu.Lock()
+				defer mu.Unlock()
+				if !exited {
+					loops.setHealthy(name, true)
+				}
+			})
+		}
 		start := time.Now()
 		err := consume(ctx)
+		mu.Lock()
+		exited = true
+		if healthyTimer != nil {
+			healthyTimer.Stop()
+		}
+		mu.Unlock()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -192,6 +220,19 @@ func (r *Runtime) Healthy() bool {
 	return true
 }
 
+func (r *Runtime) closeDeliverer() error {
+	r.closeOnce.Do(func() {
+		if r.closeFn != nil {
+			r.closeErr = r.closeFn()
+			return
+		}
+		if r.deliverer != nil {
+			r.closeErr = r.deliverer.Close()
+		}
+	})
+	return r.closeErr
+}
+
 // Shutdown stops consumer admission, waits for active handlers to drain until
 // ctx is done, force-cancels any remaining handlers at the deadline, and closes
 // the deliverer only after loops have stopped.
@@ -201,10 +242,22 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 		if r.hardCancel != nil {
 			r.hardCancel()
 		}
+		r.closeWait.Do(func() {
+			go func() {
+				_ = r.loops.wait(context.Background())
+				if cerr := r.closeDeliverer(); cerr != nil {
+					log := slog.Default()
+					if r.loops != nil && r.loops.log != nil {
+						log = r.loops.log
+					}
+					log.Error("close subscription deliverer after shutdown timeout", "err", cerr)
+				}
+			}()
+		})
 		return err
 	}
 	if r.hardCancel != nil {
 		r.hardCancel()
 	}
-	return r.deliverer.Close()
+	return r.closeDeliverer()
 }
