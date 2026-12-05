@@ -35,10 +35,24 @@ import (
 
 type scriptedClient struct {
 	brokerpb.BrokerClient
-	stream *scriptedStream
+	stream      *scriptedStream
+	openStarted chan struct{}
+	blockOpen   bool
+	allowOpen   bool
 }
 
 func (c scriptedClient) Consume(ctx context.Context, _ ...grpc.CallOption) (brokerpb.Broker_ConsumeClient, error) {
+	if c.openStarted != nil {
+		close(c.openStarted)
+	}
+	if c.blockOpen {
+		<-ctx.Done()
+		if c.allowOpen {
+			c.stream.ctx = ctx
+			return c.stream, nil
+		}
+		return nil, ctx.Err()
+	}
 	c.stream.ctx = ctx
 	return c.stream, nil
 }
@@ -259,5 +273,44 @@ func TestDeliveryMessageFieldParity(t *testing.T) {
 	})
 	if !reflect.DeepEqual(got, broker.Message(want)) {
 		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+}
+
+func TestConsumeCancelDuringOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allowOpen bool
+	}{
+		{name: "OpenErrorsOnCancel"},
+		{name: "OpenRacesWithCancel", allowOpen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				openStarted := make(chan struct{})
+				b := &pluginBroker{
+					ctx: context.Background(),
+					grpc: scriptedClient{
+						stream:      newScriptedStream(),
+						openStarted: openStarted,
+						blockOpen:   true,
+						allowOpen:   tc.allowOpen,
+					},
+				}
+				done := make(chan error, 1)
+				go func() {
+					done <- b.Consume(ctx, "topic", "group", func(context.Context, broker.Message) error { return nil })
+				}()
+
+				<-openStarted
+				synctest.Wait()
+				cancel()
+
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("Consume returned %v, want context.Canceled", err)
+				}
+			})
+		})
 	}
 }
