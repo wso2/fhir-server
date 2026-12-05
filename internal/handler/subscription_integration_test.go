@@ -56,7 +56,7 @@ func TestIntegration_Subscription_BadCriteria_400(t *testing.T) {
 func TestIntegration_Subscription_Activated(t *testing.T) {
 	srv := newRealServer(t)
 	resp := iDo(t, srv, http.MethodPost, "/fhir/r4/Subscription",
-		subscriptionBody("Observation?code=http://loinc.org|1975-2&date=ge2020-01-01T00:00:00+10:00&code:not=x"))
+		subscriptionBody("Observation?code=http://loinc.org|1975-2&date=ge2020-01-01T00:00:00%2B10:00&code:not=x"))
 	m := iJSON(t, resp)
 	if resp.StatusCode != http.StatusCreated || m["status"] != "active" {
 		t.Fatalf("want 201 active, got %d: %v", resp.StatusCode, m)
