@@ -938,6 +938,10 @@ func TestEmptyProxyIgnoresEnvironmentProxyVars(t *testing.T) {
 	opts.AllowPrivateNetworks = true
 	opts.Proxy = ""
 	d := newTestDeliverer(t, lookup, nil, opts)
+	tr, ok := d.client.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatal("delivery transport must not use an environment proxy when delivery.proxy is empty")
+	}
 	if err := d.Handle(context.Background(), message(deliveryJob(subscription.OpUpdate, []byte(`{}`)))); err != nil {
 		t.Fatal(err)
 	}
