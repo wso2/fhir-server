@@ -53,9 +53,7 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# Container-level security context. readOnlyRootFilesystem is safe because the
-# only thing the process writes to disk (the IG package cache) is always
-# volume-mounted, whether or not persistence.igCache is enabled.
+# The IG package cache and subscription audit log use writable volumes.
 containerSecurityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
@@ -102,7 +100,8 @@ podDisruptionBudget:
 
 # NetworkPolicy is off by default. If enabled, remember the server needs egress
 # to reach its PostgreSQL database (and, if configured, the IG package registry
-# and/or the terminology server) -- add those via extraEgress.
+# and terminology server). Add the subscription broker and rest-hook destinations
+# to extraEgress when subscriptions are enabled.
 networkPolicy:
   enabled: false
   extraIngress: []
@@ -119,9 +118,9 @@ persistence:
     accessMode: ReadWriteOnce
 
 # Probes target the server's own health endpoints (see internal/handler/router.go):
-# /health/live is 200 as soon as the process is up; /health/ready is 503 until any
 # /health/live is 200 as soon as the process is up; /health/ready is 503 until all
-# configured Implementation Guide load attempts complete AND PostgreSQL answers a ping,
+# configured Implementation Guide load attempts complete AND PostgreSQL answers a ping.
+# /health/subscriptions is for alerting on subscription pipeline health, not a probe.
 probes:
   startup:
     enabled: true
@@ -171,6 +170,16 @@ config:
   # per setting.
   env:
     LOG_LEVEL: info
+    SUBSCRIPTIONS_ENABLED: "false"
+    # The audit file sits on an emptyDir and is lost when the pod is replaced.
+    # Mount durable storage at /data/subscriptions in production.
+    SUBSCRIPTIONS_AUDIT_PATH: /data/subscriptions/subscription-audit.log
+    SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS: "false"
+    # SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS: "*.example.org,10.0.0.0/8"
+    # Explicit http/https egress proxy (empty disables proxying); use extraEnv/secretRef if it carries credentials.
+    # The proxy resolves destinations again and owns final egress policy.
+    # SUBSCRIPTIONS_DELIVERY_PROXY: "http://proxy.internal:3128"
+    # SUBSCRIPTIONS_KAFKA_BROKERS: kafka:9092
 
 # -- Additional environment variables as raw {name, value|valueFrom} entries.
 extraEnv: []

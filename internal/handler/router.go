@@ -18,6 +18,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -57,6 +58,24 @@ type Options struct {
 	// Controlled by REINDEX_ENABLED; default off. Reindexing should be an
 	// administrator-only operation, so enable it deliberately.
 	ReindexEnabled bool
+	// SubscriptionHealth reports subscription worker and listener health for
+	// GET /health/subscriptions; nil when subscriptions are disabled.
+	SubscriptionHealth func() SubscriptionHealth
+}
+
+// SubscriptionListenerHealth reports the Postgres NOTIFY listener state.
+type SubscriptionListenerHealth struct {
+	Healthy           bool  `json:"healthy"`
+	Listening         bool  `json:"listening"`
+	DisconnectedForMs int64 `json:"disconnectedForMs,omitempty"`
+}
+
+// SubscriptionHealth describes subscription pipeline health for
+// GET /health/subscriptions.
+type SubscriptionHealth struct {
+	Healthy  bool                       `json:"-"`
+	Loops    map[string]bool            `json:"loops"`
+	Listener SubscriptionListenerHealth `json:"listener"`
 }
 
 // NewRouter constructs the chi router. An optional Options controls validation
@@ -110,6 +129,37 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+	})
+	r.Get("/health/subscriptions", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if opt.SubscriptionHealth == nil {
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(struct {
+				Status string `json:"status"`
+			}{Status: "disabled"})
+			return
+		}
+		health := opt.SubscriptionHealth()
+		loops := health.Loops
+		if loops == nil {
+			loops = map[string]bool{}
+		}
+		status := "ok"
+		code := http.StatusOK
+		if !health.Healthy {
+			status = "unhealthy"
+			code = http.StatusServiceUnavailable
+		}
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(struct {
+			Status   string                     `json:"status"`
+			Loops    map[string]bool            `json:"loops"`
+			Listener SubscriptionListenerHealth `json:"listener"`
+		}{
+			Status:   status,
+			Loops:    loops,
+			Listener: health.Listener,
+		})
 	})
 
 	// mountFHIR registers the full FHIR REST surface. It is mounted twice (see

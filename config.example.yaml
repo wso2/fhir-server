@@ -126,3 +126,53 @@ validation:
   # resources still reference through an indexed reference search parameter
   # (HTTP 409, naming the referrers). Default on.
   # referentialIntegrityOnDelete: true
+
+subscriptions:
+  enabled: false                    # SUBSCRIPTIONS_ENABLED
+  deleteNotifications: false        # SUBSCRIPTIONS_DELETE_NOTIFICATIONS
+  broker:
+    type: kafka                     # SUBSCRIPTIONS_BROKER_TYPE
+    plugin:
+      path: ""                      # SUBSCRIPTIONS_BROKER_PLUGIN_PATH
+      config: {}
+    kafka:
+      brokers: ["localhost:9092"]   # SUBSCRIPTIONS_KAFKA_BROKERS (comma-separated)
+      clientId: fhir-server         # SUBSCRIPTIONS_KAFKA_CLIENT_ID
+      tls:
+        enabled: false              # SUBSCRIPTIONS_KAFKA_TLS_ENABLED
+        caFile: ""                  # SUBSCRIPTIONS_KAFKA_TLS_CA_FILE
+        certFile: ""                # SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE
+        keyFile: ""                 # SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE
+        insecureSkipVerify: false   # SUBSCRIPTIONS_KAFKA_TLS_INSECURE_SKIP_VERIFY
+      sasl:
+        mechanism: ""               # SUBSCRIPTIONS_KAFKA_SASL_MECHANISM (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)
+        username: ""                # SUBSCRIPTIONS_KAFKA_SASL_USERNAME
+        password: ""                # SUBSCRIPTIONS_KAFKA_SASL_PASSWORD
+      metadataRefresh: 1m           # SUBSCRIPTIONS_KAFKA_METADATA_REFRESH
+  topics:
+    matching: fhir.subscriptions.matching   # SUBSCRIPTIONS_TOPICS_MATCHING
+    delivery: fhir.subscriptions.delivery   # SUBSCRIPTIONS_TOPICS_DELIVERY
+  consumerGroups:
+    matching: fhir-subscriptions-matching   # SUBSCRIPTIONS_CONSUMER_GROUPS_MATCHING
+    delivery: fhir-subscriptions-delivery   # SUBSCRIPTIONS_CONSUMER_GROUPS_DELIVERY
+  workers:
+    matching: 4                     # SUBSCRIPTIONS_WORKERS_MATCHING
+    delivery: 8                     # SUBSCRIPTIONS_WORKERS_DELIVERY
+  delivery:
+    timeout: 10s                    # SUBSCRIPTIONS_DELIVERY_TIMEOUT
+    # Exact hosts, *.example.org patterns, IPs, or CIDRs. Empty allows any public destination.
+    allowedEndpoints: []            # SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS (comma-separated)
+    allowPrivateNetworks: false     # SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS
+    # Explicit http/https proxy URL; empty disables proxying and ignores HTTP_PROXY/HTTPS_PROXY.
+    # Destination checks run before sending, but the proxy resolves again and owns final egress policy.
+    proxy: ""                       # SUBSCRIPTIONS_DELIVERY_PROXY
+    retry:
+      maxRetries: 5                 # SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES
+      initialDelay: 1s              # SUBSCRIPTIONS_DELIVERY_RETRY_INITIAL_DELAY
+      multiplier: 2                 # SUBSCRIPTIONS_DELIVERY_RETRY_MULTIPLIER
+      maxDelay: 16s                 # SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY
+      jitter: 0.2                   # SUBSCRIPTIONS_DELIVERY_RETRY_JITTER
+  audit:
+    path: ./subscription-audit.log  # SUBSCRIPTIONS_AUDIT_PATH
+    maxSizeMB: 100                  # SUBSCRIPTIONS_AUDIT_MAX_SIZE_MB
+    maxBackups: 5                   # SUBSCRIPTIONS_AUDIT_MAX_BACKUPS

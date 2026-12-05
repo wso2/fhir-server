@@ -32,6 +32,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/wso2/fhir-server/internal/basedef"
+	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/config"
 	"github.com/wso2/fhir-server/internal/db"
 	"github.com/wso2/fhir-server/internal/handler"
@@ -39,6 +40,7 @@ import (
 	"github.com/wso2/fhir-server/internal/searchparam"
 	"github.com/wso2/fhir-server/internal/seed"
 	"github.com/wso2/fhir-server/internal/store"
+	"github.com/wso2/fhir-server/internal/subscription/worker"
 	"github.com/wso2/fhir-server/internal/terminology"
 	"github.com/wso2/fhir-server/internal/version"
 )
@@ -167,7 +169,36 @@ func run() error {
 		storeOpts = append(storeOpts, store.WithTerminology(tc))
 		slog.Info("terminology server configured", "url", cfg.TerminologyURL)
 	}
+	var subBroker broker.Broker
+	if cfg.Subscriptions.Enabled {
+		b, err := openSubscriptionBroker(cfg.Subscriptions.Broker)
+		if err != nil {
+			return err
+		}
+		subBroker = b
+		defer func() {
+			if err := b.Close(); err != nil {
+				slog.Error("close subscription broker", "err", err)
+			}
+		}()
+		storeOpts = append(storeOpts, store.WithSubscriptionPublisher(
+			b, cfg.Subscriptions.Topics.Matching, cfg.Subscriptions.DeleteNotifications,
+		))
+	}
 	s := store.New(pool, registry, storeOpts...)
+	var subRuntime *worker.Runtime
+	if subBroker != nil {
+		subRuntime, err = worker.Start(ctx, worker.Options{
+			Config:   cfg.Subscriptions,
+			Broker:   subBroker,
+			Store:    s,
+			Pool:     pool,
+			Registry: registry,
+		})
+		if err != nil {
+			return fmt.Errorf("start subscription workers: %w", err)
+		}
+	}
 	if cfg.Reindex.Enabled {
 		background.Add(1)
 		go func() {
@@ -196,12 +227,28 @@ func run() error {
 		igReady.Store(1)
 	}
 
+	var subHealth func() handler.SubscriptionHealth
+	if subRuntime != nil {
+		subHealth = func() handler.SubscriptionHealth {
+			st := subRuntime.Health()
+			return handler.SubscriptionHealth{
+				Healthy: st.Healthy,
+				Loops:   st.Loops,
+				Listener: handler.SubscriptionListenerHealth{
+					Healthy:           st.Listener.Healthy,
+					Listening:         st.Listener.Listening,
+					DisconnectedForMs: st.Listener.DisconnectedFor.Milliseconds(),
+				},
+			}
+		}
+	}
 	router := handler.NewRouter(s, pool, registry, cfg.BaseURL, &igReady, handler.Options{
 		ValidateOnWrite:              cfg.Validation.Profile,
 		DisableBaseValidation:        !cfg.Validation.Base,
 		ReferentialIntegrityEnforced: refIntegrity.OnWrite && refIntegrity.OnDelete,
 		MaxRequestBodyBytes:          int64(cfg.MaxRequestBodyBytes),
 		ReindexEnabled:               cfg.Reindex.Enabled,
+		SubscriptionHealth:           subHealth,
 	})
 	slog.Info("FHIR router initialized", "baseURL", cfg.BaseURL,
 		"baseValidation", cfg.Validation.Base, "profileValidation", cfg.Validation.Profile,
@@ -283,7 +330,18 @@ func run() error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()
 	err = srv.Shutdown(shutdownCtx)
+	// Stop worker admission while subRuntime.Shutdown drains in-flight handlers until shutdownCtx.
 	cancel()
+	if subRuntime != nil {
+		if werr := subRuntime.Shutdown(shutdownCtx); werr != nil {
+			slog.Error("shutdown subscription workers", "err", werr)
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if cerr := subRuntime.WaitClosed(closeCtx); cerr != nil {
+				slog.Warn("subscription deliverer close did not finish before exit", "err", cerr)
+			}
+			closeCancel()
+		}
+	}
 	background.Wait()
 	return err
 }
