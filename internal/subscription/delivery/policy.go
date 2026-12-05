@@ -29,16 +29,38 @@ import (
 
 var (
 	errDestinationNotAllowed = errors.New("delivery: destination refused by network policy")
-	cgnatPrefix              = netip.MustParsePrefix("100.64.0.0/10")
-	limitedBroadcast         = netip.MustParseAddr("255.255.255.255")
+	nonPublicPrefixes        = []netip.Prefix{
+		// IPv4 special-purpose ranges not excluded by netip.Addr helpers (RFC 6890).
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		// IPv6 transition and special-purpose ranges (RFC 6890, RFC 8215, RFC 9637).
+		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("::ffff:0:0:0/96"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("100::/64"),
+		netip.MustParsePrefix("2001::/23"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("3fff::/20"),
+		netip.MustParsePrefix("5f00::/16"),
+		netip.MustParsePrefix("fec0::/10"),
+	}
 )
 
 type endpointPolicy struct {
 	allowPrivate bool
 	hostPatterns []string
-	addresses    []net.IP
-	networks     []*net.IPNet
-	lookupIP     func(ctx context.Context, host string) ([]net.IP, error)
+	addresses    []netip.Addr
+	networks     []netip.Prefix
+	lookupIP     func(ctx context.Context, host string) ([]netip.Addr, error)
 	dialIP       func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
@@ -49,11 +71,11 @@ func newEndpointPolicy(allowed []string, allowPrivate bool) (*endpointPolicy, er
 		if entry == "" {
 			return nil, fmt.Errorf("delivery: allowed endpoint must not be blank")
 		}
-		if ip := net.ParseIP(entry); ip != nil {
-			p.addresses = append(p.addresses, ip)
+		if addr, err := netip.ParseAddr(entry); err == nil && addr.Zone() == "" {
+			p.addresses = append(p.addresses, addr.Unmap())
 			continue
 		}
-		if _, network, err := net.ParseCIDR(entry); err == nil {
+		if network, err := netip.ParsePrefix(entry); err == nil {
 			p.networks = append(p.networks, network)
 			continue
 		}
@@ -63,16 +85,8 @@ func newEndpointPolicy(allowed []string, allowPrivate bool) (*endpointPolicy, er
 		p.hostPatterns = append(p.hostPatterns, entry)
 	}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	p.lookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
-		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		ips := make([]net.IP, 0, len(addresses))
-		for _, address := range addresses {
-			ips = append(ips, address.IP)
-		}
-		return ips, nil
+	p.lookupIP = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	}
 	p.dialIP = dialer.DialContext
 	return p, nil
@@ -101,29 +115,32 @@ func (p *endpointPolicy) dialContext(ctx context.Context, network, address strin
 	if err != nil {
 		return nil, fmt.Errorf("delivery: invalid dial address: %w", err)
 	}
-	ipHost := strings.TrimSuffix(host, ".")
-	if zone := strings.LastIndex(ipHost, "%"); zone >= 0 {
-		ipHost = ipHost[:zone]
-	}
-	if ip := net.ParseIP(ipHost); ip != nil {
-		if !p.allowResolved(false, ip) {
-			return nil, fmt.Errorf("%w: %s", errDestinationNotAllowed, ipHost)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		checkAddr := addr.WithZone("").Unmap()
+		if !p.allowResolved(false, checkAddr) {
+			return nil, fmt.Errorf("%w: %s", errDestinationNotAllowed, checkAddr)
 		}
-		return p.dialIP(ctx, network, address)
+		return p.dialIP(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
 	}
 
-	host = normalizeHost(host)
-	ips, err := p.lookupIP(ctx, host)
+	// Keep the original host (including any trailing dot) for DNS lookup so
+	// absolute names are not subject to search-suffix expansion.
+	addrs, err := p.lookupIP(ctx, host)
 	if err != nil {
 		return nil, err
 	}
-	hostAllowed := p.allowedHost(host)
+	normalized := normalizeHost(host)
+	hostAllowed := p.allowedHost(normalized)
 	var dialErrors []error
-	for _, ip := range ips {
-		if !p.allowResolved(hostAllowed, ip) {
+	for _, addr := range addrs {
+		if !addr.IsValid() {
 			continue
 		}
-		conn, err := p.dialIP(ctx, network, net.JoinHostPort(ip.String(), port))
+		checkAddr := addr.WithZone("").Unmap()
+		if !p.allowResolved(hostAllowed, checkAddr) {
+			continue
+		}
+		conn, err := p.dialIP(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
 		if err == nil {
 			return conn, nil
 		}
@@ -132,7 +149,7 @@ func (p *endpointPolicy) dialContext(ctx context.Context, network, address strin
 	if len(dialErrors) > 0 {
 		return nil, errors.Join(dialErrors...)
 	}
-	return nil, fmt.Errorf("%w: %s", errDestinationNotAllowed, host)
+	return nil, fmt.Errorf("%w: %s", errDestinationNotAllowed, normalized)
 }
 
 func normalizeHost(host string) string {
@@ -159,14 +176,14 @@ func (p *endpointPolicy) allowedHost(host string) bool {
 	return false
 }
 
-func (p *endpointPolicy) ipInAllowlist(ip net.IP) bool {
+func (p *endpointPolicy) ipInAllowlist(addr netip.Addr) bool {
 	for _, allowed := range p.addresses {
-		if ip.Equal(allowed) {
+		if addr == allowed {
 			return true
 		}
 	}
 	for _, network := range p.networks {
-		if network.Contains(ip) {
+		if network.Contains(addr) {
 			return true
 		}
 	}
@@ -175,26 +192,33 @@ func (p *endpointPolicy) ipInAllowlist(ip net.IP) bool {
 
 // allowResolved enforces both the destination allowlist and private-network
 // isolation so a host pattern cannot bypass private-IP checks via DNS rebinding.
-func (p *endpointPolicy) allowResolved(hostAllowed bool, ip net.IP) bool {
-	ipAllowed := p.ipInAllowlist(ip)
+func (p *endpointPolicy) allowResolved(hostAllowed bool, addr netip.Addr) bool {
+	ipAllowed := p.ipInAllowlist(addr)
 	if p.hasAllowlist() && !hostAllowed && !ipAllowed {
 		return false
 	}
 	if p.allowPrivate || ipAllowed {
 		return true
 	}
-	return isPublicIP(ip)
+	return isPublicAddr(addr)
 }
 
-func isPublicIP(ip net.IP) bool {
-	address, ok := netip.AddrFromSlice(ip)
-	if !ok {
+func isPublicAddr(address netip.Addr) bool {
+	if !address.IsValid() {
 		return false
 	}
-	address = address.Unmap()
-	return address.IsGlobalUnicast() && !address.IsPrivate() && !address.IsLoopback() &&
-		!address.IsLinkLocalUnicast() && !address.IsLinkLocalMulticast() && !address.IsUnspecified() &&
-		!address.IsMulticast() && !cgnatPrefix.Contains(address) && address != limitedBroadcast
+	address = address.WithZone("").Unmap()
+	if !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() ||
+		address.IsLinkLocalUnicast() || address.IsLinkLocalMulticast() ||
+		address.IsInterfaceLocalMulticast() || address.IsUnspecified() || address.IsMulticast() {
+		return false
+	}
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(address) {
+			return false
+		}
+	}
+	return true
 }
 
 func secureHTTPClient(client *http.Client, policy *endpointPolicy) (*http.Client, error) {
@@ -211,6 +235,8 @@ func secureHTTPClient(client *http.Client, policy *endpointPolicy) (*http.Client
 	default:
 		return nil, fmt.Errorf("delivery: client transport must be *http.Transport")
 	}
+	// Egress HTTP proxies bypass the dial guard and are unsupported for delivery.
+	transport.Proxy = nil
 	transport.Dial = nil //nolint:staticcheck // Clear deprecated hook so DialContext always runs.
 	transport.DialContext = policy.dialContext
 	transport.DialTLS = nil //nolint:staticcheck // Clear deprecated hook so DialContext always runs.
