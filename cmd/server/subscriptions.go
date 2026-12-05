@@ -30,7 +30,7 @@ func openSubscriptionBroker(cfg config.SubscriptionBrokerConfig) (broker.Broker,
 	case "kafka":
 		return kafka.New(cfg.Kafka)
 	case "plugin":
-		b, err := brokerplugin.Open(cfg.Plugin.Path, cfg.Plugin.Config)
+		b, err := brokerplugin.OpenWithChecksum(cfg.Plugin.Path, cfg.Plugin.Config, cfg.Plugin.SHA256)
 		if err != nil {
 			return nil, fmt.Errorf("open subscription broker plugin: %w", err)
 		}
