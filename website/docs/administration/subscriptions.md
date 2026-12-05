@@ -120,6 +120,10 @@ Known limits:
   guarantee above.
 - A Subscription change reaches matching through the Postgres listener. An event processed before
   the cache invalidates sees the previous tree and can miss a subscriber that just started matching.
+- If the terminology server permanently rejects a ValueSet or code system used by a fallback
+  criterion, matching for that event fails and is retried until the lookup is restored. No
+  notification is sent for that event in the meantime, including for subscriptions that matched in
+  memory.
 - Concurrent writers can publish a later version of a resource before an earlier one. Subscribers
   should apply notifications by `versionId` and ignore an older version that arrives late.
 
