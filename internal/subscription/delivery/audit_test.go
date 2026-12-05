@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -47,7 +49,7 @@ func TestNewRequiresWritableAuditPath(t *testing.T) {
 
 func TestAuditPermissions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private", "audit.log")
-	r, err := newRotatingFile(path, 1, 1)
+	r, err := newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +74,7 @@ func TestAuditPermissions(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r, err = newRotatingFile(path, 1, 1)
+	r, err = newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +98,7 @@ func TestAuditPermissionsTightensBackupsOnOpenAndRotate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r, err := newRotatingFile(path, 1, 2)
+	r, err := newRotatingFile(path, 1, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +137,7 @@ func TestRotatingFile(t *testing.T) {
 	for _, backups := range []int{0, 2} {
 		t.Run(strconv.Itoa(backups), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "audit.log")
-			r, err := newRotatingFile(path, 1, backups)
+			r, err := newRotatingFile(path, 1, backups, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -171,7 +173,7 @@ func TestRotatingFile(t *testing.T) {
 
 func TestOversizeRecordDoesNotRotateEmptyFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	r, err := newRotatingFile(path, 1, 1)
+	r, err := newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +203,7 @@ func TestRotationPropagatesRenameErrors(t *testing.T) {
 		_ = os.Chmod(dir, 0o700)
 	})
 	path := filepath.Join(dir, "audit.log")
-	r, err := newRotatingFile(path, 1, 1)
+	r, err := newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +234,7 @@ func TestPartialTailRepair(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"partial":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r, err := newRotatingFile(path, 1, 1)
+	r, err := newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +254,7 @@ func TestPartialTailRepair(t *testing.T) {
 
 func TestAuditAppendConcurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	r, err := newRotatingFile(path, 1, 2)
+	r, err := newRotatingFile(path, 1, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +282,7 @@ func TestAuditAppendConcurrent(t *testing.T) {
 
 func TestRotationMissingSourceIsNotAnError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	r, err := newRotatingFile(path, 1, 3)
+	r, err := newRotatingFile(path, 1, 3, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +349,7 @@ func TestAuditDirSyncRequiredAfterCreateFailure(t *testing.T) {
 
 func TestAuditRotationDirSyncFailureClosesFileAndBlocksAppend(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	r, err := newRotatingFile(path, 1, 1)
+	r, err := newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +391,7 @@ func TestAuditRotationDirSyncFailureClosesFileAndBlocksAppend(t *testing.T) {
 
 func TestAuditAppendChecksContextAfterAcquiringLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	r, err := newRotatingFile(path, 1, 1)
+	r, err := newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +420,7 @@ func TestAuditAppendChecksContextAfterAcquiringLock(t *testing.T) {
 
 func TestAuditRollbackFailureClosesAndRepairsTailOnReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	r, err := newRotatingFile(path, 1, 1)
+	r, err := newRotatingFile(path, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,4 +457,215 @@ func TestAuditRollbackFailureClosesAndRepairsTailOnReopen(t *testing.T) {
 	if r.size != int64(len(want)) {
 		t.Fatalf("r.size = %d, want %d", r.size, len(want))
 	}
+}
+
+func TestAuditChmodBackupsUnreadableDirDoesNotBlockAppend(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory mode 0300")
+	}
+	dir := filepath.Join(t.TempDir(), "writeonly")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+	})
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	path := filepath.Join(dir, "audit.log")
+	r, err := newRotatingFile(path, 1, 2, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Append(context.Background(), []byte("{\"ok\":true}\n")); err != nil {
+		t.Fatalf("Append with 0300 dir = %v, want nil", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "{\"ok\":true}\n" {
+		t.Fatalf("audit = %q, want {\"ok\":true}\\n", data)
+	}
+	if !strings.Contains(logs.String(), "list audit backups") {
+		t.Fatalf("expected warning log on unreadable dir, got %q", logs.String())
+	}
+}
+
+func TestAuditChmodBackupsChmodErrorIsBestEffort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(path+".1", []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path+".1", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	r := &rotatingFile{
+		path:       path,
+		maxSize:    2,
+		maxBackups: 2,
+		log:        slog.New(slog.NewTextHandler(&logs, nil)),
+		chmodFile: func(*os.File, os.FileMode) error {
+			return os.ErrPermission
+		},
+	}
+	defer r.Close()
+
+	if err := r.open(); err != nil {
+		t.Fatalf("open with backup chmod EPERM = %v, want nil", err)
+	}
+	if err := r.Append(context.Background(), []byte("1\n")); err != nil {
+		t.Fatalf("first Append = %v", err)
+	}
+	if err := r.Append(context.Background(), []byte("2\n")); err != nil {
+		t.Fatalf("Append across rotate with backup chmod EPERM = %v, want nil", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "2\n" {
+		t.Fatalf("audit = %q, want 2\\n", data)
+	}
+	if !strings.Contains(logs.String(), "tighten audit backup permissions") {
+		t.Fatalf("expected warning log on backup chmod failure, got %q", logs.String())
+	}
+}
+
+func TestAuditChmodBackupsSkipsSymlinksAndUsesOpenedFD(t *testing.T) {
+	t.Run("skips symlink and non-regular backup", func(t *testing.T) {
+		dir := t.TempDir()
+		victim := filepath.Join(dir, "victim.txt")
+		if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(victim, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "audit.log")
+		symlinkBackup := path + ".1"
+		if err := os.Symlink(victim, symlinkBackup); err != nil {
+			t.Fatal(err)
+		}
+		dirBackup := path + ".2"
+		if err := os.Mkdir(dirBackup, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dirBackup, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		regBackup := path + ".3"
+		if err := os.WriteFile(regBackup, []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(regBackup, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if f, err := openBackupNoFollow(symlinkBackup); f != nil {
+			f.Close()
+			t.Fatal("openBackupNoFollow followed symlink")
+		} else if err != nil && !isSymlinkOpenError(err) {
+			t.Fatalf("openBackupNoFollow(symlink) err = %v, want symlink error", err)
+		}
+
+		r, err := newRotatingFile(path, 1, 3, nil)
+		if err != nil {
+			t.Fatalf("newRotatingFile = %v", err)
+		}
+		defer r.Close()
+
+		victimInfo, err := os.Stat(victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if victimInfo.Mode().Perm() != 0o644 {
+			t.Fatalf("symlink target mode = %#o, want 0644", victimInfo.Mode().Perm())
+		}
+		dirInfo, err := os.Stat(dirBackup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dirInfo.Mode().Perm() != 0o755 {
+			t.Fatalf("directory backup mode = %#o, want 0755", dirInfo.Mode().Perm())
+		}
+		regInfo, err := os.Stat(regBackup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if regInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("regular backup mode = %#o, want 0600", regInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("chmod acts on opened fd rather than path", func(t *testing.T) {
+		dir := t.TempDir()
+		victim := filepath.Join(dir, "victim.txt")
+		if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(victim, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "audit.log")
+		backup := path + ".1"
+		if err := os.WriteFile(backup, []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(backup, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var fdMode os.FileMode
+		r := &rotatingFile{
+			path:       path,
+			maxSize:    1 << 20,
+			maxBackups: 1,
+			chmodFile: func(f *os.File, mode os.FileMode) error {
+				if err := os.Remove(backup); err != nil {
+					return err
+				}
+				if err := os.Symlink(victim, backup); err != nil {
+					return err
+				}
+				if err := f.Chmod(mode); err != nil {
+					return err
+				}
+				info, err := f.Stat()
+				if err != nil {
+					return err
+				}
+				fdMode = info.Mode().Perm()
+				return nil
+			},
+		}
+		defer r.Close()
+
+		if err := r.open(); err != nil {
+			t.Fatalf("open = %v", err)
+		}
+		if fdMode != 0o600 {
+			t.Fatalf("opened fd mode = %#o, want 0600", fdMode)
+		}
+		victimInfo, err := os.Stat(victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if victimInfo.Mode().Perm() != 0o644 {
+			t.Fatalf("symlink target mode = %#o, want 0644", victimInfo.Mode().Perm())
+		}
+	})
 }

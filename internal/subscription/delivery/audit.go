@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -73,6 +74,7 @@ type rotatingFile struct {
 	path       string
 	maxSize    int64
 	maxBackups int
+	log        *slog.Logger
 
 	f         *os.File
 	size      int64
@@ -82,14 +84,15 @@ type rotatingFile struct {
 	writeFile    func(f *os.File, p []byte) (int, error)
 	truncateFile func(f *os.File, size int64) error
 	renameFile   func(oldpath, newpath string) error
+	chmodFile    func(f *os.File, mode os.FileMode) error
 }
 
-func newRotatingFile(path string, maxSizeMB, maxBackups int) (*rotatingFile, error) {
+func newRotatingFile(path string, maxSizeMB, maxBackups int, log *slog.Logger) (*rotatingFile, error) {
 	maxSize := int64(maxSizeMB) << 20
 	if maxSize <= 0 {
 		maxSize = 100 << 20
 	}
-	r := &rotatingFile{path: path, maxSize: maxSize, maxBackups: max(maxBackups, 0)}
+	r := &rotatingFile{path: path, maxSize: maxSize, maxBackups: max(maxBackups, 0), log: log}
 	if err := r.open(); err != nil {
 		return nil, err
 	}
@@ -181,10 +184,7 @@ func (r *rotatingFile) open() error {
 	}
 	r.f = f
 	r.size = info.Size()
-	if err := r.chmodBackups(); err != nil {
-		_ = r.close()
-		return err
-	}
+	r.chmodBackups()
 	if err := r.repairPartialTail(); err != nil {
 		_ = r.close()
 		return err
@@ -199,12 +199,13 @@ func (r *rotatingFile) open() error {
 	return nil
 }
 
-func (r *rotatingFile) chmodBackups() error {
+func (r *rotatingFile) chmodBackups() {
 	dir := filepath.Dir(r.path)
 	prefix := filepath.Base(r.path) + "."
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		r.logger().Warn("delivery: list audit backups", "dir", dir, "err", err)
+		return
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -215,21 +216,32 @@ func (r *rotatingFile) chmodBackups() error {
 			continue
 		}
 		backup := filepath.Join(dir, name)
-		info, err := os.Lstat(backup)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() || info.Mode().Perm() == 0o600 {
-			continue
-		}
-		if err := os.Chmod(backup, 0o600); err != nil {
-			return err
+		if err := r.tightenBackup(backup); err != nil {
+			r.logger().Warn("delivery: tighten audit backup permissions", "path", backup, "err", err)
 		}
 	}
-	return nil
+}
+
+func (r *rotatingFile) tightenBackup(path string) error {
+	f, err := openBackupNoFollow(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || isSymlinkOpenError(err) {
+			return nil
+		}
+		return err
+	}
+	if f == nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() == 0o600 {
+		return nil
+	}
+	return r.chmod(f, 0o600)
 }
 
 func (r *rotatingFile) repairPartialTail() error {
@@ -310,6 +322,20 @@ func (r *rotatingFile) rename(oldpath, newpath string) error {
 		return r.renameFile(oldpath, newpath)
 	}
 	return os.Rename(oldpath, newpath)
+}
+
+func (r *rotatingFile) chmod(f *os.File, mode os.FileMode) error {
+	if r.chmodFile != nil {
+		return r.chmodFile(f, mode)
+	}
+	return f.Chmod(mode)
+}
+
+func (r *rotatingFile) logger() *slog.Logger {
+	if r.log != nil {
+		return r.log
+	}
+	return slog.Default()
 }
 
 func syncParentDir(path string) error {
