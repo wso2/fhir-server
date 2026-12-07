@@ -147,15 +147,20 @@ layer described in the deployment checklist.
   `401`, and another client's job, status, or file is not found (`404`). Each client can then run
   its own export; the one-at-a-time limit applies per client.
 - **Storage.** Files are written under `EXPORT_DIR`. With several replicas, mount the same volume on
-  every replica: any replica may write a file, and any replica may serve its download. Size the
-  volume for the largest export you expect, times the number of tenants exporting within one
-  retention period.
+  every replica: any replica may write a file, and any replica may serve its download. The
+  one-at-a-time limit covers only queued and running jobs: completed and failed jobs keep their
+  files until `EXPORT_RETENTION` passes, so one tenant can hold several exports at once. Size the
+  volume for every export retained at the same time, in progress, completed, and failed, across all
+  tenants and clients.
 - **Workers.** Each replica runs `EXPORT_WORKERS` tasks at once (one resource type each), and
   replicas share the work through PostgreSQL. A task holds no long transaction: it reads in pages
   and renews a lease, so a replica that stops mid-export has its tasks taken over after two minutes.
 - **Consistency.** Before exporting, a job waits until no database transaction that started before
-  its `transactionTime` is still open (at most five minutes), so a write in flight at that moment is
-  not missed. The check reads `pg_stat_activity`, which shows other roles' transactions only to a
+  its `transactionTime` is still open, so a write in flight at that moment is not missed. If such
+  transactions are still open after five minutes, the job fails with an explanation rather than
+  publish a snapshot that might miss their writes; start a new export once they finish. A
+  long-running transaction of any kind (a backup, a report, a session left idle in a transaction)
+  delays exports this way. The check reads `pg_stat_activity`, which shows other roles' transactions only to a
   role with `pg_read_all_stats`. If other roles write FHIR data, grant it to the runtime role.
   `transactionTime` is taken from the clock of the replica that receives the kick-off, the same
   clock family that stamps `meta.lastUpdated` on writes, so keep replica clocks synchronized (NTP).

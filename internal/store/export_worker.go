@@ -29,6 +29,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/wso2/fhir-server/internal/compartment"
 	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/tenant"
@@ -87,6 +88,11 @@ var (
 	// errExportNotSettled means writes older than the transaction time may
 	// still commit, so planning has to wait.
 	errExportNotSettled = errors.New("export waiting for in-flight writes")
+	// errExportSettleTimeout means writes older than the transaction time
+	// stayed open too long; exporting anyway could publish an incomplete
+	// snapshot, so the job fails and the client can start a new one.
+	errExportSettleTimeout = errors.New("database transactions older than the export's transactionTime were still open " +
+		"after waiting; start a new export when they have finished")
 )
 
 // execer is satisfied by *pgxpool.Pool and pgx.Tx.
@@ -158,6 +164,17 @@ func (s *Store) runExportTask(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	ctx = tenant.WithTenant(ctx, task.tenantID)
+	// Each claim counts an attempt, and a worker that dies mid-task never
+	// reaches the failure handling below; when its lease expires the task is
+	// claimed again. A claim past the limit therefore fails the job instead of
+	// running the task once more.
+	if task.attempts > exportMaxAttempts {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		cause := errors.New("the export task did not finish in any attempt; a worker stopped while running it")
+		slog.Warn("export job failed", "job_id", task.jobID, "attempts", task.attempts, "err", cause)
+		return true, s.failExportJob(rctx, task, cause)
+	}
 	switch task.kind {
 	case "plan":
 		err = s.planExport(ctx, task)
@@ -179,13 +196,17 @@ func (s *Store) runExportTask(ctx context.Context) (bool, error) {
 	if errors.Is(err, errExportNotSettled) {
 		return true, s.releaseExportTask(rctx, task, exportPollInterval, false)
 	}
+	if errors.Is(err, errExportSettleTimeout) {
+		slog.Warn("export job failed", "job_id", task.jobID, "err", err)
+		return true, s.failExportJob(rctx, task, err)
+	}
 	if ctx.Err() != nil {
 		// Shutdown, not a failure of the task: hand it back without counting.
 		return true, s.releaseExportTask(rctx, task, 0, false)
 	}
 	if task.attempts >= exportMaxAttempts {
 		slog.Warn("export job failed", "job_id", task.jobID, "attempts", task.attempts, "err", err)
-		return true, errors.Join(err, s.failExportJob(rctx, task, err))
+		return true, errors.Join(err, s.failExportJob(rctx, task, fmt.Errorf("export failed after %d attempts: %w", task.attempts, err)))
 	}
 	return true, errors.Join(err, s.releaseExportTask(rctx, task, exportBackoff(task.attempts), true))
 }
@@ -295,13 +316,14 @@ func (s *Store) failExportJob(ctx context.Context, task *exportTask, cause error
 	if ct.RowsAffected() == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `UPDATE export_jobs SET status = 'failed', error = $2, ended_at = NOW()
-		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1 AND status IN ('queued', 'running')`,
-		task.jobID, fmt.Sprintf("export failed after %d attempts: %v", task.attempts, cause)); err != nil {
-		return fmt.Errorf("record export failure: %w", err)
-	}
+	// Tasks before the job, the lock order every export path uses.
 	if _, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE job_id = $1`, task.jobID); err != nil {
 		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE export_jobs SET status = 'failed', error = $2, ended_at = NOW()
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1 AND status IN ('queued', 'running')`,
+		task.jobID, cause.Error()); err != nil {
+		return fmt.Errorf("record export failure: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE export_queue SET cleanup_after = clock_timestamp() + make_interval(secs => $2)
 		WHERE job_id = $1`, task.jobID, s.exportTuning.Retention.Seconds()); err != nil {
@@ -357,6 +379,10 @@ func (s *Store) planExport(ctx context.Context, task *exportTask) error {
 	if err := setTenantTx(ctx, tx); err != nil {
 		return err
 	}
+	// Task before job: the lock order of every export path.
+	if err := s.heartbeat(ctx, tx, task); err != nil {
+		return err
+	}
 	job, err := s.loadExportJobState(ctx, tx, task.jobID, true)
 	if err != nil {
 		return err
@@ -375,8 +401,9 @@ func (s *Store) planExport(ctx context.Context, task *exportTask) error {
 		if time.Since(job.transactionTime) < exportSettleTimeout {
 			return errExportNotSettled
 		}
-		slog.Warn("export proceeding while transactions older than its transaction time are still open",
-			"job_id", task.jobID, "waited", exportSettleTimeout)
+		// Exporting now could miss a write those transactions still commit,
+		// and the manifest would claim a complete snapshot.
+		return errExportSettleTimeout
 	}
 
 	types, err := exportResourceTypes(ctx, tx)
@@ -385,9 +412,6 @@ func (s *Store) planExport(ctx context.Context, task *exportTask) error {
 	}
 	if job.level != ExportLevelSystem {
 		types = exportCompartmentTypes(types)
-	}
-	if err := s.heartbeat(ctx, tx, task); err != nil {
-		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE export_jobs SET status = 'running', started_at = NOW()
 		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`, task.jobID); err != nil {
@@ -514,21 +538,17 @@ type exportRow struct {
 // come in fhir_id order; a crash or retry resumes after the last id of the
 // last file recorded for the type.
 func (s *Store) exportResourceType(ctx context.Context, task *exportTask) error {
-	c, err := s.tenantConn(ctx)
-	if err != nil {
-		return err
-	}
-	defer c.Release()
-
 	var status string
-	var txTime time.Time
 	var cursor string
+	var rawParams []byte
 	scope := exportScope{jobID: task.jobID, resourceType: task.resourceType}
-	err = c.QueryRow(ctx, `SELECT j.status, j.transaction_time, j.level, j.patient_set,
-		  COALESCE((SELECT max(last_id) FROM export_files f WHERE f.tenant_id = j.tenant_id
-		            AND f.job_id = j.job_id AND f.kind = 'output' AND f.resource_type = $2), '')
-		FROM export_jobs j WHERE j.tenant_id = current_setting('app.current_tenant', true) AND j.job_id = $1`,
-		task.jobID, task.resourceType).Scan(&status, &txTime, &scope.level, &scope.patientSet, &cursor)
+	err := s.withTenantConn(ctx, func(c *pgxpool.Conn) error {
+		return c.QueryRow(ctx, `SELECT j.status, j.transaction_time, j.level, j.patient_set, j.params,
+			  COALESCE((SELECT max(last_id) FROM export_files f WHERE f.tenant_id = j.tenant_id
+			            AND f.job_id = j.job_id AND f.kind = 'output' AND f.resource_type = $2), '')
+			FROM export_jobs j WHERE j.tenant_id = current_setting('app.current_tenant', true) AND j.job_id = $1`,
+			task.jobID, task.resourceType).Scan(&status, &scope.txTime, &scope.level, &scope.patientSet, &rawParams, &cursor)
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: job not found", errExportLeaseLost)
 	}
@@ -538,16 +558,29 @@ func (s *Store) exportResourceType(ctx context.Context, task *exportTask) error 
 	if status != ExportRunning {
 		return fmt.Errorf("%w: job is %s", errExportLeaseLost, status)
 	}
+	var params exportParams
+	if err := json.Unmarshal(rawParams, &params); err != nil {
+		return fmt.Errorf("read export params: %w", err)
+	}
+	scope.since = params.Since
 
 	out := &exportFileWriter{s: s, task: task}
 	defer out.abort()
 	lastBeat := time.Now()
 	for {
-		page, err := readExportPage(ctx, c, scope, cursor)
-		if err != nil {
+		// Each page borrows a connection only while it reads: file records
+		// and heartbeats take their own, and a task must never hold one
+		// connection while waiting for another (a small pool would deadlock).
+		var page []exportRow
+		var lines [][]byte
+		err := s.withTenantConn(ctx, func(c *pgxpool.Conn) error {
+			var err error
+			if page, err = readExportPage(ctx, c, scope, cursor); err != nil {
+				return err
+			}
+			lines, err = resolveExportPage(ctx, c, scope, page)
 			return err
-		}
-		lines, err := resolveExportPage(ctx, c, task.resourceType, page, txTime)
+		})
 		if err != nil {
 			return err
 		}
@@ -582,7 +615,20 @@ type exportScope struct {
 	jobID        string
 	resourceType string
 	level        string
-	patientSet   bool // the job covers the patients in export_job_patients, not all patients
+	patientSet   bool       // the job covers the patients in export_job_patients, not all patients
+	txTime       time.Time  // the job's transaction time: export the state as of it
+	since        *time.Time // _since: only resources last modified after it
+}
+
+// withTenantConn runs fn on a pooled connection scoped to the context's tenant,
+// releasing it as soon as fn returns.
+func (s *Store) withTenantConn(ctx context.Context, fn func(*pgxpool.Conn) error) error {
+	c, err := s.tenantConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Release()
+	return fn(c)
 }
 
 // readExportPage reads the next page of the task's rows after cursor, in
@@ -621,6 +667,13 @@ func readExportPage(ctx context.Context, q querier, scope exportScope, cursor st
 			args = append(args, compartment.PatientCompartment.ParamsFor(scope.resourceType))
 		}
 	}
+	if scope.since != nil {
+		// _since. A row changed after the transaction time also passes; its
+		// version as of that time is checked against _since in
+		// resolveExportPage.
+		args = append(args, *scope.since)
+		sql += fmt.Sprintf(` AND last_updated > $%d`, len(args))
+	}
 	rows, err := q.Query(ctx, sql+` ORDER BY fhir_id LIMIT $3`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read %s for export: %w", scope.resourceType, err)
@@ -643,7 +696,8 @@ func readExportPage(ctx context.Context, q querier, scope exportScope, cursor st
 // resource_history, so a resource edited during the export is still included
 // in the state the manifest's transactionTime promises. The stored JSON
 // already carries meta.versionId and meta.lastUpdated, so it is written as is.
-func resolveExportPage(ctx context.Context, q querier, resourceType string, page []exportRow, txTime time.Time) ([][]byte, error) {
+func resolveExportPage(ctx context.Context, q querier, scope exportScope, page []exportRow) ([][]byte, error) {
+	txTime := scope.txTime
 	lines := make([][]byte, len(page))
 	var late []string
 	for i, r := range page {
@@ -657,20 +711,26 @@ func resolveExportPage(ctx context.Context, q querier, resourceType string, page
 	if len(late) == 0 {
 		return lines, nil
 	}
-	rows, err := q.Query(ctx, `SELECT DISTINCT ON (fhir_id) fhir_id, operation, resource_json FROM resource_history
+	rows, err := q.Query(ctx, `SELECT DISTINCT ON (fhir_id) fhir_id, operation, resource_json, recorded_at FROM resource_history
 		WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1
 		  AND fhir_id = ANY($2) AND recorded_at <= $3
-		ORDER BY fhir_id, version_id DESC`, resourceType, late, txTime)
+		ORDER BY fhir_id, version_id DESC`, scope.resourceType, late, txTime)
 	if err != nil {
-		return nil, fmt.Errorf("read %s history for export: %w", resourceType, err)
+		return nil, fmt.Errorf("read %s history for export: %w", scope.resourceType, err)
 	}
 	defer rows.Close()
 	asOf := make(map[string][]byte, len(late))
 	for rows.Next() {
 		var id, op string
 		var raw []byte
-		if err := rows.Scan(&id, &op, &raw); err != nil {
+		var recordedAt time.Time
+		if err := rows.Scan(&id, &op, &raw, &recordedAt); err != nil {
 			return nil, err
+		}
+		// With _since, the version as of the transaction time must itself be
+		// newer than _since; an older one did not change in the window.
+		if scope.since != nil && !recordedAt.After(*scope.since) {
+			continue
 		}
 		if op != "DELETE" && len(raw) > 0 {
 			asOf[id] = raw
@@ -783,6 +843,15 @@ func (o *exportFileWriter) flush(ctx context.Context) error {
 		return err
 	}
 	o.w = nil
+	// A committed file that is not recorded (the worker lost its lease, or
+	// the job was cancelled and cleaned up meanwhile) is never in a manifest,
+	// and if the job's cleanup already ran nothing else would remove it.
+	recorded := false
+	defer func() {
+		if !recorded {
+			_ = o.s.exportStorage.Delete(context.WithoutCancel(ctx), o.key)
+		}
+	}()
 	tx, err := o.s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -791,8 +860,6 @@ func (o *exportFileWriter) flush(ctx context.Context) error {
 	if err := setTenantTx(ctx, tx); err != nil {
 		return err
 	}
-	// A file committed by a worker that lost its lease is not recorded; it
-	// is never in a manifest, and the job's cleanup removes it.
 	if err := o.s.heartbeat(ctx, tx, o.task); err != nil {
 		return err
 	}
@@ -806,7 +873,11 @@ func (o *exportFileWriter) flush(ctx context.Context) error {
 		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`, o.task.jobID, o.count); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	recorded = true
+	return nil
 }
 
 func (o *exportFileWriter) abort() {

@@ -126,20 +126,28 @@ func (h *fhirHandler) startExport(w http.ResponseWriter, r *http.Request, opts s
 	}
 	params, err := h.exportParams(r)
 	if err != nil {
+		var bodyErr exportBodyError
+		if errors.As(err, &bodyErr) {
+			// A body over the request limit is 413, like every other route.
+			writeBodyError(w, "invalid $export body: ", bodyErr.err)
+			return
+		}
 		operationOutcome(w, http.StatusBadRequest, "error", "invalid", err.Error())
 		return
 	}
 	// The IG defines "patient" for POST at the patient and group levels only;
 	// Patient/[id]/$export already names its patient.
 	allowPatient := r.Method == http.MethodPost && opts.Level != store.ExportLevelSystem && !opts.PatientInstance
-	ignored, patients, err := checkExportParams(params, preferLenient(r), allowPatient)
+	checked, err := checkExportParams(params, preferLenient(r), allowPatient)
 	if err != nil {
 		operationOutcome(w, http.StatusBadRequest, "error", "not-supported", err.Error())
 		return
 	}
-	if len(patients) > 0 {
-		opts.PatientIDs = patients
+	if len(checked.patients) > 0 {
+		opts.PatientIDs = checked.patients
 	}
+	opts.Since = checked.since
+	ignored := checked.ignored
 
 	base := h.tenantBaseURL(r.Context())
 	request := base + path
@@ -173,6 +181,11 @@ func (h *fhirHandler) startExport(w http.ResponseWriter, r *http.Request, opts s
 func (h *fhirHandler) exportParams(r *http.Request) (map[string][]string, error) {
 	params := map[string][]string{}
 	add := func(name, value string) {
+		// Record the name even when its value is empty, so an unsupported
+		// parameter such as "?unknown=" is still checked.
+		if _, ok := params[name]; !ok {
+			params[name] = nil
+		}
 		for _, v := range strings.Split(value, ",") {
 			if v = strings.TrimSpace(v); v != "" {
 				params[name] = append(params[name], v)
@@ -195,12 +208,18 @@ func (h *fhirHandler) exportParams(r *http.Request) (map[string][]string, error)
 		return params, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("invalid $export body: %v", err)
+		return nil, exportBodyError{err}
 	}
 	if body["resourceType"] != "Parameters" {
 		return nil, errors.New("a POST $export body must be a Parameters resource")
 	}
-	raw, _ := body["parameter"].([]any)
+	var raw []any
+	if p, present := body["parameter"]; present {
+		var ok bool
+		if raw, ok = p.([]any); !ok {
+			return nil, errors.New("Parameters.parameter must be an array")
+		}
+	}
 	for _, p := range raw {
 		pm, ok := p.(map[string]any)
 		if !ok {
@@ -229,11 +248,29 @@ func (h *fhirHandler) exportParams(r *http.Request) (map[string][]string, error)
 	return params, nil
 }
 
-// checkExportParams validates the kick-off parameters and returns the patient
-// ids of a "patient" parameter (when allowPatient). An unsupported parameter
-// or value is an error unless the client asked for lenient handling, in which
-// case it is ignored and returned so the job can report it.
-func checkExportParams(params map[string][]string, lenient, allowPatient bool) (ignored, patients []string, err error) {
+// exportBodyError is a failure to read a POST $export body, as opposed to a
+// body that was read but is not a valid Parameters resource.
+type exportBodyError struct{ err error }
+
+func (e exportBodyError) Error() string { return "invalid $export body: " + e.err.Error() }
+func (e exportBodyError) Unwrap() error { return e.err }
+
+// checkedExportParams is the outcome of checkExportParams.
+type checkedExportParams struct {
+	ignored  []string   // skipped under lenient handling, reported in the error file
+	patients []string   // ids of the "patient" parameter
+	since    *time.Time // _since, when given
+}
+
+// checkExportParams validates the kick-off parameters. An unsupported
+// parameter or value is an error unless the client asked for lenient handling,
+// in which case it is ignored and returned so the job can report it. The
+// "patient" parameter is accepted only when allowPatient.
+func checkExportParams(params map[string][]string, lenient, allowPatient bool) (checkedExportParams, error) {
+	var (
+		ignored, patients []string
+		since             *time.Time
+	)
 	names := make([]string, 0, len(params))
 	for name := range params {
 		names = append(names, name)
@@ -247,17 +284,29 @@ func checkExportParams(params map[string][]string, lenient, allowPatient bool) (
 				v = strings.ReplaceAll(v, " ", "+")
 				if !slices.Contains(exportOutputFormats, v) {
 					if !lenient {
-						return nil, nil, fmt.Errorf("_outputFormat %q is not supported; use application/fhir+ndjson", v)
+						return checkedExportParams{}, fmt.Errorf("_outputFormat %q is not supported; use application/fhir+ndjson", v)
 					}
 					ignored = append(ignored, "_outputFormat="+v)
 				}
 			}
 		case "_format":
 			// The kick-off response format; the 202 is always FHIR JSON.
+		case "_since":
+			// A FHIR instant: date, time, and timezone.
+			if len(params[name]) != 1 {
+				return checkedExportParams{}, errors.New("_since takes exactly one instant, such as 2026-12-01T00:00:00Z")
+			}
+			// An unencoded "+" in a timezone offset decodes to a space.
+			v := strings.ReplaceAll(params[name][0], " ", "+")
+			t, err := time.Parse(time.RFC3339Nano, v)
+			if err != nil {
+				return checkedExportParams{}, fmt.Errorf("_since %q is not an instant (YYYY-MM-DDThh:mm:ss[.sss]Z or ±hh:mm)", v)
+			}
+			since = &t
 		case "patient":
 			if !allowPatient {
 				if !lenient {
-					return nil, nil, errors.New("the patient parameter is only supported in a POST to Patient/$export or Group/[id]/$export")
+					return checkedExportParams{}, errors.New("the patient parameter is only supported in a POST to Patient/$export or Group/[id]/$export")
 				}
 				ignored = append(ignored, name)
 				continue
@@ -265,18 +314,18 @@ func checkExportParams(params map[string][]string, lenient, allowPatient bool) (
 			for _, v := range params[name] {
 				id, ok := strings.CutPrefix(v, "Patient/")
 				if !ok || id == "" || strings.Contains(id, "/") {
-					return nil, nil, fmt.Errorf("patient %q must be a reference to a Patient (Patient/[id])", v)
+					return checkedExportParams{}, fmt.Errorf("patient %q must be a reference to a Patient (Patient/[id])", v)
 				}
 				patients = append(patients, id)
 			}
 		default:
 			if !lenient {
-				return nil, nil, fmt.Errorf("$export parameter %s is not supported", name)
+				return checkedExportParams{}, fmt.Errorf("$export parameter %s is not supported", name)
 			}
 			ignored = append(ignored, name)
 		}
 	}
-	return ignored, patients, nil
+	return checkedExportParams{ignored: ignored, patients: patients, since: since}, nil
 }
 
 // preferLenient reports whether the request carries Prefer: handling=lenient.

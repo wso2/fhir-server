@@ -98,9 +98,49 @@ func TestLocal_DeleteJobRemovesOnlyThatJob(t *testing.T) {
 
 func TestLocal_RejectsEscapingKeys(t *testing.T) {
 	l, _ := NewLocal(t.TempDir())
-	for _, k := range []string{"../x", "/etc/passwd", "a/../../b", `a\b`, ""} {
+	for _, k := range []string{"../x", "/etc/passwd", "a/../../b", `a\b`, "", "a//b", "a/./b"} {
 		if _, err := l.Create(context.Background(), k); err == nil {
 			t.Errorf("Create(%q) succeeded, want error", k)
 		}
+	}
+}
+
+// tenant.Valid accepts ids with consecutive dots; their keys must work.
+func TestLocal_TenantWithDots(t *testing.T) {
+	ctx := context.Background()
+	l, _ := NewLocal(t.TempDir())
+	key := Key("clinic..east", "job1", "f1")
+	w, err := l.Create(ctx, key)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := w.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := l.Open(ctx, key); err != nil {
+		t.Errorf("Open: %v", err)
+	} else {
+		f.Close()
+	}
+	if err := l.DeleteJob(ctx, "clinic..east", "job1"); err != nil {
+		t.Errorf("DeleteJob: %v", err)
+	}
+}
+
+func TestLocal_DeleteRemovesFileAndEmptyDir(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	l, _ := NewLocal(dir)
+	key := Key("default", "job1", "f1")
+	w, _ := l.Create(ctx, key)
+	w.Commit()
+	if err := l.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "default", "job1")); !os.IsNotExist(err) {
+		t.Errorf("job directory left behind: %v", err)
+	}
+	if err := l.Delete(ctx, key); err != nil {
+		t.Errorf("deleting a missing file: %v", err)
 	}
 }

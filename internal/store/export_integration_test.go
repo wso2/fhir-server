@@ -26,8 +26,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/wso2/fhir-server/internal/exportstore"
@@ -332,7 +334,9 @@ func TestExportFailsAfterMaxAttempts(t *testing.T) {
 		t.Fatalf("job = %+v, want failed with an error", job)
 	}
 	var tasks int
-	s.pool.QueryRow(ctx, `SELECT count(*) FROM export_tasks`).Scan(&tasks)
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM export_tasks`).Scan(&tasks); err != nil {
+		t.Fatal(err)
+	}
 	if tasks != 0 {
 		t.Errorf("%d tasks left after failure", tasks)
 	}
@@ -517,7 +521,9 @@ func TestExportCancelAndCleanup(t *testing.T) {
 		t.Errorf("job directory still there: %v", err)
 	}
 	var left int
-	admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM export_files) + (SELECT count(*) FROM export_queue)`).Scan(&left)
+	if err := admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM export_files) + (SELECT count(*) FROM export_queue)`).Scan(&left); err != nil {
+		t.Fatal(err)
+	}
 	if left != 0 {
 		t.Errorf("%d export rows left after cleanup", left)
 	}
@@ -544,5 +550,139 @@ func TestExportExpiry(t *testing.T) {
 	}
 	if done, err := s.cleanupExportJob(ctx); !done || err != nil {
 		t.Fatalf("cleanup: done=%v err=%v", done, err)
+	}
+}
+
+// _since exports only resources last modified after it. A resource changed
+// after the transaction time is judged by its version as of that time.
+func TestExportSince(t *testing.T) {
+	st, _ := localExportStorage(t)
+	s, admin := exportTestStore(t, st, ExportTuning{})
+	ctx := context.Background()
+	for _, id := range []string{"old", "new", "changed-later"} {
+		mustCreate(t, s, ctx, "Patient", id, nil)
+	}
+	// "old" and "changed-later" were last written well before the cutoff.
+	if _, err := admin.Exec(ctx, `UPDATE resources SET last_updated = last_updated - interval '1 day'
+		WHERE fhir_id IN ('old', 'changed-later');
+		UPDATE resource_history SET recorded_at = recorded_at - interval '1 day'
+		WHERE fhir_id IN ('old', 'changed-later')`); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Now().Add(-time.Hour)
+	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u", Since: &since})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Changed after the transaction time: its version as of then is older
+	// than _since, so it stays out.
+	if _, err := s.Update(ctx, "Patient", "changed-later", map[string]any{"resourceType": "Patient", "id": "changed-later", "gender": "other"}, -1); err != nil {
+		t.Fatal(err)
+	}
+	drainExport(t, s)
+	job, _ = s.GetExport(ctx, job.ID, "")
+	if got := ids(exportedLines(t, s, ctx, job)["Patient"]); !equal(got, []string{"new"}) {
+		t.Errorf("Patient ids = %v, want [new]", got)
+	}
+}
+
+// A worker that dies during every attempt never reaches the failure path; the
+// claim after the last attempt fails the job instead of running it again.
+func TestExportFailsWhenEveryAttemptDies(t *testing.T) {
+	st, _ := localExportStorage(t)
+	s, admin := exportTestStore(t, st, ExportTuning{})
+	ctx := context.Background()
+	mustCreate(t, s, ctx, "Patient", "a", nil)
+	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.runExportTask(ctx); err != nil { // plan
+		t.Fatal(err)
+	}
+	for i := 0; i < exportMaxAttempts; i++ {
+		if task, err := s.claimExportTask(ctx); err != nil || task == nil {
+			t.Fatalf("claim %d: task=%v err=%v", i+1, task, err)
+		}
+		// The worker "dies": its lease simply runs out.
+		if _, err := admin.Exec(ctx, `UPDATE export_tasks SET lease_until = clock_timestamp() - interval '1 second'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.runExportTask(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = s.GetExport(ctx, job.ID, "")
+	if job.Status != ExportFailed || !strings.Contains(job.Error, "did not finish") {
+		t.Errorf("job = %+v, want failed after %d attempts", job, exportMaxAttempts)
+	}
+}
+
+// If transactions older than the kick-off stay open past the wait, the job
+// fails rather than publishing a snapshot that may miss their writes.
+func TestExportSettleTimeoutFailsJob(t *testing.T) {
+	st, _ := localExportStorage(t)
+	s, admin := exportTestStore(t, st, ExportTuning{})
+	ctx := context.Background()
+	open, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Rollback(ctx)
+	if _, err := open.Exec(ctx, `SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pretend the wait has already lasted past the timeout.
+	if _, err := admin.Exec(ctx, `UPDATE export_jobs SET transaction_time = transaction_time - interval '10 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.runExportTask(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = s.GetExport(ctx, job.ID, "")
+	if job.Status != ExportFailed || !strings.Contains(job.Error, "still open") {
+		t.Errorf("job = %+v, want failed for open transactions", job)
+	}
+}
+
+// The stored transaction time has the manifest's millisecond precision, and a
+// job that is not complete is read without its file list.
+func TestExportTransactionTimePrecisionAndProgressRead(t *testing.T) {
+	st, _ := localExportStorage(t)
+	s, admin := exportTestStore(t, st, ExportTuning{})
+	ctx := context.Background()
+	mustCreate(t, s, ctx, "Patient", "a", nil)
+	mustCreate(t, s, ctx, "Organization", "o", nil)
+	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ns := job.TransactionTime.Nanosecond(); ns%int(time.Millisecond) != 0 {
+		t.Errorf("transaction time %v has sub-millisecond precision", job.TransactionTime)
+	}
+	for i := 0; i < 2; i++ { // plan, then one of the two types
+		if _, err := s.runExportTask(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var recorded int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM export_files`).Scan(&recorded); err != nil {
+		t.Fatal(err)
+	}
+	running, err := s.GetExport(ctx, job.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if running.Status != ExportRunning || recorded != 1 || len(running.Files) != 0 {
+		t.Errorf("running job: status %s, %d files recorded, %d read; want running, 1, 0",
+			running.Status, recorded, len(running.Files))
+	}
+	drainExport(t, s)
+	if done, _ := s.GetExport(ctx, job.ID, ""); done.Status != ExportCompleted || len(done.Files) != 2 {
+		t.Errorf("completed job: status %s with %d files, want completed with 2", done.Status, len(done.Files))
 	}
 }

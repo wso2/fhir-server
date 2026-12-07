@@ -72,11 +72,14 @@ type ExportOptions struct {
 	// binding is off). GetExport, CancelExport, and OpenExportFile only find
 	// the job for the same client ID.
 	ClientID string
+	// Since (_since) limits the export to resources last modified after it.
+	Since *time.Time
 }
 
 // exportParams is the persisted form of the request options.
 type exportParams struct {
-	Ignored []string `json:"ignored,omitempty"`
+	Ignored []string   `json:"ignored,omitempty"`
+	Since   *time.Time `json:"since,omitempty"`
 }
 
 // ExportJob is the saved state of one export.
@@ -126,7 +129,7 @@ func (s *Store) StartExport(ctx context.Context, opts ExportOptions) (ExportJob,
 	if opts.Level == "" {
 		opts.Level = ExportLevelSystem
 	}
-	params, err := json.Marshal(exportParams{Ignored: opts.Ignored})
+	params, err := json.Marshal(exportParams{Ignored: opts.Ignored, Since: opts.Since})
 	if err != nil {
 		return ExportJob{}, err
 	}
@@ -144,14 +147,16 @@ func (s *Store) StartExport(ctx context.Context, opts ExportOptions) (ExportJob,
 	}
 	jobID := uuid.NewString()
 	// The transaction time comes from this server's clock, the clock that
-	// stamps last_updated on every write; the database's clock may differ.
+	// stamps last_updated on every write; the database's clock may differ. It
+	// is kept at millisecond precision, the precision the manifest reports, so
+	// the worker's cutoff and the advertised transactionTime are one instant.
 	job, err := scanExportJob(tx.QueryRow(ctx, `INSERT INTO export_jobs
 		(tenant_id, job_id, level, group_id, patient_set, status, client_id, request_url, params,
 		 transaction_time, db_kickoff_time)
 		VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, $8, $9, clock_timestamp())
 		RETURNING `+exportJobColumns,
 		tenant.From(ctx), jobID, opts.Level, opts.GroupID, patientSet, opts.ClientID, opts.RequestURL, params,
-		time.Now().UTC()))
+		time.Now().UTC().Truncate(time.Millisecond)))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.ConstraintName == "idx_export_active_client" {
@@ -198,6 +203,11 @@ func (s *Store) GetExport(ctx context.Context, id, clientID string) (ExportJob, 
 	if err != nil {
 		return ExportJob{}, fmt.Errorf("read export job: %w", err)
 	}
+	// Only a completed job's manifest lists files; progress polls skip the
+	// query.
+	if job.Status != ExportCompleted {
+		return job, nil
+	}
 	rows, err := c.Query(ctx, `SELECT file_id, kind, resource_type, storage_key, resource_count, byte_size
 		FROM export_files WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1
 		ORDER BY kind DESC, resource_type, created_at, file_id`, id)
@@ -230,6 +240,22 @@ func (s *Store) CancelExport(ctx context.Context, id, clientID string) error {
 	if err := setTenantTx(ctx, tx); err != nil {
 		return err
 	}
+	// Lock order is tasks, then job, as in every worker path; the opposite
+	// order would deadlock against a worker recording a file. export_tasks has
+	// no row-level security, so check the job is this tenant's and client's
+	// (a plain read, no lock) before touching its tasks.
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM export_jobs
+		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1 AND client_id = $2
+		  AND status <> 'cancelled')`, id, clientID).Scan(&exists); err != nil {
+		return fmt.Errorf("read export job: %w", err)
+	}
+	if !exists {
+		return NotFoundError{ResourceType: "export job", ResourceID: id}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE job_id = $1`, id); err != nil {
+		return fmt.Errorf("drop export tasks: %w", err)
+	}
 	ct, err := tx.Exec(ctx, `UPDATE export_jobs SET status = 'cancelled', ended_at = COALESCE(ended_at, NOW())
 		WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1 AND client_id = $2
 		  AND status <> 'cancelled'`, id, clientID)
@@ -237,10 +263,8 @@ func (s *Store) CancelExport(ctx context.Context, id, clientID string) error {
 		return fmt.Errorf("cancel export job: %w", err)
 	}
 	if ct.RowsAffected() == 0 {
+		// Cancelled concurrently; the rollback restores nothing it changed.
 		return NotFoundError{ResourceType: "export job", ResourceID: id}
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM export_tasks WHERE job_id = $1`, id); err != nil {
-		return fmt.Errorf("drop export tasks: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE export_queue SET cleanup_after = clock_timestamp() + make_interval(secs => $2)
 		WHERE job_id = $1`, id, exportLeaseDuration.Seconds()); err != nil {

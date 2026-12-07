@@ -39,6 +39,8 @@ type Storage interface {
 	Create(ctx context.Context, key string) (Writer, error)
 	// Open returns the committed file at key for reading.
 	Open(ctx context.Context, key string) (File, error)
+	// Delete removes the committed file at key; a missing file is not an error.
+	Delete(ctx context.Context, key string) error
 	// DeleteJob removes every file of one job, committed or not.
 	DeleteJob(ctx context.Context, tenantID, jobID string) error
 }
@@ -85,9 +87,16 @@ func NewLocal(dir string) (*Local, error) {
 }
 
 // path maps a key to a file under Dir, rejecting keys that would escape it.
+// Components are checked whole, so a tenant id such as "clinic..east" (which
+// tenant.Valid accepts) is fine while "..", "." and empty components are not.
 func (l *Local) path(key string) (string, error) {
-	if key == "" || strings.Contains(key, "..") || strings.HasPrefix(key, "/") || strings.Contains(key, `\`) {
+	if key == "" || strings.HasPrefix(key, "/") || strings.Contains(key, `\`) {
 		return "", fmt.Errorf("invalid export key %q", key)
+	}
+	for _, part := range strings.Split(key, "/") {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("invalid export key %q", key)
+		}
 	}
 	return filepath.Join(l.Dir, filepath.FromSlash(key)), nil
 }
@@ -125,6 +134,20 @@ func (l *Local) Open(_ context.Context, key string) (File, error) {
 		return nil, err
 	}
 	return &localFile{File: f, info: info}, nil
+}
+
+func (l *Local) Delete(_ context.Context, key string) error {
+	p, err := l.path(key)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// The job directory may have been recreated just for this file; drop it
+	// when it is empty again.
+	_ = os.Remove(filepath.Dir(p))
+	return nil
 }
 
 func (l *Local) DeleteJob(_ context.Context, tenantID, jobID string) error {

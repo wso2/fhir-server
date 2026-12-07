@@ -120,7 +120,7 @@ func TestExportKickoff_UnsupportedParams(t *testing.T) {
 		return store.ExportJob{ID: exportJobID}, nil
 	}}
 	h := exportRouter(ms)
-	for _, path := range []string{"/fhir/r4/$export?_since=2024-01-01T00:00:00Z", "/fhir/r4/$export?_outputFormat=text/csv"} {
+	for _, path := range []string{"/fhir/r4/$export?_until=2024-01-01T00:00:00Z", "/fhir/r4/$export?_outputFormat=text/csv"} {
 		w := do(t, h, http.MethodGet, path, nil)
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("GET %s: status = %d, want 400", path, w.Code)
@@ -130,12 +130,12 @@ func TestExportKickoff_UnsupportedParams(t *testing.T) {
 		}
 	}
 
-	w := doWithHeaders(t, h, http.MethodGet, "/fhir/r4/$export?_type=Patient&_since=2024-01-01T00:00:00Z", nil,
+	w := doWithHeaders(t, h, http.MethodGet, "/fhir/r4/$export?_type=Patient&_until=2024-01-01T00:00:00Z", nil,
 		map[string]string{"Prefer": "respond-async, handling=lenient"})
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("lenient: status = %d, want 202: %s", w.Code, w.Body.String())
 	}
-	if want := []string{"_since", "_type"}; !reflect.DeepEqual(got.Ignored, want) {
+	if want := []string{"_type", "_until"}; !reflect.DeepEqual(got.Ignored, want) {
 		t.Errorf("Ignored = %v, want %v", got.Ignored, want)
 	}
 }
@@ -368,8 +368,87 @@ func TestExport_CapabilityStatement(t *testing.T) {
 				hasOp = true
 			}
 		}
-		if enabled != (len(instantiates) == 1 && hasOp) {
-			t.Errorf("enabled=%v: instantiates = %v, export operation = %v", enabled, instantiates, hasOp)
+		// Each field on its own: with export disabled, neither may remain.
+		wantInstantiates := 0
+		if enabled {
+			wantInstantiates = 1
+		}
+		if len(instantiates) != wantInstantiates {
+			t.Errorf("enabled=%v: instantiates = %v, want %d entries", enabled, instantiates, wantInstantiates)
+		}
+		if hasOp != enabled {
+			t.Errorf("enabled=%v: export operation present = %v", enabled, hasOp)
+		}
+	}
+}
+
+// Parameter edge cases: an unsupported parameter with an empty value is still
+// rejected, a Parameters body must carry an array, and an oversized body is
+// 413 as on every other route.
+func TestExportKickoff_ParameterEdgeCases(t *testing.T) {
+	ms := &mockStore{startExportFn: func(context.Context, store.ExportOptions) (store.ExportJob, error) {
+		return store.ExportJob{ID: exportJobID}, nil
+	}}
+	h := exportRouter(ms)
+	if w := do(t, h, http.MethodGet, "/fhir/r4/$export?unknown=", nil); w.Code != http.StatusBadRequest {
+		t.Errorf("GET ?unknown=: status = %d, want 400", w.Code)
+	}
+	w := do(t, h, http.MethodPost, "/fhir/r4/$export", map[string]any{
+		"resourceType": "Parameters",
+		"parameter":    map[string]any{"name": "_type", "valueString": "Patient"},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("non-array parameter: status = %d, want 400", w.Code)
+	}
+
+	small := newRouter(ms, handler.Options{ExportEnabled: true, MaxRequestBodyBytes: 64})
+	w = do(t, small, http.MethodPost, "/fhir/r4/$export", map[string]any{
+		"resourceType": "Parameters",
+		"parameter": []any{map[string]any{"name": "_outputFormat",
+			"valueString": strings.Repeat("x", 200)}},
+	})
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized body: status = %d, want 413", w.Code)
+	}
+}
+
+func TestExportKickoff_Since(t *testing.T) {
+	var got store.ExportOptions
+	ms := &mockStore{startExportFn: func(_ context.Context, o store.ExportOptions) (store.ExportJob, error) {
+		got = o
+		return store.ExportJob{ID: exportJobID}, nil
+	}}
+	h := exportRouter(ms)
+	want := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, path := range []string{
+		"/fhir/r4/$export?_since=2026-12-01T00:00:00Z",
+		"/fhir/r4/$export?_since=2026-12-01T05:30:00%2B05:30",
+		"/fhir/r4/$export?_since=2026-12-01T05:30:00+05:30", // unencoded "+"
+		"/fhir/r4/Patient/$export?_since=2026-12-01T00:00:00.000Z",
+	} {
+		got = store.ExportOptions{}
+		w := do(t, h, http.MethodGet, path, nil)
+		if w.Code != http.StatusAccepted || got.Since == nil || !got.Since.Equal(want) {
+			t.Errorf("GET %s: status = %d, Since = %v; want 202 and %v", path, w.Code, got.Since, want)
+		}
+	}
+	got = store.ExportOptions{}
+	w := do(t, h, http.MethodPost, "/fhir/r4/$export", map[string]any{
+		"resourceType": "Parameters",
+		"parameter":    []any{map[string]any{"name": "_since", "valueInstant": "2026-12-01T00:00:00Z"}},
+	})
+	if w.Code != http.StatusAccepted || got.Since == nil || !got.Since.Equal(want) {
+		t.Errorf("POST _since: status = %d, Since = %v", w.Code, got.Since)
+	}
+	for _, path := range []string{
+		"/fhir/r4/$export?_since=2026-12-01",          // a date, not an instant
+		"/fhir/r4/$export?_since=2026-12-01T00:00:00", // no timezone
+		"/fhir/r4/$export?_since=yesterday",
+		"/fhir/r4/$export?_since=",
+		"/fhir/r4/$export?_since=2026-12-01T00:00:00Z&_since=2026-12-02T00:00:00Z",
+	} {
+		if w := do(t, h, http.MethodGet, path, nil); w.Code != http.StatusBadRequest {
+			t.Errorf("GET %s: status = %d, want 400", path, w.Code)
 		}
 	}
 }

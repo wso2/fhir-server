@@ -69,7 +69,8 @@ the same parameters in a FHIR `Parameters` body.
 | --- | --- |
 | `_outputFormat` | `application/fhir+ndjson` (default), `application/ndjson`, or `ndjson` |
 | `patient` | `POST` to `Patient/$export` or `Group/{id}/$export` only, as `valueReference` `Patient/{id}` (repeatable). Restricts the export to those patients. An unknown patient, or one not in the group, returns `400`. |
-| `_since`, `_type`, `_until`, `_elements`, `_typeFilter`, `includeAssociatedData`, `organizeOutputBy`, `allowPartialManifests` | Not supported yet |
+| `_since` | An instant (`2026-12-01T00:00:00Z`; a timezone is required). Only resources last modified after it are exported. Deleted resources are not reported. |
+| `_type`, `_until`, `_elements`, `_typeFilter`, `includeAssociatedData`, `organizeOutputBy`, `allowPartialManifests` | Not supported yet |
 
 An unsupported parameter or value returns `400` with an OperationOutcome. With
 `Prefer: handling=lenient` the server ignores it instead and reports each ignored parameter as a
@@ -126,9 +127,12 @@ limit applies per client rather than per tenant.
 - **Files.** Each line is one resource, including `meta.versionId` and `meta.lastUpdated`. A type
   with more than `export.maxFileResources` resources (default 100,000) is split across several
   files. `count` is the number of resources in each file.
-- **`transactionTime`.** Use it as `_since` for an incremental export once `_since` is supported.
+- **`transactionTime`.** Pass it as `_since` on the next export to get only what changed since.
   Before exporting, the server waits until no transaction that started before this time is still
-  open, so a write that was in flight at that moment cannot be missed.
+  open, so a write that was in flight at that moment cannot be missed; if one stays open for five
+  minutes, the job fails and can be started again. With `_since`, a resource changed after
+  `transactionTime` is included only if its version as of `transactionTime` is itself newer than
+  `_since`.
 
 ### Download a file
 

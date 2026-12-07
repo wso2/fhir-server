@@ -171,3 +171,20 @@ func TestExportLevelKickoffErrors(t *testing.T) {
 		t.Errorf("valid kick-off after failures: %v", err)
 	}
 }
+
+// A requested patient must exist even when a Group names it.
+func TestExportGroupRequestedPatientMustExist(t *testing.T) {
+	st, _ := localExportStorage(t)
+	s, _ := exportTestStore(t, st, ExportTuning{})
+	ctx := context.Background()
+	seedCompartmentData(t, s, ctx)
+	mustCreate(t, s, ctx, "Group", "g2", map[string]any{
+		"type": "person", "actual": true,
+		"member": []any{map[string]any{"entity": map[string]any{"reference": "Patient/ghost"}}},
+	})
+	_, err := s.StartExport(ctx, ExportOptions{Level: ExportLevelGroup, GroupID: "g2", PatientIDs: []string{"ghost"}, RequestURL: "u"})
+	var invalid *InvalidParamError
+	if !errors.As(err, &invalid) {
+		t.Errorf("err = %v, want InvalidParamError", err)
+	}
+}

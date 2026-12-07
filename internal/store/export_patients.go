@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -71,6 +72,14 @@ func exportPatients(ctx context.Context, tx pgx.Tx, opts ExportOptions) (patient
 			if !isMember[id] {
 				return nil, false, &InvalidParamError{Msg: fmt.Sprintf("Patient/%s is not a member of Group/%s", id, opts.GroupID)}
 			}
+		}
+		// A Group can name a Patient that no longer exists; a requested one must.
+		missing, err := missingPatients(ctx, tx, requested)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(missing) > 0 {
+			return nil, false, &InvalidParamError{Msg: fmt.Sprintf("patient Patient/%s not found", missing[0])}
 		}
 		return requested, true, nil
 	}
@@ -160,9 +169,18 @@ func periodCovers(p *struct {
 			return false
 		}
 	}
-	if p.End != "" {
-		if _, high, err := expandDateStringForSearch(p.End); err == nil && high.Before(now) {
-			return false
+	if end := strings.TrimSpace(p.End); end != "" {
+		if _, high, err := expandDateStringForSearch(end); err == nil {
+			// A date without a time (YYYY, YYYY-MM, YYYY-MM-DD) runs to the next
+			// date boundary: its band ends at hh:59:59, which would cut off the
+			// final second. A full timestamp ends at that instant.
+			if len(end) <= len("2006-01-02") {
+				if !now.Before(high.Add(time.Second)) {
+					return false
+				}
+			} else if high.Before(now) {
+				return false
+			}
 		}
 	}
 	return true
