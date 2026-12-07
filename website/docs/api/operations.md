@@ -121,9 +121,9 @@ limit applies per client rather than per tenant.
   - `Group` and `List` resources are left out, since they can name other patients. So are resources
     outside the compartment that the data refers to (`Organization`, `Practitioner`, `Medication`, …),
     which the IG makes optional.
-  - Compartment membership comes from each resource's current references. A resource that was
-    deleted after `transactionTime`, or that pointed to a patient only in an earlier version, is not
-    included.
+  - Compartment membership is decided as of `transactionTime`, like the content. A resource that
+    referenced a covered patient then is exported, in that version, even if it was later
+    re-pointed to someone else or deleted; one that only gained such a reference afterwards is not.
 - **Files.** Each line is one resource, including `meta.versionId` and `meta.lastUpdated`. A type
   with more than `export.maxFileResources` resources (default 100,000) is split across several
   files. `count` is the number of resources in each file.

@@ -428,10 +428,15 @@ manifest. Off by default (`EXPORT_ENABLED`).
   members (not `inactive`, `period` covering now), the POST `patient` list, or the one patient of
   the instance form, stored in tenant-protected `export_job_patients`; `Patient/$export` without
   `patient` covers every patient. Each task exports one Patient-compartment type: Patient rows by
-  id, and other rows that reference a covered patient through the type's compartment parameters in
-  `sp_reference`. A patient set is driven from the reference index's target side, so a small group
-  never scans a whole type. `Group` and `List` are left out (they can name other patients), as are
-  referenced resources outside the compartment.
+  id, and other rows whose version as of `transaction_time` references a covered patient through
+  the type's compartment parameters. For a row unchanged since then, `sp_reference` indexes exactly
+  that version, so the index decides; a patient set is driven from the index's target side, so a
+  small group never scans a whole type. A row changed after it (deleted included) may be indexed
+  differently or not at all, so those rows (few: only what was written during the export) are read
+  regardless, and membership is decided from their `resource_history` version as of
+  `transaction_time`, with references extracted by the indexer itself (`Extractor.References`).
+  `Group` and `List` are left out (they can name other patients), as are referenced resources
+  outside the compartment.
 
 - **Tables.** `export_jobs` (status, `transaction_time`, counts) and `export_files` (one row per
   finished file, with the task's resume cursor) are tenant-protected. `export_queue` (per-job

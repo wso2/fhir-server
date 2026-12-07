@@ -391,9 +391,12 @@ func (s *Store) planExport(ctx context.Context, task *exportTask) error {
 		return s.dropTask(ctx, tx, task)
 	}
 
+	// Only client sessions can write FHIR data. Autovacuum and autoanalyze
+	// workers also show a transaction start, and a long autoanalyze after a
+	// bulk load would otherwise delay the export or fail it at the timeout.
 	var settled bool
 	if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity
-		WHERE datname = current_database() AND pid <> pg_backend_pid()
+		WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
 		  AND xact_start IS NOT NULL AND xact_start < $1)`, job.dbKickoffTime).Scan(&settled); err != nil {
 		return fmt.Errorf("check in-flight writes: %w", err)
 	}
@@ -563,6 +566,9 @@ func (s *Store) exportResourceType(ctx context.Context, task *exportTask) error 
 		return fmt.Errorf("read export params: %w", err)
 	}
 	scope.since = params.Since
+	if scope.level != ExportLevelSystem && scope.resourceType != "Patient" {
+		scope.isMember = s.compartmentMembership(scope)
+	}
 
 	out := &exportFileWriter{s: s, task: task}
 	defer out.abort()
@@ -618,6 +624,10 @@ type exportScope struct {
 	patientSet   bool       // the job covers the patients in export_job_patients, not all patients
 	txTime       time.Time  // the job's transaction time: export the state as of it
 	since        *time.Time // _since: only resources last modified after it
+	// isMember decides compartment membership of a version the reference
+	// index does not describe; nil when every selected row belongs (system
+	// level, or the Patient type).
+	isMember func(ctx context.Context, q querier, raw []byte) (bool, error)
 }
 
 // withTenantConn runs fn on a pooled connection scoped to the context's tenant,
@@ -635,46 +645,69 @@ func (s *Store) withTenantConn(ctx context.Context, fn func(*pgxpool.Conn) error
 // fhir_id order.
 //
 // For a patient- or group-level job, a Patient row is exported when it is one
-// of the job's patients (or any patient), and any other row when it references
-// one of them through the type's Patient-compartment parameters, as recorded
-// in sp_reference for its current version. For a patient set, the candidates
-// come from the reference index's target side, so a small group does not scan
-// the whole type.
+// of the job's patients (or any patient). Any other row belongs to the export
+// when its version as of the transaction time references one of them through
+// the type's Patient-compartment parameters:
+//   - A row unchanged since the transaction time is checked against
+//     sp_reference, which indexes exactly that version. For a patient set the
+//     candidates come from the index's target side, so a small group does not
+//     scan the whole type.
+//   - A row changed after it (deleted included) may have different references
+//     now, or none indexed at all, so it is read regardless and
+//     resolveExportPage decides from its version as of the transaction time.
+//
+// Both kinds are merged in fhir_id order, so the resume cursor still holds.
 func readExportPage(ctx context.Context, q querier, scope exportScope, cursor string) ([]exportRow, error) {
-	sql := `SELECT fhir_id, last_updated, is_deleted, resource_json FROM resources
-		WHERE tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 AND fhir_id > $2`
 	args := []any{scope.resourceType, cursor, exportPageSize}
-	if scope.level != ExportLevelSystem {
-		switch {
-		case scope.resourceType == "Patient" && scope.patientSet:
-			sql += ` AND fhir_id IN (SELECT patient_id FROM export_job_patients
-				WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $4)`
-			args = append(args, scope.jobID)
-		case scope.resourceType == "Patient":
-			// Every patient.
-		case scope.patientSet:
-			sql += ` AND fhir_id IN (SELECT s.resource_id FROM sp_reference s
-				JOIN export_job_patients p ON p.tenant_id = s.tenant_id AND p.patient_id = s.target_id
-				WHERE s.tenant_id = current_setting('app.current_tenant', true) AND p.job_id = $4
-				  AND s.target_type = 'Patient' AND s.resource_type = $1 AND s.param_name = ANY($5)
-				  AND s.resource_id > $2)`
-			args = append(args, scope.jobID, compartment.PatientCompartment.ParamsFor(scope.resourceType))
-		default:
-			sql += ` AND EXISTS (SELECT 1 FROM sp_reference s
-				WHERE s.tenant_id = resources.tenant_id AND s.resource_id = resources.fhir_id
-				  AND s.resource_type = resources.resource_type AND s.param_name = ANY($4)
-				  AND s.target_type = 'Patient')`
-			args = append(args, compartment.PatientCompartment.ParamsFor(scope.resourceType))
-		}
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
 	}
+	const cols = `fhir_id, last_updated, is_deleted, resource_json`
+	where := `tenant_id = current_setting('app.current_tenant', true) AND resource_type = $1 AND fhir_id > $2`
 	if scope.since != nil {
 		// _since. A row changed after the transaction time also passes; its
 		// version as of that time is checked against _since in
 		// resolveExportPage.
-		args = append(args, *scope.since)
-		sql += fmt.Sprintf(` AND last_updated > $%d`, len(args))
+		where += ` AND last_updated > ` + arg(*scope.since)
 	}
-	rows, err := q.Query(ctx, sql+` ORDER BY fhir_id LIMIT $3`, args...)
+
+	var sql string
+	switch {
+	case scope.level == ExportLevelSystem, scope.resourceType == "Patient" && !scope.patientSet:
+		sql = `SELECT ` + cols + ` FROM resources WHERE ` + where + ` ORDER BY fhir_id LIMIT $3`
+	case scope.resourceType == "Patient":
+		// A patient's id does not change, so the set decides membership at
+		// any time.
+		sql = `SELECT ` + cols + ` FROM resources WHERE ` + where + `
+			AND fhir_id IN (SELECT patient_id FROM export_job_patients
+				WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = ` + arg(scope.jobID) + `)
+			ORDER BY fhir_id LIMIT $3`
+	default:
+		params := arg(compartment.PatientCompartment.ParamsFor(scope.resourceType))
+		var member string
+		if scope.patientSet {
+			member = `fhir_id IN (SELECT s.resource_id FROM sp_reference s
+				JOIN export_job_patients p ON p.tenant_id = s.tenant_id AND p.patient_id = s.target_id
+				WHERE s.tenant_id = current_setting('app.current_tenant', true) AND p.job_id = ` + arg(scope.jobID) + `
+				  AND s.target_type = 'Patient' AND s.resource_type = $1 AND s.param_name = ANY(` + params + `)
+				  AND s.resource_id > $2)`
+		} else {
+			member = `EXISTS (SELECT 1 FROM sp_reference s
+				WHERE s.tenant_id = resources.tenant_id AND s.resource_id = resources.fhir_id
+				  AND s.resource_type = resources.resource_type AND s.param_name = ANY(` + params + `)
+				  AND s.target_type = 'Patient')`
+		}
+		txTime := arg(scope.txTime)
+		sql = `SELECT ` + cols + ` FROM (
+			(SELECT ` + cols + ` FROM resources WHERE ` + where + ` AND last_updated <= ` + txTime + ` AND ` + member + `
+			 ORDER BY fhir_id LIMIT $3)
+			UNION ALL
+			(SELECT ` + cols + ` FROM resources WHERE ` + where + ` AND last_updated > ` + txTime + `
+			 ORDER BY fhir_id LIMIT $3)
+		) page ORDER BY fhir_id LIMIT $3`
+	}
+	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read %s for export: %w", scope.resourceType, err)
 	}
@@ -739,12 +772,72 @@ func resolveExportPage(ctx context.Context, q querier, scope exportScope, page [
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	rows.Close() // the membership check below may query on the same connection
 	for i, r := range page {
-		if r.lastUpdated.After(txTime) {
-			lines[i] = asOf[r.id]
+		if !r.lastUpdated.After(txTime) {
+			continue
 		}
+		body := asOf[r.id]
+		// For a compartment export, a row changed after the transaction time
+		// was read regardless of the index; keep it only if its version as of
+		// that time is in the compartment.
+		if body != nil && scope.isMember != nil {
+			member, err := scope.isMember(ctx, q, body)
+			if err != nil {
+				return nil, err
+			}
+			if !member {
+				body = nil
+			}
+		}
+		lines[i] = body
 	}
 	return lines, nil
+}
+
+// compartmentMembership returns the membership test resolveExportPage applies
+// to a resource version that the reference index does not describe (one
+// changed after the transaction time): the version belongs to the export when
+// one of the type's Patient-compartment parameters references a covered
+// patient. The references are extracted with the indexer itself, so the test
+// matches what sp_reference records for an indexed version. The job's patient
+// set is loaded on first use.
+func (s *Store) compartmentMembership(scope exportScope) func(context.Context, querier, []byte) (bool, error) {
+	params := compartment.PatientCompartment.ParamsFor(scope.resourceType)
+	var patients map[string]bool
+	return func(ctx context.Context, q querier, raw []byte) (bool, error) {
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return false, fmt.Errorf("read %s version for export: %w", scope.resourceType, err)
+		}
+		for _, ref := range s.extractor.References(scope.resourceType, body, params) {
+			if ref.TargetType != "Patient" || ref.TargetID == "" {
+				continue
+			}
+			if !scope.patientSet {
+				return true, nil
+			}
+			if patients == nil {
+				rows, err := q.Query(ctx, `SELECT patient_id FROM export_job_patients
+					WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1`, scope.jobID)
+				if err != nil {
+					return false, fmt.Errorf("read export patients: %w", err)
+				}
+				ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+				if err != nil {
+					return false, fmt.Errorf("read export patients: %w", err)
+				}
+				patients = make(map[string]bool, len(ids))
+				for _, id := range ids {
+					patients[id] = true
+				}
+			}
+			if patients[ref.TargetID] {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
 }
 
 // finishExportTask removes a done task and completes the job when it was the
@@ -843,9 +936,11 @@ func (o *exportFileWriter) flush(ctx context.Context) error {
 		return err
 	}
 	o.w = nil
-	// A committed file that is not recorded (the worker lost its lease, or
-	// the job was cancelled and cleaned up meanwhile) is never in a manifest,
-	// and if the job's cleanup already ran nothing else would remove it.
+	// A committed file that is definitely not recorded (the worker lost its
+	// lease, or the job was cancelled and cleaned up meanwhile) is never in a
+	// manifest, and if the job's cleanup already ran nothing else would remove
+	// it, so it is deleted. Only a definite rollback deletes it: see the
+	// commit below for an outcome that is unknown.
 	recorded := false
 	defer func() {
 		if !recorded {
@@ -874,10 +969,29 @@ func (o *exportFileWriter) flush(ctx context.Context) error {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
+		// A failed COMMIT is ambiguous: the connection can drop after
+		// PostgreSQL applied it, leaving the row (and its resume cursor) in
+		// place. Delete the file only if the row is confirmed absent; if that
+		// cannot be checked, keep the file and leave it to the job's cleanup,
+		// which removes the whole job directory.
+		exists, cerr := o.s.exportFileRecorded(context.WithoutCancel(ctx), o.task, o.fileID)
+		recorded = cerr != nil || exists
 		return err
 	}
 	recorded = true
 	return nil
+}
+
+// exportFileRecorded reports whether a file row was committed for the task's
+// job, on a fresh connection.
+func (s *Store) exportFileRecorded(ctx context.Context, task *exportTask, fileID string) (bool, error) {
+	var exists bool
+	err := s.withTenantConn(tenant.WithTenant(ctx, task.tenantID), func(c *pgxpool.Conn) error {
+		return c.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM export_files
+			WHERE tenant_id = current_setting('app.current_tenant', true) AND job_id = $1 AND file_id = $2)`,
+			task.jobID, fileID).Scan(&exists)
+	})
+	return exists, err
 }
 
 func (o *exportFileWriter) abort() {

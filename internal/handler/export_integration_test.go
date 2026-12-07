@@ -71,6 +71,9 @@ func TestIntegration_ExportHTTPFlow(t *testing.T) {
 	resp := iDo(t, srv, http.MethodPost, "/t/hospital-b/fhir/r4/Patient", map[string]any{"resourceType": "Patient"})
 	resp.Body.Close()
 
+	// The transaction time is truncated to milliseconds; leave the last
+	// write's millisecond so the fixtures precede the kick-off.
+	time.Sleep(2 * time.Millisecond)
 	kickoff := iDo(t, srv, http.MethodGet, base+"/$export", nil,
 		"Accept", "application/fhir+json", "Prefer", "respond-async")
 	kickoff.Body.Close()
@@ -196,6 +199,7 @@ func TestIntegration_ExportGroupAndPatientLevels(t *testing.T) {
 
 	// export runs one export to completion and returns resource counts by type.
 	export := func(path string) map[string]float64 {
+		time.Sleep(2 * time.Millisecond) // see TestIntegration_ExportHTTPFlow
 		kick := iDo(t, srv, http.MethodGet, path, nil, "Prefer", "respond-async")
 		kick.Body.Close()
 		status := strings.TrimPrefix(kick.Header.Get("Content-Location"), publicBase)

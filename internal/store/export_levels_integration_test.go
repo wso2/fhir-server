@@ -57,7 +57,7 @@ func seedCompartmentData(t *testing.T, s *Store, ctx context.Context) {
 func runExport(t *testing.T, s *Store, ctx context.Context, opts ExportOptions) map[string][]string {
 	t.Helper()
 	opts.RequestURL = "u"
-	job, err := s.StartExport(ctx, opts)
+	job, err := startExport(s, ctx, opts)
 	if err != nil {
 		t.Fatalf("StartExport(%+v): %v", opts, err)
 	}
@@ -157,7 +157,7 @@ func TestExportLevelKickoffErrors(t *testing.T) {
 		"patient at system":  {ExportOptions{Level: ExportLevelSystem, PatientIDs: []string{"p1"}}, false},
 	} {
 		tc.opts.RequestURL = "u"
-		_, err := s.StartExport(ctx, tc.opts)
+		_, err := startExport(s, ctx, tc.opts)
 		if tc.notFound && !errors.As(err, &NotFoundError{}) {
 			t.Errorf("%s: err = %v, want NotFoundError", name, err)
 		}
@@ -167,7 +167,7 @@ func TestExportLevelKickoffErrors(t *testing.T) {
 		}
 	}
 	// A failed kick-off leaves no job behind, so a valid one can start.
-	if _, err := s.StartExport(ctx, ExportOptions{Level: ExportLevelGroup, GroupID: "g1", RequestURL: "u"}); err != nil {
+	if _, err := startExport(s, ctx, ExportOptions{Level: ExportLevelGroup, GroupID: "g1", RequestURL: "u"}); err != nil {
 		t.Errorf("valid kick-off after failures: %v", err)
 	}
 }
@@ -182,9 +182,88 @@ func TestExportGroupRequestedPatientMustExist(t *testing.T) {
 		"type": "person", "actual": true,
 		"member": []any{map[string]any{"entity": map[string]any{"reference": "Patient/ghost"}}},
 	})
-	_, err := s.StartExport(ctx, ExportOptions{Level: ExportLevelGroup, GroupID: "g2", PatientIDs: []string{"ghost"}, RequestURL: "u"})
+	_, err := startExport(s, ctx, ExportOptions{Level: ExportLevelGroup, GroupID: "g2", PatientIDs: []string{"ghost"}, RequestURL: "u"})
 	var invalid *InvalidParamError
 	if !errors.As(err, &invalid) {
 		t.Errorf("err = %v, want InvalidParamError", err)
+	}
+}
+
+func observationFor(patient string) map[string]any {
+	obs := map[string]any{"status": "final", "code": map[string]any{"text": "x"}}
+	if patient != "" {
+		obs["subject"] = map[string]any{"reference": "Patient/" + patient}
+	}
+	return obs
+}
+
+func updateObservation(t *testing.T, s *Store, ctx context.Context, id, patient string) {
+	t.Helper()
+	body := observationFor(patient)
+	body["resourceType"], body["id"] = "Observation", id
+	if _, err := s.Update(ctx, "Observation", id, body, -1); err != nil {
+		t.Fatalf("update %s: %v", id, err)
+	}
+}
+
+// Compartment membership is decided as of the transaction time, not from the
+// references a resource has when the worker reads it: a resource re-pointed
+// away or deleted after kick-off is still exported, one re-pointed to the
+// patient after kick-off is not.
+func TestExportCompartmentMembershipAtTransactionTime(t *testing.T) {
+	st, _ := localExportStorage(t)
+	s, _ := exportTestStore(t, st, ExportTuning{})
+	ctx := context.Background()
+	mustCreate(t, s, ctx, "Patient", "p1", nil)
+	mustCreate(t, s, ctx, "Patient", "p2", nil)
+	mustCreate(t, s, ctx, "Observation", "moved-away", observationFor("p1"))
+	mustCreate(t, s, ctx, "Observation", "deleted", observationFor("p1"))
+	mustCreate(t, s, ctx, "Observation", "moved-in", observationFor("p2"))
+	mustCreate(t, s, ctx, "Observation", "stays-p2", observationFor("p2"))
+
+	job, err := startExport(s, ctx, ExportOptions{Level: ExportLevelPatient, PatientIDs: []string{"p1"}, RequestURL: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updateObservation(t, s, ctx, "moved-away", "p2")
+	if err := s.Delete(ctx, "Observation", "deleted"); err != nil {
+		t.Fatal(err)
+	}
+	updateObservation(t, s, ctx, "moved-in", "p1")
+	drainExport(t, s)
+
+	job, _ = s.GetExport(ctx, job.ID, "")
+	lines := exportedLines(t, s, ctx, job)
+	if got := ids(lines["Observation"]); !equal(got, []string{"deleted", "moved-away"}) {
+		t.Errorf("Observation ids = %v, want [deleted moved-away]", got)
+	}
+	for _, o := range lines["Observation"] {
+		if ref := o["subject"].(map[string]any)["reference"]; ref != "Patient/p1" {
+			t.Errorf("%v exported with subject %v, want its version referencing Patient/p1", o["id"], ref)
+		}
+	}
+}
+
+// The same holds for Patient/$export of all patients: a resource that lost its
+// patient reference after kick-off is exported, one that gained one is not.
+func TestExportAllPatientsMembershipAtTransactionTime(t *testing.T) {
+	st, _ := localExportStorage(t)
+	s, _ := exportTestStore(t, st, ExportTuning{})
+	ctx := context.Background()
+	mustCreate(t, s, ctx, "Patient", "p1", nil)
+	mustCreate(t, s, ctx, "Observation", "unlinked-later", observationFor("p1"))
+	mustCreate(t, s, ctx, "Observation", "linked-later", observationFor(""))
+
+	job, err := startExport(s, ctx, ExportOptions{Level: ExportLevelPatient, RequestURL: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updateObservation(t, s, ctx, "unlinked-later", "")
+	updateObservation(t, s, ctx, "linked-later", "p1")
+	drainExport(t, s)
+
+	job, _ = s.GetExport(ctx, job.ID, "")
+	if got := ids(exportedLines(t, s, ctx, job)["Observation"]); !equal(got, []string{"unlinked-later"}) {
+		t.Errorf("Observation ids = %v, want [unlinked-later]", got)
 	}
 }

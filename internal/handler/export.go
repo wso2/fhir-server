@@ -215,9 +215,19 @@ func (h *fhirHandler) exportParams(r *http.Request) (map[string][]string, error)
 	}
 	var raw []any
 	if p, present := body["parameter"]; present {
-		var ok bool
-		if raw, ok = p.([]any); !ok {
-			return nil, errors.New("Parameters.parameter must be an array")
+		switch v := p.(type) {
+		case []any:
+			raw = v
+		case map[string]any:
+			// XML and Turtle decode a single repeating element as an object,
+			// since only a repeated element becomes an array; JSON must send
+			// an array.
+			if !isStructuredContentType(r) {
+				return nil, errors.New("the parameter element of a Parameters body must be an array")
+			}
+			raw = []any{v}
+		default:
+			return nil, errors.New("the parameter element of a Parameters body must be an array")
 		}
 	}
 	for _, p := range raw {
@@ -292,15 +302,27 @@ func checkExportParams(params map[string][]string, lenient, allowPatient bool) (
 		case "_format":
 			// The kick-off response format; the 202 is always FHIR JSON.
 		case "_since":
-			// A FHIR instant: date, time, and timezone.
+			// A FHIR instant: date, time, and timezone. A value that is not
+			// one is rejected, or under lenient handling ignored (the export
+			// then covers all changes) and reported, as for _outputFormat.
+			var problem string
+			var t time.Time
 			if len(params[name]) != 1 {
-				return checkedExportParams{}, errors.New("_since takes exactly one instant, such as 2026-12-01T00:00:00Z")
+				problem = "_since takes exactly one instant, such as 2026-12-01T00:00:00Z"
+			} else {
+				// An unencoded "+" in a timezone offset decodes to a space.
+				v := strings.ReplaceAll(params[name][0], " ", "+")
+				var err error
+				if t, err = time.Parse(time.RFC3339Nano, v); err != nil {
+					problem = fmt.Sprintf("_since %q is not an instant (YYYY-MM-DDThh:mm:ss[.sss]Z or ±hh:mm)", v)
+				}
 			}
-			// An unencoded "+" in a timezone offset decodes to a space.
-			v := strings.ReplaceAll(params[name][0], " ", "+")
-			t, err := time.Parse(time.RFC3339Nano, v)
-			if err != nil {
-				return checkedExportParams{}, fmt.Errorf("_since %q is not an instant (YYYY-MM-DDThh:mm:ss[.sss]Z or ±hh:mm)", v)
+			if problem != "" {
+				if !lenient {
+					return checkedExportParams{}, errors.New(problem)
+				}
+				ignored = append(ignored, "_since="+strings.Join(params[name], ","))
+				continue
 			}
 			since = &t
 		case "patient":

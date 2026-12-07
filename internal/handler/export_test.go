@@ -451,6 +451,38 @@ func TestExportKickoff_Since(t *testing.T) {
 			t.Errorf("GET %s: status = %d, want 400", path, w.Code)
 		}
 	}
+
+	// Under lenient handling a malformed _since is ignored and reported.
+	got = store.ExportOptions{}
+	w = doWithHeaders(t, h, http.MethodGet, "/fhir/r4/$export?_since=2026-12-01", nil,
+		map[string]string{"Prefer": "respond-async, handling=lenient"})
+	if w.Code != http.StatusAccepted || got.Since != nil || !reflect.DeepEqual(got.Ignored, []string{"_since=2026-12-01"}) {
+		t.Errorf("lenient malformed _since: status = %d, Since = %v, Ignored = %v", w.Code, got.Since, got.Ignored)
+	}
+}
+
+// XML decodes a single repeating element as an object, so a one-parameter XML
+// body must be accepted; JSON still has to send an array.
+func TestExportKickoff_XMLSingleParameter(t *testing.T) {
+	ms := &mockStore{startExportFn: func(context.Context, store.ExportOptions) (store.ExportJob, error) {
+		return store.ExportJob{ID: exportJobID}, nil
+	}}
+	h := exportRouter(ms)
+	req := httptest.NewRequest(http.MethodPost, "/fhir/r4/$export", strings.NewReader(
+		`<Parameters xmlns="http://hl7.org/fhir"><parameter><name value="_outputFormat"/>`+
+			`<valueString value="application/fhir+ndjson"/></parameter></Parameters>`))
+	req.Header.Set("Content-Type", "application/fhir+xml")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Errorf("XML single parameter: status = %d, want 202: %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, http.MethodPost, "/fhir/r4/$export", map[string]any{
+		"resourceType": "Parameters",
+		"parameter":    map[string]any{"name": "_outputFormat", "valueString": "ndjson"},
+	}); w.Code != http.StatusBadRequest {
+		t.Errorf("JSON object parameter: status = %d, want 400", w.Code)
+	}
 }
 
 // Patient/$export, Group/[id]/$export, and Patient/[id]/$export reach the

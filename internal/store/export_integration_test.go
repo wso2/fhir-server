@@ -86,6 +86,15 @@ func mustCreate(t *testing.T, s *Store, ctx context.Context, rt, id string, extr
 	}
 }
 
+// startExport starts an export once the clock has left the millisecond of the
+// test's last write. The transaction time is truncated to milliseconds, so a
+// write in the kick-off's own millisecond counts as after it and is, correctly,
+// not exported; the tests mean their fixtures to precede the kick-off.
+func startExport(s *Store, ctx context.Context, opts ExportOptions) (ExportJob, error) {
+	time.Sleep(2 * time.Millisecond)
+	return s.StartExport(ctx, opts)
+}
+
 // drainExport runs export tasks until none is left, ignoring backoff delays.
 func drainExport(t *testing.T, s *Store) {
 	t.Helper()
@@ -175,7 +184,7 @@ func TestExportSystemRoundTrip(t *testing.T) {
 	}
 	mustCreate(t, s, other, "Patient", "other-p", nil)
 
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "http://x/fhir/r4/$export"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "http://x/fhir/r4/$export"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +230,7 @@ func TestExportUsesStateAtTransactionTime(t *testing.T) {
 	mustCreate(t, s, ctx, "Patient", "p1", map[string]any{"gender": "female"})
 	mustCreate(t, s, ctx, "Patient", "p2", map[string]any{"gender": "male"})
 
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +262,7 @@ func TestExportSplitsLargeTypesAcrossFiles(t *testing.T) {
 	for _, id := range []string{"a", "b", "c", "d", "e"} {
 		mustCreate(t, s, ctx, "Patient", id, nil)
 	}
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +300,7 @@ func TestExportResumesAfterFailedTask(t *testing.T) {
 	for _, id := range []string{"a", "b", "c", "d", "e"} {
 		mustCreate(t, s, ctx, "Patient", id, nil)
 	}
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +327,7 @@ func TestExportFailsAfterMaxAttempts(t *testing.T) {
 	s, _ := exportTestStore(t, &failingStorage{Storage: local, failFrom: 1}, ExportTuning{})
 	ctx := context.Background()
 	mustCreate(t, s, ctx, "Patient", "a", nil)
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +360,7 @@ func TestExportClaimLeasesOneTask(t *testing.T) {
 	for _, rt := range []string{"Patient", "Observation", "Encounter", "Condition", "Procedure", "Claim"} {
 		mustCreate(t, s, ctx, rt, "x", nil)
 	}
-	if _, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"}); err != nil {
+	if _, err := startExport(s, ctx, ExportOptions{RequestURL: "u"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.runExportTask(ctx); err != nil { // plan: queues one task per type
@@ -381,14 +390,14 @@ func TestExportClientBinding(t *testing.T) {
 	ctx := context.Background()
 	mustCreate(t, s, ctx, "Patient", "a", nil)
 
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u", ClientID: "client-a"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u", ClientID: "client-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.StartExport(ctx, ExportOptions{RequestURL: "u", ClientID: "client-a"}); !errors.As(err, &ExportInProgressError{}) {
+	if _, err := startExport(s, ctx, ExportOptions{RequestURL: "u", ClientID: "client-a"}); !errors.As(err, &ExportInProgressError{}) {
 		t.Errorf("second export by client-a: err = %v, want ExportInProgressError", err)
 	}
-	other, err := s.StartExport(ctx, ExportOptions{RequestURL: "u", ClientID: "client-b"})
+	other, err := startExport(s, ctx, ExportOptions{RequestURL: "u", ClientID: "client-b"})
 	if err != nil {
 		t.Fatalf("client-b blocked by client-a's export: %v", err)
 	}
@@ -427,13 +436,13 @@ func TestExportOneActiveJobPerTenant(t *testing.T) {
 	st, _ := localExportStorage(t)
 	s, _ := exportTestStore(t, st, ExportTuning{})
 	ctx := context.Background()
-	if _, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"}); err != nil {
+	if _, err := startExport(s, ctx, ExportOptions{RequestURL: "u"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"}); !errors.As(err, &ExportInProgressError{}) {
+	if _, err := startExport(s, ctx, ExportOptions{RequestURL: "u"}); !errors.As(err, &ExportInProgressError{}) {
 		t.Errorf("second export: err = %v, want ExportInProgressError", err)
 	}
-	if _, err := s.StartExport(tenant.WithTenant(ctx, "other"), ExportOptions{RequestURL: "u"}); err != nil {
+	if _, err := startExport(s, tenant.WithTenant(ctx, "other"), ExportOptions{RequestURL: "u"}); err != nil {
 		t.Errorf("other tenant: %v", err)
 	}
 }
@@ -452,7 +461,7 @@ func TestExportPlanWaitsForOlderTransactions(t *testing.T) {
 	if _, err := open.Exec(ctx, `SELECT 1`); err != nil {
 		t.Fatal(err)
 	}
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +482,7 @@ func TestExportLenientIgnoredParamsGoToErrorFile(t *testing.T) {
 	st, _ := localExportStorage(t)
 	s, _ := exportTestStore(t, st, ExportTuning{})
 	ctx := context.Background()
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u", Ignored: []string{"_since", "_type"}})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u", Ignored: []string{"_since", "_type"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +498,7 @@ func TestExportCancelAndCleanup(t *testing.T) {
 	s, admin := exportTestStore(t, st, ExportTuning{})
 	ctx := context.Background()
 	mustCreate(t, s, ctx, "Patient", "a", nil)
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +544,7 @@ func TestExportExpiry(t *testing.T) {
 	s, admin := exportTestStore(t, st, ExportTuning{})
 	ctx := context.Background()
 	mustCreate(t, s, ctx, "Patient", "a", nil)
-	job, _ := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, _ := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	drainExport(t, s)
 	job, _ = s.GetExport(ctx, job.ID, "")
 	if done, _ := s.cleanupExportJob(ctx); done {
@@ -570,7 +579,7 @@ func TestExportSince(t *testing.T) {
 		t.Fatal(err)
 	}
 	since := time.Now().Add(-time.Hour)
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u", Since: &since})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u", Since: &since})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,7 +602,7 @@ func TestExportFailsWhenEveryAttemptDies(t *testing.T) {
 	s, admin := exportTestStore(t, st, ExportTuning{})
 	ctx := context.Background()
 	mustCreate(t, s, ctx, "Patient", "a", nil)
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,7 +641,7 @@ func TestExportSettleTimeoutFailsJob(t *testing.T) {
 	if _, err := open.Exec(ctx, `SELECT 1`); err != nil {
 		t.Fatal(err)
 	}
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +666,7 @@ func TestExportTransactionTimePrecisionAndProgressRead(t *testing.T) {
 	ctx := context.Background()
 	mustCreate(t, s, ctx, "Patient", "a", nil)
 	mustCreate(t, s, ctx, "Organization", "o", nil)
-	job, err := s.StartExport(ctx, ExportOptions{RequestURL: "u"})
+	job, err := startExport(s, ctx, ExportOptions{RequestURL: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
