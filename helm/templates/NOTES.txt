@@ -23,6 +23,14 @@ fhir-server has been deployed as "{{ include "fhir-server.fullname" . }}" in nam
    curl http://localhost:9090/fhir/r4/metadata
 {{- end }}
 
+{{- $exportOn := eq (toString (dig "EXPORT_ENABLED" "false" .Values.config.env) | lower) "true" }}
+{{- if and $exportOn (not .Values.persistence.export.enabled) (gt (int (include "fhir-server.maxReplicas" .)) 1) }}
+
+WARNING: Bulk Data $export is on, but its files go to each pod's own emptyDir
+and more than one replica may run, so a download can reach a pod without the
+file. Set persistence.export.enabled=true with accessMode=ReadWriteMany.
+{{- end }}
+
 IMPORTANT: this chart does NOT create the database schema. Before installing,
 apply internal/db/schema.sql (or an equivalent out-of-band step) using a
 DDL-capable admin role, then point database.url / database.existingSecret at a
