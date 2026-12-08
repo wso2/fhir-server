@@ -188,11 +188,11 @@ curl -sS "http://localhost:9090/fhir/r4/Patient?_list=$LIST_ID" \
 ["Cohort-B", "Cohort-A"]
 ```
 
-The list's `entry[].item.reference` values become the candidate ids.
+The list's `entry[].item.reference` values become the candidate ids. If you also supply `_id`,
+only resources that are in the List and match `_id` are returned.
 
 :::warning
-`_list` **replaces** any `_id` you also supply rather than intersecting with it, and a `_list`
-naming a List that does not exist fails the request with `500`. Confirm the List exists first.
+A `_list` naming a List that does not exist fails the request with `500`. Confirm the List exists first.
 :::
 
 ## `_filter`
