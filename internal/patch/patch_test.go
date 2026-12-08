@@ -262,3 +262,49 @@ func TestJSONPatch_ExplicitNullValueAllowed(t *testing.T) {
 		t.Fatalf("sex = %#v (present=%v), want explicit null", v, ok)
 	}
 }
+
+func TestFHIRPatch_ReplaceRelativePath(t *testing.T) {
+	// A FHIRPath without the resource-type prefix is valid in FHIR Patch.
+	// Its first segment must not be dropped (#99).
+	params := map[string]any{
+		"resourceType": "Parameters",
+		"parameter": []any{map[string]any{
+			"name": "operation",
+			"part": []any{
+				map[string]any{"name": "type", "valueCode": "replace"},
+				map[string]any{"name": "path", "valueString": "name[0].family"},
+				map[string]any{"name": "value", "valueString": "Jones"},
+			},
+		}},
+	}
+	out, err := ApplyFHIRPatch(doc(), params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, _ := out["name"].([]any)
+	if len(names) != 1 {
+		t.Fatalf("expected 1 name, got %d", len(names))
+	}
+	if n0, _ := names[0].(map[string]any); n0["family"] != "Jones" {
+		t.Errorf("name[0].family: got %v, want Jones", n0["family"])
+	}
+}
+
+func TestFhirPathToPointer(t *testing.T) {
+	cases := []struct {
+		path string
+		want string
+	}{
+		{"Patient.name[0].family", "/name/0/family"},
+		{"name[0].family", "/name/0/family"},
+		{"name.family", "/name/family"},
+		{"extension[0].url", "/extension/0/url"},
+		{"active", "/active"},
+		{"Patient.active", "/active"},
+	}
+	for _, c := range cases {
+		if got := fhirPathToPointer(c.path, "Patient"); got != c.want {
+			t.Errorf("fhirPathToPointer(%q) = %q, want %q", c.path, got, c.want)
+		}
+	}
+}
