@@ -422,7 +422,7 @@ existing external authorization model, without an internal admin role. See the
 `GET|POST [base]/$export` (FHIR Bulk Data Access IG, system level), `Patient/$export`,
 `Group/[id]/$export`, and `Patient/[id]/$export` record a job and return `202` with a status URL;
 background workers write NDJSON files and the status URL answers `202` until it returns the
-manifest. Off by default (`EXPORT_ENABLED`).
+manifest. On by default (`EXPORT_ENABLED`).
 
 - **Patient and group levels.** The patients are fixed at kick-off: a Group's current Patient
   members (not `inactive`, `period` covering now), the POST `patient` list, or the one patient of

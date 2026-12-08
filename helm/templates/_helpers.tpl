@@ -107,3 +107,19 @@ persistence.igCache is enabled.
 {{- define "fhir-server.igCachePath" -}}
 /data/fhir-ig-cache
 {{- end }}
+
+{{/*
+Bulk Data $export file directory (EXPORT_DIR). A mounted volume: the root
+filesystem is read-only.
+*/}}
+{{- define "fhir-server.exportPath" -}}
+/data/fhir-export
+{{- end }}
+
+{{/*
+Highest replica count the chart allows: autoscaling.maxReplicas when the HPA is
+enabled, else replicaCount.
+*/}}
+{{- define "fhir-server.maxReplicas" -}}
+{{- ternary (int .Values.autoscaling.maxReplicas) (int .Values.replicaCount) .Values.autoscaling.enabled -}}
+{{- end }}

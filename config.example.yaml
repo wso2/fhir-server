@@ -89,11 +89,12 @@ searchParams:
   watch: false
 
 export:
-  # FHIR Bulk Data $export (system level). Off by default: an export returns
-  # every resource of a tenant, so enable it only behind access control.
+  # FHIR Bulk Data $export (system, Patient and Group level). On by default.
+  # An export returns every resource of a tenant, so restrict its routes at the
+  # gateway, or set this to false.
   # Env: EXPORT_ENABLED, EXPORT_DIR, EXPORT_WORKERS, EXPORT_MAX_FILE_RESOURCES,
   # EXPORT_RETENTION, EXPORT_CLIENT_ID_HEADER.
-  enabled: false
+  enabled: true
   # Where export files are written; replicas must share this directory.
   # dir: .fhir-export
   # Export tasks (one resource type each) run at once per replica (1-64).

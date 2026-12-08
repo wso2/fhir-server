@@ -37,9 +37,30 @@ func TestExport_Defaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := config.ExportConfig{Enabled: false, Dir: ".fhir-export", Workers: 2, MaxFileResources: 100_000, Retention: 24 * time.Hour}
+	want := config.ExportConfig{Enabled: true, Dir: ".fhir-export", Workers: 2, MaxFileResources: 100_000, Retention: 24 * time.Hour}
 	if cfg.Export != want {
 		t.Errorf("Export = %+v, want %+v", cfg.Export, want)
+	}
+}
+
+func TestExport_Disable(t *testing.T) {
+	clearExportEnv(t)
+	t.Setenv("EXPORT_ENABLED", "false")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Export.Enabled {
+		t.Error("EXPORT_ENABLED=false: export still enabled")
+	}
+
+	clearExportEnv(t)
+	cfg, err = config.LoadFromPath(writeConfigFile(t, "export:\n  enabled: false\n"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Export.Enabled {
+		t.Error("export.enabled: false: export still enabled")
 	}
 }
 

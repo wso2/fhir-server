@@ -132,10 +132,11 @@ job progress.
 
 ## Bulk Data export
 
-Export is off by default. Set `EXPORT_ENABLED=true` to expose the
-[`$export` routes](../api/operations.md#export) and start the export workers; the
+Export is on by default: the server exposes the
+[`$export` routes](../api/operations.md#export) and starts the export workers. Set
+`EXPORT_ENABLED=false` to turn it off. The
 CapabilityStatement advertises the operation, and `instantiates` the Bulk Data CapabilityStatement,
-only when it is enabled. An export returns every resource of a tenant and its files are downloaded
+only while it is enabled. An export returns every resource of a tenant and its files are downloaded
 from this server, so restrict the `$export`, status, and file routes in the external authorization
 layer described in the deployment checklist.
 

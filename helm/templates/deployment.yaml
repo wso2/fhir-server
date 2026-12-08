@@ -74,6 +74,8 @@ spec:
               value: {{ .Values.service.port | quote }}
             - name: IG_CACHE_DIR
               value: {{ include "fhir-server.igCachePath" . | quote }}
+            - name: EXPORT_DIR
+              value: {{ include "fhir-server.exportPath" . | quote }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -125,6 +127,8 @@ spec:
           volumeMounts:
             - name: ig-cache
               mountPath: {{ include "fhir-server.igCachePath" . }}
+            - name: export
+              mountPath: {{ include "fhir-server.exportPath" . }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -133,6 +137,13 @@ spec:
           {{- if .Values.persistence.igCache.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "fhir-server.fullname" . }}-ig-cache
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: export
+          {{- if .Values.persistence.export.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "fhir-server.fullname" . }}-export
           {{- else }}
           emptyDir: {}
           {{- end }}

@@ -44,8 +44,8 @@ status URL until the server publishes a manifest of files, then downloads each f
 | Download a file | `GET /t/{tenant}/fhir/r4/_operations/export/{jobId}/files/{fileId}` |
 | Cancel the job, or release its files | `DELETE /t/{tenant}/fhir/r4/_operations/export/{jobId}` |
 
-The bare paths under `/fhir/r4` select the default tenant. Export is disabled by default: set
-`EXPORT_ENABLED=true` to expose these routes and advertise the operation. An export returns every
+The bare paths under `/fhir/r4` select the default tenant. Export is enabled by default; set
+`EXPORT_ENABLED=false` to remove these routes and stop advertising the operation. An export returns every
 resource of the tenant and the server has no built-in roles, so restrict these routes in the
 deployment's external authorization layer. See [Deployment](../administration/deployment.md#bulk-data-export).
 

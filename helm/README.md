@@ -81,6 +81,7 @@ Helm release history; prefer `existingSecret` for anything else.
 | `podDisruptionBudget.enabled` | `false` | |
 | `networkPolicy.enabled` | `false` | Default egress only opens DNS — add the database (and IG registry / terminology server, if used) via `networkPolicy.extraEgress`. |
 | `persistence.igCache.enabled` | `false` | Persist `IG_CACHE_DIR` across restarts via a PVC; otherwise an `emptyDir` is used (packages just re-download). |
+| `persistence.export.enabled` | `false` | Keep `$export` files (`EXPORT_DIR`) on a PVC; otherwise each pod uses its own `emptyDir`. With more than one replica, enable it with `accessMode: ReadWriteMany` so any pod can serve any file. Turn export off with `config.env.EXPORT_ENABLED: "false"`. |
 | `database.url` | `""` | Dev/quickstart-only literal DSN. |
 | `database.existingSecret.name` / `.key` | `""` / `database-url` | Recommended production path. |
 | `config.env` | `{LOG_LEVEL: info}` | Free-form env vars — covers every knob in [`config.example.yaml`](../config.example.yaml) (`BASE_URL`, `IG_PACKAGES`, `IG_REGISTRY_URL`, `SEARCH_PROBE_CAP`, `FHIR_VALIDATION_*`, `FHIR_TERMINOLOGY_URL`, `WRITE_*`, ...). |

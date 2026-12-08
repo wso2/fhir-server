@@ -123,9 +123,9 @@ type ReindexConfig struct {
 
 // ExportConfig groups the Bulk Data $export settings.
 type ExportConfig struct {
-	// Enabled exposes the $export routes and starts the export workers. Off by
-	// default: an export returns every resource of a tenant, so enable it only
-	// behind access control. Env: EXPORT_ENABLED.
+	// Enabled exposes the $export routes and starts the export workers. On by
+	// default. An export returns every resource of a tenant, so restrict its
+	// routes at the gateway, or turn it off. Env: EXPORT_ENABLED.
 	Enabled bool
 	// Dir is where export files are written. Replicas must share it, or a
 	// download can reach a replica without the file. Env: EXPORT_DIR.
@@ -527,7 +527,7 @@ func resolveTimeout(envVar, fileKey, fileVal string, def time.Duration) (time.Du
 
 // resolveExport resolves the export settings: env var > config file > default.
 func resolveExport(fc *FileConfig) (ExportConfig, error) {
-	enabled, err := resolveBoolSetting(false, fc.Export.Enabled, "EXPORT_ENABLED")
+	enabled, err := resolveBoolSetting(true, fc.Export.Enabled, "EXPORT_ENABLED")
 	if err != nil {
 		return ExportConfig{}, err
 	}

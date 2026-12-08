@@ -58,8 +58,8 @@ type Options struct {
 	// administrator-only operation, so enable it deliberately.
 	ReindexEnabled bool
 	// ExportEnabled exposes the Bulk Data $export routes and advertises the
-	// operation. Controlled by EXPORT_ENABLED; default off. An export returns
-	// every resource of a tenant, so enable it only behind access control.
+	// operation. Controlled by EXPORT_ENABLED; default on. An export returns
+	// every resource of a tenant, so restrict its routes at the gateway.
 	ExportEnabled bool
 	// ExportClientIDHeader names the gateway-set header that identifies the
 	// client; when set, export requests must carry it and jobs are visible only
