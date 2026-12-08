@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,8 +114,8 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 				params[k] = v
 			}
 		}
-		// Inject as a single comma-joined value so _id's comma-OR logic applies.
-		params["_id"] = []string{strings.Join(ids, ",")}
+		// Append (not overwrite) so repeated-_id AND semantics intersect with a client _id.
+		params["_id"] = append(slices.Clip(params["_id"]), strings.Join(ids, ","))
 		sp.Params = params
 	}
 
