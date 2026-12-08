@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -50,6 +51,7 @@ type Config struct {
 	SearchParams   SearchParamsConfig
 	Reindex        ReindexConfig
 	Subscriptions  SubscriptionsConfig
+	Export         ExportConfig
 	TerminologyURL string // base URL of the FHIR terminology server for :in/:not-in (empty = disabled)
 	CreateTables   bool   // create database tables on startup (requires a DB role with DDL privileges; default off)
 
@@ -118,6 +120,32 @@ type ReindexConfig struct {
 	// so it should be enabled deliberately and restricted to administrators.
 	// Env: REINDEX_ENABLED.
 	Enabled bool
+}
+
+// ExportConfig groups the Bulk Data $export settings.
+type ExportConfig struct {
+	// Enabled exposes the $export routes and starts the export workers. Off by
+	// default: an export returns every resource of a tenant, so enable it only
+	// behind access control. Env: EXPORT_ENABLED.
+	Enabled bool
+	// Dir is where export files are written. Replicas must share it, or a
+	// download can reach a replica without the file. Env: EXPORT_DIR.
+	Dir string
+	// Workers is the number of concurrent export tasks per replica.
+	// Env: EXPORT_WORKERS.
+	Workers int
+	// MaxFileResources caps the resources in one NDJSON file; a larger type is
+	// split across files. Env: EXPORT_MAX_FILE_RESOURCES.
+	MaxFileResources int
+	// Retention is how long a completed export's files stay downloadable.
+	// Env: EXPORT_RETENTION.
+	Retention time.Duration
+	// ClientIDHeader names a request header, set by the gateway from the
+	// validated token, that identifies the client. When set, every export
+	// request must carry it, and a job's status, cancel, and files are only
+	// available to the client that started it. Empty (default) scopes jobs by
+	// tenant only. Env: EXPORT_CLIENT_ID_HEADER.
+	ClientIDHeader string
 }
 
 // FileConfig is the on-disk YAML schema. Each field is optional — anything
@@ -197,6 +225,16 @@ type FileConfig struct {
 	} `yaml:"reindex"`
 
 	Subscriptions fileSubscriptions `yaml:"subscriptions"`
+	// Bulk Data $export settings. Pointers so an absent key is distinguishable
+	// from an explicit value.
+	Export struct {
+		Enabled          *bool  `yaml:"enabled"`
+		Dir              string `yaml:"dir"`
+		Workers          *int   `yaml:"workers"`
+		MaxFileResources *int   `yaml:"maxFileResources"`
+		Retention        string `yaml:"retention"`
+		ClientIDHeader   string `yaml:"clientIdHeader"`
+	} `yaml:"export"`
 }
 
 // Load reads configuration using the env-var-based discovery path. The
@@ -366,6 +404,10 @@ func resolve(fc *FileConfig) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	export, err := resolveExport(fc)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Config{
 		DatabaseURL:         dbURL,
@@ -380,6 +422,7 @@ func resolve(fc *FileConfig) (*Config, error) {
 		SearchParams:        SearchParamsConfig{Watch: searchParamsWatch},
 		Reindex:             ReindexConfig{Enabled: reindexEnabled},
 		Subscriptions:       subscriptions,
+		Export:              export,
 		TerminologyURL:      terminologyURL,
 		CreateTables:        createTables,
 		ReadTimeout:         readTimeout,
@@ -488,6 +531,48 @@ func resolveTimeout(envVar, fileKey, fileVal string, def time.Duration) (time.Du
 	}
 	return d, nil
 }
+
+// resolveExport resolves the export settings: env var > config file > default.
+func resolveExport(fc *FileConfig) (ExportConfig, error) {
+	enabled, err := resolveBoolSetting(false, fc.Export.Enabled, "EXPORT_ENABLED")
+	if err != nil {
+		return ExportConfig{}, err
+	}
+	workers, err := resolveIntTunable("EXPORT_WORKERS", "export.workers", fc.Export.Workers, 2, 1, 64)
+	if err != nil {
+		return ExportConfig{}, err
+	}
+	maxFile, err := resolveIntTunable("EXPORT_MAX_FILE_RESOURCES", "export.maxFileResources",
+		fc.Export.MaxFileResources, 100_000, 1_000, 10_000_000)
+	if err != nil {
+		return ExportConfig{}, err
+	}
+	retention, err := resolveTimeout("EXPORT_RETENTION", "export.retention", fc.Export.Retention, 24*time.Hour)
+	if err != nil {
+		return ExportConfig{}, err
+	}
+	if retention < time.Minute {
+		return ExportConfig{}, fmt.Errorf("export retention (%s) must be at least 1m", retention)
+	}
+	clientHeader, source := strings.TrimSpace(os.Getenv("EXPORT_CLIENT_ID_HEADER")), "EXPORT_CLIENT_ID_HEADER"
+	if clientHeader == "" {
+		clientHeader, source = strings.TrimSpace(fc.Export.ClientIDHeader), "export.clientIdHeader"
+	}
+	if clientHeader != "" && !httpHeaderName.MatchString(clientHeader) {
+		return ExportConfig{}, fmt.Errorf("invalid %s %q: not an HTTP header name", source, clientHeader)
+	}
+	return ExportConfig{
+		Enabled:          enabled,
+		Dir:              pick(os.Getenv("EXPORT_DIR"), fc.Export.Dir, ".fhir-export"),
+		Workers:          workers,
+		MaxFileResources: maxFile,
+		Retention:        retention,
+		ClientIDHeader:   clientHeader,
+	}, nil
+}
+
+// httpHeaderName matches an HTTP header field name (an RFC 9110 token).
+var httpHeaderName = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 
 func resolveDatabaseURL(fc *FileConfig) (string, error) {
 	if v := os.Getenv("DATABASE_URL"); v != "" {

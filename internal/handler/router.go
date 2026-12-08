@@ -58,6 +58,14 @@ type Options struct {
 	// Controlled by REINDEX_ENABLED; default off. Reindexing should be an
 	// administrator-only operation, so enable it deliberately.
 	ReindexEnabled bool
+	// ExportEnabled exposes the Bulk Data $export routes and advertises the
+	// operation. Controlled by EXPORT_ENABLED; default off. An export returns
+	// every resource of a tenant, so enable it only behind access control.
+	ExportEnabled bool
+	// ExportClientIDHeader names the gateway-set header that identifies the
+	// client; when set, export requests must carry it and jobs are visible only
+	// to the client that started them. Empty scopes jobs by tenant only.
+	ExportClientIDHeader string
 	// SubscriptionHealth reports subscription worker and listener health for
 	// GET /health/subscriptions; nil when subscriptions are disabled.
 	SubscriptionHealth func() SubscriptionHealth
@@ -113,6 +121,8 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 		maxBodyBytes:    maxBodyBytes,
 		serverVersion:   version.Current(),
 		reindexEnabled:  opt.ReindexEnabled,
+		exportEnabled:   opt.ExportEnabled,
+		exportClientHdr: opt.ExportClientIDHeader,
 	}
 
 	// Health probes
@@ -189,6 +199,19 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 				r.Post("/$reindex", h.reindexDisabled)
 				r.Get("/_operations/reindex/{jobId}", h.reindexDisabled)
 			}
+			// Bulk Data $export: system, Patient, Group, and Patient-instance
+			// kick-off, then status/manifest, cancel, and file download.
+			exportKickoff, exportStatus, exportCancel, exportFile := h.exportKickoff, h.exportStatus, h.exportCancel, h.exportFile
+			exportTypeKickoff, exportInstanceKickoff := h.exportTypeKickoff, h.exportInstanceKickoff
+			if !h.exportEnabled {
+				exportKickoff, exportStatus, exportCancel, exportFile = h.exportDisabled, h.exportDisabled, h.exportDisabled, h.exportDisabled
+				exportTypeKickoff, exportInstanceKickoff = h.exportDisabled, h.exportDisabled
+			}
+			r.Get("/$export", exportKickoff)
+			r.Post("/$export", exportKickoff)
+			r.Get("/_operations/export/{jobId}", exportStatus)
+			r.Delete("/_operations/export/{jobId}", exportCancel)
+			r.Get("/_operations/export/{jobId}/files/{fileId}", exportFile)
 
 			// System-level transaction / batch Bundle (trailing-slash form)
 			r.Post("/", h.bundle)
@@ -204,6 +227,8 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 				r.Get("/$meta", h.metaType)             // GET /{type}/$meta
 				r.Get("/$everything", h.everythingType) // type-level $everything
 				r.Get("/$lastn", h.lastN)               // GET /Observation/$lastn
+				r.Get("/$export", exportTypeKickoff)    // [base]/Patient/$export
+				r.Post("/$export", exportTypeKickoff)
 				r.Get("/_history", h.typeHistory)
 
 				r.Route("/{id}", func(r chi.Router) {
@@ -219,6 +244,8 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 					r.Post("/$meta-add", h.metaAdd)          // POST /{type}/{id}/$meta-add
 					r.Post("/$meta-delete", h.metaDelete)    // POST /{type}/{id}/$meta-delete
 					r.Get("/$document", h.document)          // GET /Composition/{id}/$document
+					r.Get("/$export", exportInstanceKickoff) // [base]/Group/{id}/$export, [base]/Patient/{id}/$export
+					r.Post("/$export", exportInstanceKickoff)
 
 					// Compartment search: /Patient/{id}/Observation etc.
 					// Determined at runtime by checking if the URL's resourceType
@@ -293,6 +320,8 @@ type fhirHandler struct {
 	maxBodyBytes    int64          // request body cap in bytes (413 on overflow)
 	serverVersion   string         // server release version for CapabilityStatement.software
 	reindexEnabled  bool           // expose $reindex routes and advertise the operation when true
+	exportEnabled   bool           // expose $export routes and advertise Bulk Data export when true
+	exportClientHdr string         // header identifying the client for export job binding ("" = off)
 }
 
 type dbPinger interface {

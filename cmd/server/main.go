@@ -35,6 +35,7 @@ import (
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/config"
 	"github.com/wso2/fhir-server/internal/db"
+	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/handler"
 	"github.com/wso2/fhir-server/internal/ig"
 	"github.com/wso2/fhir-server/internal/searchparam"
@@ -185,6 +186,17 @@ func run() error {
 			b, cfg.Subscriptions.Topics.Matching, cfg.Subscriptions.DeleteNotifications,
 		))
 	}
+	if cfg.Export.Enabled {
+		exportFiles, err := exportstore.NewLocal(cfg.Export.Dir)
+		if err != nil {
+			return err
+		}
+		storeOpts = append(storeOpts, store.WithExport(exportFiles, store.ExportTuning{
+			Workers:          cfg.Export.Workers,
+			MaxFileResources: cfg.Export.MaxFileResources,
+			Retention:        cfg.Export.Retention,
+		}))
+	}
 	s := store.New(pool, registry, storeOpts...)
 	var subRuntime *worker.Runtime
 	if subBroker != nil {
@@ -207,6 +219,16 @@ func run() error {
 		}()
 	}
 	slog.Info("reindex jobs configured", "enabled", cfg.Reindex.Enabled)
+	if cfg.Export.Enabled {
+		background.Add(1)
+		go func() {
+			defer background.Done()
+			s.RunExportJobs(ctx)
+		}()
+	}
+	slog.Info("export jobs configured", "enabled", cfg.Export.Enabled, "dir", cfg.Export.Dir,
+		"workers", cfg.Export.Workers, "maxFileResources", cfg.Export.MaxFileResources, "retention", cfg.Export.Retention.String(),
+		"clientIdHeader", cfg.Export.ClientIDHeader)
 	// Log the effective search + write tunables so an operator can confirm overrides
 	// took effect (docs/performance-tuning.md).
 	slog.Info("search tuning",
@@ -249,6 +271,8 @@ func run() error {
 		MaxRequestBodyBytes:          int64(cfg.MaxRequestBodyBytes),
 		ReindexEnabled:               cfg.Reindex.Enabled,
 		SubscriptionHealth:           subHealth,
+		ExportEnabled:                cfg.Export.Enabled,
+		ExportClientIDHeader:         cfg.Export.ClientIDHeader,
 	})
 	slog.Info("FHIR router initialized", "baseURL", cfg.BaseURL,
 		"baseValidation", cfg.Validation.Base, "profileValidation", cfg.Validation.Profile,

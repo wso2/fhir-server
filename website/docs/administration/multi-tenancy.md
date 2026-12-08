@@ -147,6 +147,27 @@ prefix at the gateway, or accept that the bare path is its own isolated dataset.
 A URL tenant identifier is routing context, not proof of identity or authorization. Place an authenticated gateway or equivalent security layer in front of the service and bind the authenticated tenant to the routed tenant value.
 :::
 
+## Tenant-scoped export
+
+A [`$export`](../api/operations.md#export) job exports the tenant whose path started it:
+
+```text
+GET /t/acme/fhir/r4/$export
+GET /t/acme/fhir/r4/_operations/export/{jobId}
+```
+
+Each tenant can run one export at a time, independently of other tenants (each client, with
+[client binding](./deployment.md#bulk-data-export) on). The status URL, the
+manifest, and the file URLs all carry the tenant prefix; reading a job or a file through another
+tenant's path returns `404`.
+
+The default tenant is the exception: like every URL the server generates for it, its export URLs
+are the bare base path (`/fhir/r4/_operations/export/{jobId}`), even for a kick-off sent to
+`/t/default/fhir/r4/$export`. If your gateway accepts the default tenant only under `/t/default`,
+allow the bare export paths for it too, or the status and file links will be rejected. `export_jobs` and `export_files` use tenant row-level security. Workers
+find work through internal `export_queue` and `export_tasks` tables that hold only job, tenant, and
+resource-type identifiers.
+
 ## Tenant-scoped reindexing
 
 Start and poll [`$reindex` jobs](../api/operations.md#reindex) through the same tenant prefix:

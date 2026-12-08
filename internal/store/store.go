@@ -28,6 +28,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/index"
 	"github.com/wso2/fhir-server/internal/searchparam"
 	"github.com/wso2/fhir-server/internal/subscription"
@@ -89,6 +90,9 @@ type Store struct {
 	writeTuning  WriteTuning
 	refIntegrity RefIntegrity
 	matchEvents  *matchPublisher
+	// exportStorage is where $export files go; nil leaves export disabled.
+	exportStorage exportstore.Storage
+	exportTuning  ExportTuning
 }
 
 func New(pool *pgxpool.Pool, registry *searchparam.Registry, opts ...func(*Store)) *Store {

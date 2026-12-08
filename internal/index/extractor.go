@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +62,35 @@ func (e *Extractor) Index(ctx context.Context, tx pgx.Tx, resourceType, resource
 	rs := NewRowSet(tenant, 0)
 	e.Extract(rs, resourceType, resourceID, resource, lastUpdated)
 	return rs.Flush(ctx, tx, defaultMaxRowsPerStmt)
+}
+
+// Reference is one reference the indexer records for a resource in sp_reference.
+type Reference struct {
+	Param      string // search parameter name
+	TargetType string // referenced resource type ("" when the reference has none)
+	TargetID   string
+}
+
+// References returns the references the indexer records for resource under the
+// named reference search parameters, exactly as Extract writes them to
+// sp_reference. It lets a caller evaluate a version of a resource that is not
+// the indexed one (Bulk Data export decides the Patient-compartment membership
+// of a version from resource_history with it).
+func (e *Extractor) References(resourceType string, resource map[string]any, params []string) []Reference {
+	rs := NewRowSet("", 0)
+	for _, d := range e.registry.ForResource(resourceType) {
+		if d.ParamType == "reference" && slices.Contains(params, d.ParamName) {
+			e.appendParam(rs, resourceType, "", resource, d, time.Time{})
+		}
+	}
+	refs := make([]Reference, 0, len(rs.spReference))
+	for _, row := range rs.spReference {
+		param, _ := row[3].(string)
+		targetType, _ := row[4].(string)
+		targetID, _ := row[5].(string)
+		refs = append(refs, Reference{Param: param, TargetType: targetType, TargetID: targetID})
+	}
+	return refs
 }
 
 // Extract appends all search parameter rows for the given resource to rs without

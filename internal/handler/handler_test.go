@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/handler"
 	"github.com/wso2/fhir-server/internal/store"
 	"github.com/wso2/fhir-server/internal/version"
@@ -54,6 +55,35 @@ type mockStore struct {
 	syncSearchParamFn   func(ctx context.Context, body map[string]any) error
 	deleteSearchParamFn func(ctx context.Context, id string) error
 	executeBundleFn     func(ctx context.Context, bundleType, baseURL string, entries []store.BundleEntryRequest) ([]store.BundleEntryResult, error)
+	startExportFn       func(context.Context, store.ExportOptions) (store.ExportJob, error)
+	getExportFn         func(ctx context.Context, id, clientID string) (store.ExportJob, error)
+	cancelExportFn      func(ctx context.Context, id, clientID string) error
+	openExportFileFn    func(ctx context.Context, jobID, fileID, clientID string) (exportstore.File, error)
+}
+
+func (m *mockStore) StartExport(ctx context.Context, options store.ExportOptions) (store.ExportJob, error) {
+	if m.startExportFn != nil {
+		return m.startExportFn(ctx, options)
+	}
+	return store.ExportJob{}, nil
+}
+func (m *mockStore) GetExport(ctx context.Context, id, clientID string) (store.ExportJob, error) {
+	if m.getExportFn != nil {
+		return m.getExportFn(ctx, id, clientID)
+	}
+	return store.ExportJob{}, store.NotFoundError{ResourceType: "export job", ResourceID: id}
+}
+func (m *mockStore) CancelExport(ctx context.Context, id, clientID string) error {
+	if m.cancelExportFn != nil {
+		return m.cancelExportFn(ctx, id, clientID)
+	}
+	return nil
+}
+func (m *mockStore) OpenExportFile(ctx context.Context, jobID, fileID, clientID string) (exportstore.File, error) {
+	if m.openExportFileFn != nil {
+		return m.openExportFileFn(ctx, jobID, fileID, clientID)
+	}
+	return nil, store.NotFoundError{ResourceType: "export file", ResourceID: fileID}
 }
 
 func (m *mockStore) StartReindex(ctx context.Context, options store.ReindexOptions) (store.ReindexJob, error) {

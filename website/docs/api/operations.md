@@ -1,15 +1,17 @@
 ---
 title: Operations
-description: Reference for $reindex, $validate, $everything, $lastn, $document, $convert, and the $meta family.
+description: Reference for $export, $reindex, $validate, $everything, $lastn, $document, $convert, and the $meta family.
 ---
 
 # Operations
 
-Alongside the REST interactions, the server supports nine FHIR operations out of the box. Each one
-is advertised in the [CapabilityStatement](./capability-statement.md) under `rest[0].operation`.
+Alongside the REST interactions, the server supports these FHIR operations. Each one is advertised in
+the [CapabilityStatement](./capability-statement.md) under `rest[0].operation`; `$export` and
+`$reindex` only when enabled.
 
 | Operation | Scopes | Method |
 | --- | --- | --- |
+| [`$export`](#export) | system (selected tenant) | `GET`, `POST` |
 | [`$reindex`](#reindex) | system (selected tenant) | `POST` |
 | [`$validate`](#validate) | system · type · instance | `POST` |
 | [`$everything`](#everything) | type (Patient, Encounter, Group) · instance (any type) | `GET` |
@@ -23,6 +25,134 @@ is advertised in the [CapabilityStatement](./capability-statement.md) under `res
 Only the method shown is registered for each path; another method on the same path returns
 `405 Method Not Allowed`. Every operation is also available under a tenant prefix
 (`/t/{tenant}/fhir/r4/…`) and honours the usual [format negotiation](./interactions.md).
+
+## $export
+
+[OperationDefinition](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/export) ·
+[Bulk Data Access IG](https://hl7.org/fhir/uv/bulkdata/export.html).
+
+Export a tenant's resources as NDJSON files, asynchronously. A client starts a job, polls its
+status URL until the server publishes a manifest of files, then downloads each file.
+
+| Request | Path |
+| --- | --- |
+| Start a job: every resource | `GET` or `POST /t/{tenant}/fhir/r4/$export` |
+| Start a job: all patients' data | `GET` or `POST /t/{tenant}/fhir/r4/Patient/$export` ([definition](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/patient-export)) |
+| Start a job: a group's patients | `GET` or `POST /t/{tenant}/fhir/r4/Group/{id}/$export` ([definition](http://hl7.org/fhir/uv/bulkdata/OperationDefinition/group-export)) |
+| Start a job: one patient's data | `GET` or `POST /t/{tenant}/fhir/r4/Patient/{id}/$export` |
+| Poll its status, or read the manifest | `GET /t/{tenant}/fhir/r4/_operations/export/{jobId}` |
+| Download a file | `GET /t/{tenant}/fhir/r4/_operations/export/{jobId}/files/{fileId}` |
+| Cancel the job, or release its files | `DELETE /t/{tenant}/fhir/r4/_operations/export/{jobId}` |
+
+The bare paths under `/fhir/r4` select the default tenant. Export is disabled by default: set
+`EXPORT_ENABLED=true` to expose these routes and advertise the operation. An export returns every
+resource of the tenant and the server has no built-in roles, so restrict these routes in the
+deployment's external authorization layer. See [Deployment](../administration/deployment.md#bulk-data-export).
+
+### Start a job
+
+```bash title="Request"
+curl -i 'http://localhost:9090/fhir/r4/$export' \
+  -H 'Accept: application/fhir+json' \
+  -H 'Prefer: respond-async'
+```
+
+```http title="Response"
+HTTP/1.1 202 Accepted
+Content-Location: http://localhost:9090/fhir/r4/_operations/export/6f1c2b9e-…
+```
+
+`Accept: application/fhir+json` and `Prefer: respond-async` are assumed when absent. A `POST` takes
+the same parameters in a FHIR `Parameters` body.
+
+| Parameter | Support |
+| --- | --- |
+| `_outputFormat` | `application/fhir+ndjson` (default), `application/ndjson`, or `ndjson` |
+| `patient` | `POST` to `Patient/$export` or `Group/{id}/$export` only, as `valueReference` `Patient/{id}` (repeatable). Restricts the export to those patients. An unknown patient, or one not in the group, returns `400`. |
+| `_since` | An instant (`2026-12-01T00:00:00Z`; a timezone is required). Only resources last modified after it are exported. Deleted resources are not reported. |
+| `_type`, `_until`, `_elements`, `_typeFilter`, `includeAssociatedData`, `organizeOutputBy`, `allowPartialManifests` | Not supported yet |
+
+An unsupported parameter or value returns `400` with an OperationOutcome. With
+`Prefer: handling=lenient` the server ignores it instead and reports each ignored parameter as a
+warning in the manifest's `error` file. A tenant can run one export at a time: a second kick-off
+while one is queued or running returns `429` with `Retry-After`.
+
+When the deployment sets `export.clientIdHeader`, every `$export`, status, cancel, and file request
+must carry that header (set by the gateway); without it the server answers `401`. A job is then
+visible only to the client that started it, another client gets `404`, and the one-at-a-time
+limit applies per client rather than per tenant.
+
+### Poll the status
+
+| Response | Meaning |
+| --- | --- |
+| `202 Accepted` | Still running. `X-Progress` reports the resources exported so far; `Retry-After` suggests when to poll again. |
+| `200 OK` | Complete. The body is the manifest (`application/json`); `Expires` says until when the files are available. |
+| `500` with an OperationOutcome | The job failed; the OperationOutcome explains why. |
+| `404` with an OperationOutcome | Unknown, cancelled, or expired job. |
+
+```json title="Manifest"
+{
+  "transactionTime": "2026-12-04T08:15:02.481Z",
+  "request": "http://localhost:9090/fhir/r4/$export",
+  "requiresAccessToken": true,
+  "output": [
+    { "type": "Observation", "url": "http://localhost:9090/fhir/r4/_operations/export/6f1c…/files/2b7e…", "count": 100000 },
+    { "type": "Observation", "url": "http://localhost:9090/fhir/r4/_operations/export/6f1c…/files/9d03…", "count": 41250 },
+    { "type": "Patient", "url": "http://localhost:9090/fhir/r4/_operations/export/6f1c…/files/c4a8…", "count": 1180 }
+  ],
+  "error": []
+}
+```
+
+- **What is exported.** The latest version of every resource of the tenant, one resource type per
+  file, as of `transactionTime`. A resource changed or deleted after that time is exported as it
+  was at that time, and one created after it is not exported. Deleted resources are left out.
+  `Binary` resources are left out.
+- **Patient, group, and patient-instance exports** contain the [Patient
+  compartment](https://hl7.org/fhir/R4/compartmentdefinition-patient.html) of their patients: the
+  Patient resources, plus every resource that references one of them through its compartment
+  parameters (for example `Observation.subject` or `Encounter.subject`).
+  - `Patient/$export` covers every patient; `Patient/{id}/$export` covers one, and returns `404`
+    if it does not exist.
+  - `Group/{id}/$export` covers the group's members at kick-off. A member counts unless it is
+    `inactive` or its `period` has not started or has ended. Only `Patient` members are followed,
+    not other types or nested groups. An unknown group returns `404`.
+  - `Group` and `List` resources are left out, since they can name other patients. So are resources
+    outside the compartment that the data refers to (`Organization`, `Practitioner`, `Medication`, …),
+    which the IG makes optional.
+  - Compartment membership is decided as of `transactionTime`, like the content. A resource that
+    referenced a covered patient then is exported, in that version, even if it was later
+    re-pointed to someone else or deleted; one that only gained such a reference afterwards is not.
+- **Files.** Each line is one resource, including `meta.versionId` and `meta.lastUpdated`. A type
+  with more than `export.maxFileResources` resources (default 100,000) is split across several
+  files. `count` is the number of resources in each file.
+- **`transactionTime`.** Pass it as `_since` on the next export to get only what changed since.
+  Before exporting, the server waits until no transaction that started before this time is still
+  open, so a write that was in flight at that moment cannot be missed; if one stays open for five
+  minutes, the job fails and can be started again. With `_since`, a resource changed after
+  `transactionTime` is included only if its version as of `transactionTime` is itself newer than
+  `_since`.
+
+### Download a file
+
+`GET` a manifest `url` returns the file as `application/fhir+ndjson`. Files are served under the
+same access control as the API (`requiresAccessToken: true`). `Range` requests are supported, so a
+client can resume an interrupted download or read a file's size from `Content-Range`.
+
+### Cancel or release a job
+
+`DELETE` on the status URL returns `202`. It stops a running job, or tells the server a completed
+job's files are no longer needed. Later status requests return `404`, and the files are deleted
+shortly after. Files of a completed job are otherwise deleted when it expires
+(`export.retention`, default 24 hours).
+
+### Execution and recovery
+
+Background workers run the job: one task per resource type, which any replica can take. A task
+writes a file and records it together with its position, so after a restart or a failure the job
+resumes after the last recorded file, without exporting a resource twice. A task that keeps failing
+is retried with backoff; after 5 attempts the job is marked `failed`.
 
 ## $reindex
 
