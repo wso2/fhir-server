@@ -109,11 +109,48 @@ persistence.igCache is enabled.
 {{- end }}
 
 {{/*
-Bulk Data $export file directory (EXPORT_DIR). A mounted volume: the root
-filesystem is read-only.
+Literal value of an environment variable as the container sees it: an extraEnv
+entry with a plain value (rendered last, so it wins), else config.env, else
+"default". Values the chart cannot see (valueFrom, extraEnvFrom) are ignored.
+Usage: include "fhir-server.envValue" (dict "root" . "name" "X" "default" "")
+*/}}
+{{- define "fhir-server.envValue" -}}
+{{- $val := toString (dig .name .default .root.Values.config.env) }}
+{{- range .root.Values.extraEnv }}
+{{- if and (eq (toString .name) $.name) (hasKey . "value") }}
+{{- $val = toString .value }}
+{{- end }}
+{{- end }}
+{{- trim $val }}
+{{- end }}
+
+{{/*
+Bulk Data $export file directory (EXPORT_DIR), /data/fhir-export unless
+overridden. A mounted volume: the root filesystem is read-only.
 */}}
 {{- define "fhir-server.exportPath" -}}
-/data/fhir-export
+{{- $dir := include "fhir-server.envValue" (dict "root" . "name" "EXPORT_DIR" "default" "") | default "/data/fhir-export" }}
+{{- if not (hasPrefix "/" $dir) }}
+{{- fail (printf "EXPORT_DIR must be an absolute path in this chart (it is a volume mount point), got %q" $dir) }}
+{{- end }}
+{{- $dir }}
+{{- end }}
+
+{{/*
+"true" when EXPORT_ENABLED turns export on, by the same rules as the server
+(true, 1, yes, on; any case, surrounding spaces ignored).
+*/}}
+{{- define "fhir-server.exportEnabled" -}}
+{{- $v := include "fhir-server.envValue" (dict "root" . "name" "EXPORT_ENABLED" "default" "false") | lower }}
+{{- ternary "true" "false" (has $v (list "true" "1" "yes" "on")) }}
+{{- end }}
+
+{{/*
+"true" when the export volume is a ReadWriteOnce PVC, which only one node can
+attach at a time.
+*/}}
+{{- define "fhir-server.exportRWO" -}}
+{{- ternary "true" "false" (and .Values.persistence.export.enabled (eq .Values.persistence.export.accessMode "ReadWriteOnce")) }}
 {{- end }}
 
 {{/*

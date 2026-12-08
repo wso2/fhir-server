@@ -123,7 +123,9 @@ persistence:
     # own emptyDir: files are lost on restart, and with more than one replica a
     # download can reach a pod that does not hold the file. Enable with
     # ReadWriteMany for several replicas. Size it for every export retained at
-    # once (EXPORT_RETENTION, default 24h), across all tenants.
+    # once (EXPORT_RETENTION, default 24h), across all tenants. With
+    # ReadWriteOnce, rollouts stop the old pod before starting the new one
+    # (maxSurge 0, maxUnavailable 1), so a single replica is briefly down.
     enabled: false
     size: 10Gi
     storageClassName: ""

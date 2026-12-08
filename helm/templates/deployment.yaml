@@ -33,8 +33,16 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
+      {{- if eq (include "fhir-server.exportRWO" .) "true" }}
+      # A ReadWriteOnce export volume attaches to one node only: stop the old
+      # pod before starting its replacement, or a replacement scheduled on
+      # another node cannot mount the volume and the rollout stalls.
+      maxSurge: 0
+      maxUnavailable: 1
+      {{- else }}
       maxSurge: {{ .Values.strategy.rollingUpdate.maxSurge }}
       maxUnavailable: {{ .Values.strategy.rollingUpdate.maxUnavailable }}
+      {{- end }}
   selector:
     matchLabels:
       {{- include "fhir-server.selectorLabels" . | nindent 6 }}
@@ -82,8 +90,10 @@ spec:
                   name: {{ include "fhir-server.databaseSecretName" . }}
                   key: {{ include "fhir-server.databaseSecretKey" . }}
             {{- range $key, $val := .Values.config.env }}
+            {{- if ne $key "EXPORT_DIR" }}
             - name: {{ $key }}
               value: {{ $val | quote }}
+            {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
