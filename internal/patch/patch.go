@@ -390,15 +390,26 @@ func setAt(doc map[string]any, parts []string, val any) {
 		return
 	}
 	var cur any = doc
-	for i, key := range parts[:len(parts)-1] {
-		_ = i
+	for _, key := range parts[:len(parts)-1] {
 		switch v := cur.(type) {
 		case map[string]any:
 			cur = v[key]
+		case []any:
+			idx, err := parseIndex(key, len(v))
+			if err != nil {
+				return
+			}
+			cur = v[idx]
 		}
 	}
-	if m, ok := cur.(map[string]any); ok {
-		m[parts[len(parts)-1]] = val
+	last := parts[len(parts)-1]
+	switch c := cur.(type) {
+	case map[string]any:
+		c[last] = val
+	case []any:
+		if idx, err := parseIndex(last, len(c)); err == nil {
+			c[idx] = val
+		}
 	}
 }
 

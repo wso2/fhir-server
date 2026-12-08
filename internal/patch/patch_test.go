@@ -308,3 +308,35 @@ func TestFhirPathToPointer(t *testing.T) {
 		}
 	}
 }
+
+func TestFHIRPatch_DeleteNestedArrayElement(t *testing.T) {
+	// Deleting from an array that sits inside another array must store the
+	// shortened slice, not leave a duplicated last element behind.
+	params := map[string]any{
+		"resourceType": "Parameters",
+		"parameter": []any{map[string]any{
+			"name": "operation",
+			"part": []any{
+				map[string]any{"name": "type", "valueCode": "delete"},
+				map[string]any{"name": "path", "valueString": "name[0].given[0]"},
+			},
+		}},
+	}
+	d := map[string]any{
+		"resourceType": "Patient",
+		"name":         []any{map[string]any{"given": []any{"Alice", "Beth"}}},
+	}
+	out, err := ApplyFHIRPatch(d, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, _ := out["name"].([]any)
+	if len(names) != 1 {
+		t.Fatalf("expected 1 name, got %d", len(names))
+	}
+	n0, _ := names[0].(map[string]any)
+	given, _ := n0["given"].([]any)
+	if len(given) != 1 || given[0] != "Beth" {
+		t.Errorf("name[0].given: got %v, want [Beth]", given)
+	}
+}
