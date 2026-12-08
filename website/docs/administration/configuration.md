@@ -141,6 +141,21 @@ Reindexing rebuilds search indexes for existing resources, so it is off by defau
 when you need it, and restrict `$reindex` to administrators at your external authorization layer:
 the server has no built-in roles. See [Reindex jobs](deployment.md#reindex-jobs).
 
+## Bulk Data export
+
+| YAML key | Environment variable | Default | Effect |
+| --- | --- | --- | --- |
+| `export.enabled` | `EXPORT_ENABLED` | `false` | Expose the [`$export`](../api/operations.md#export) routes and start the export workers. |
+| `export.dir` | `EXPORT_DIR` | `.fhir-export` | Directory for export files. Replicas must share it. |
+| `export.workers` | `EXPORT_WORKERS` | `2` | Export tasks run at once on each replica (1–64). |
+| `export.maxFileResources` | `EXPORT_MAX_FILE_RESOURCES` | `100000` | Resources per NDJSON file before a new file starts (1,000–10,000,000). |
+| `export.retention` | `EXPORT_RETENTION` | `24h` | How long a completed export's files stay available (Go duration, at least `1m`). |
+| `export.clientIdHeader` | `EXPORT_CLIENT_ID_HEADER` | Empty (off) | Header, set by your gateway, that identifies the client. When set, export requests must carry it, and a job is visible only to the client that started it. |
+
+An export returns every resource of a tenant, so it is off by default. Enable it only behind your
+external authorization layer: the server has no built-in roles. See
+[Bulk Data export](deployment.md#bulk-data-export).
+
 ## Implementation Guides
 
 | YAML key | Environment variable | Default |

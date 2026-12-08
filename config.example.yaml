@@ -88,6 +88,25 @@ searchParams:
   # Env: SEARCH_PARAM_WATCH.
   watch: false
 
+export:
+  # FHIR Bulk Data $export (system level). Off by default: an export returns
+  # every resource of a tenant, so enable it only behind access control.
+  # Env: EXPORT_ENABLED, EXPORT_DIR, EXPORT_WORKERS, EXPORT_MAX_FILE_RESOURCES,
+  # EXPORT_RETENTION, EXPORT_CLIENT_ID_HEADER.
+  enabled: false
+  # Where export files are written; replicas must share this directory.
+  # dir: .fhir-export
+  # Export tasks (one resource type each) run at once per replica (1-64).
+  # workers: 2
+  # Resources per NDJSON file before a new file starts.
+  # maxFileResources: 100000
+  # How long a completed export's files stay downloadable.
+  # retention: 24h
+  # Header, set by your gateway from the validated token, that identifies the
+  # client. When set, export requests must carry it and each job is visible
+  # only to the client that started it. Empty (default): tenant scoping only.
+  # clientIdHeader: X-Client-Id
+
 ig:
   # Implementation guides to load at startup. None are loaded by default —
   # the server runs as a plain base FHIR R4 store until you opt in here.
