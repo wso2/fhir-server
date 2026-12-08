@@ -1330,7 +1330,7 @@ func TestSearch_List(t *testing.T) {
 
 	p1, _ := s.Create(ctx, "Patient", map[string]any{"resourceType": "Patient"})
 	p2, _ := s.Create(ctx, "Patient", map[string]any{"resourceType": "Patient"})
-	s.Create(ctx, "Patient", map[string]any{"resourceType": "Patient"}) // not in list
+	p3, _ := s.Create(ctx, "Patient", map[string]any{"resourceType": "Patient"}) // not in list
 
 	list, _ := s.Create(ctx, "List", map[string]any{
 		"resourceType": "List", "status": "current", "mode": "working",
@@ -1350,6 +1350,30 @@ func TestSearch_List(t *testing.T) {
 	}
 	if res.Total != 2 {
 		t.Errorf("_list: expected 2, got %d", res.Total)
+	}
+
+	// _list combined with _id must intersect, not let _list overwrite _id.
+	p1ID, p2ID, p3ID := p1["id"].(string), p2["id"].(string), p3["id"].(string)
+	cases := []struct {
+		name string
+		ids  []string
+		want int
+	}{
+		{"id in list", []string{p1ID}, 1},
+		{"id not in list", []string{p3ID}, 0},
+		{"or-list partly in list", []string{p2ID + "," + p3ID}, 1},
+	}
+	for _, tc := range cases {
+		res, err := s.Search(ctx, store.SearchParams{
+			ResourceType: "Patient",
+			Params:       map[string][]string{"_list": {listID}, "_id": tc.ids},
+		})
+		if err != nil {
+			t.Fatalf("_list+_id (%s): %v", tc.name, err)
+		}
+		if res.Total != tc.want {
+			t.Errorf("_list+_id (%s): expected %d, got %d", tc.name, tc.want, res.Total)
+		}
 	}
 }
 
