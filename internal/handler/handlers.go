@@ -1581,9 +1581,9 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			defs := h.registry.ForResource(rt)
 			var includes []string
 			for _, d := range defs {
-				// Location.near is not implemented yet (search returns 400), so don't advertise it.
-				if rt == "Location" && d.ParamName == "near" {
-					slog.Debug("omitting unsupported search param from CapabilityStatement", "resourceType", rt, "param", d.ParamName)
+				// Special-type params (e.g. Location.near) fail closed in search, so don't advertise them.
+				if d.ParamType == "special" {
+					slog.Debug("omitting unsupported search param from CapabilityStatement", "resourceType", rt, "param", d.ParamName, "paramType", d.ParamType)
 					continue
 				}
 				sps = append(sps, map[string]any{
