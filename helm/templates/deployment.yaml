@@ -34,9 +34,9 @@ spec:
     type: RollingUpdate
     rollingUpdate:
       {{- if eq (include "fhir-server.exportRWO" .) "true" }}
-      # A ReadWriteOnce export volume attaches to one node only: stop the old
-      # pod before starting its replacement, or a replacement scheduled on
-      # another node cannot mount the volume and the rollout stalls.
+      # A ReadWriteOnce (one node) or ReadWriteOncePod (one pod) export volume:
+      # stop the old pod before starting its replacement, or the replacement
+      # cannot mount the volume and the rollout stalls.
       maxSurge: 0
       maxUnavailable: 1
       {{- else }}

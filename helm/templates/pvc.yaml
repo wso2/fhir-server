@@ -37,9 +37,9 @@ spec:
       storage: {{ .Values.persistence.igCache.size }}
 {{- end }}
 {{- if .Values.persistence.export.enabled }}
-{{- if eq .Values.persistence.export.accessMode "ReadWriteOnce" }}
+{{- if eq (include "fhir-server.exportRWO" .) "true" }}
 {{- if gt (int (include "fhir-server.maxReplicas" .)) 1 }}
-{{- fail "persistence.export.accessMode=ReadWriteOnce can only be attached to one node at a time, but replicaCount/autoscaling.maxReplicas allows more than one replica -- every pod mounts this same PVC, so a replica scheduled on another node would stay Pending. Use accessMode=ReadWriteMany, or keep replicas at 1." }}
+{{- fail (printf "persistence.export.accessMode=%s can only be used by one node (ReadWriteOnce) or one pod (ReadWriteOncePod) at a time, but replicaCount/autoscaling.maxReplicas allows more than one replica -- every pod mounts this same PVC, so another replica would stay Pending. Use accessMode=ReadWriteMany, or keep replicas at 1." .Values.persistence.export.accessMode) }}
 {{- end }}
 {{- end }}
 ---

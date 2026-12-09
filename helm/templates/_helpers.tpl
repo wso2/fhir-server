@@ -129,6 +129,11 @@ Bulk Data $export file directory (EXPORT_DIR), /data/fhir-export unless
 overridden. A mounted volume: the root filesystem is read-only.
 */}}
 {{- define "fhir-server.exportPath" -}}
+{{- range .Values.extraEnv }}
+{{- if and (eq (toString .name) "EXPORT_DIR") (not (hasKey . "value")) }}
+{{- fail "extraEnv sets EXPORT_DIR without a literal value (valueFrom?): the chart mounts the export volume at EXPORT_DIR, so it must know the path when rendering. Set it with value, or in config.env." }}
+{{- end }}
+{{- end }}
 {{- $dir := include "fhir-server.envValue" (dict "root" . "name" "EXPORT_DIR" "default" "") | default "/data/fhir-export" }}
 {{- if not (hasPrefix "/" $dir) }}
 {{- fail (printf "EXPORT_DIR must be an absolute path in this chart (it is a volume mount point), got %q" $dir) }}
@@ -146,11 +151,11 @@ overridden. A mounted volume: the root filesystem is read-only.
 {{- end }}
 
 {{/*
-"true" when the export volume is a ReadWriteOnce PVC, which only one node can
-attach at a time.
+"true" when the export volume is a PVC that one node (ReadWriteOnce) or one pod
+(ReadWriteOncePod) can use at a time.
 */}}
 {{- define "fhir-server.exportRWO" -}}
-{{- ternary "true" "false" (and .Values.persistence.export.enabled (eq .Values.persistence.export.accessMode "ReadWriteOnce")) }}
+{{- ternary "true" "false" (and .Values.persistence.export.enabled (has .Values.persistence.export.accessMode (list "ReadWriteOnce" "ReadWriteOncePod"))) }}
 {{- end }}
 
 {{/*
