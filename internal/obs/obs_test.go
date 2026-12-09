@@ -193,3 +193,43 @@ func TestMiddleware_KeepsResponseController(t *testing.T) {
 		t.Errorf("SetWriteDeadline through the middleware: %s", b)
 	}
 }
+
+func TestMiddleware_NonStandardMethodsShareOneLabel(t *testing.T) {
+	h := testRouter(true)
+	methods := func() map[string]float64 {
+		t.Helper()
+		families, err := prometheus.DefaultGatherer.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]float64{}
+		for _, f := range families {
+			if f.GetName() != "fhir_request_total" {
+				continue
+			}
+			for _, m := range f.GetMetric() {
+				for _, l := range m.GetLabel() {
+					if l.GetName() == "method" {
+						got[l.GetValue()] += m.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		return got
+	}
+	before := methods()["OTHER"]
+
+	for _, m := range []string{"FOO1", "FOO2"} {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(m, "/fhir/r4/Patient/mrn-0001", nil))
+	}
+
+	after := methods()
+	if got := after["OTHER"] - before; got != 2 {
+		t.Errorf("OTHER count grew by %v, want 2", got)
+	}
+	for _, m := range []string{"FOO1", "FOO2"} {
+		if _, ok := after[m]; ok {
+			t.Errorf("method %q recorded as its own label value", m)
+		}
+	}
+}

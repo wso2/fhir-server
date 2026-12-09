@@ -95,14 +95,15 @@ func Middleware(opts Options) func(http.Handler) http.Handler {
 			// Routing has run, so the pattern is complete now.
 			route := routePattern(r)
 			if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
-				span.SetName(r.Method + " " + route)
+				span.SetName(methodLabel(r.Method) + " " + route)
 				span.SetAttributes(attribute.String("http.route", route))
 			}
 			if opts.MetricsEnabled {
 				code := strconv.Itoa(rec.status)
 				rt := resourceTypeLabel(r, opts.IsResourceType)
-				requestDuration.WithLabelValues(r.Method, route, rt, code).Observe(time.Since(start).Seconds())
-				requestTotal.WithLabelValues(r.Method, route, rt, code).Inc()
+				method := methodLabel(r.Method)
+				requestDuration.WithLabelValues(method, route, rt, code).Observe(time.Since(start).Seconds())
+				requestTotal.WithLabelValues(method, route, rt, code).Inc()
 			}
 		})
 		// The span starts before routing, so it is named after the method
@@ -112,6 +113,17 @@ func Middleware(opts Options) func(http.Handler) http.Handler {
 			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method }),
 		)
 	}
+}
+
+// methodLabel returns the request method, or "OTHER" for a method that is not
+// a standard HTTP method.
+func methodLabel(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodOptions, http.MethodConnect, http.MethodTrace:
+		return m
+	}
+	return "OTHER"
 }
 
 // resourceTypeLabel returns the request's {resourceType} URL value if it is a

@@ -42,7 +42,8 @@ and tenant names appear as `{resourceType}`, `{id}` and `{tenant}`, and a reques
 route is counted as `unmatched`. `resource_type` carries the resource type of the request
 (`Patient`, `Observation`, ...) so you can break traffic and latency down per type; it is `other`
 for a name that is not an R4 resource type, and empty for routes without one, such as `/metadata`.
-The number of series is therefore bounded by the server's routes and the R4 resource types,
+`method` is the HTTP method, or `OTHER` for a non-standard one.
+The number of series is therefore bounded by the server's routes, the HTTP methods and the R4 resource types,
 whatever URLs clients send, and the metrics do not reveal tenant names. Break traffic down per
 tenant from your gateway or access logs instead.
 

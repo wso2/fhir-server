@@ -1062,6 +1062,9 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockSearchParamCode(ctx, tx, code); err != nil {
+		return err
+	}
 
 	// Read previously persisted resource_types for this code so we can drop
 	// any that have been removed from base in this update. Without this,
@@ -1176,6 +1179,17 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 	return nil
 }
 
+// lockSearchParamCode serializes changes to the definitions of one code until
+// tx ends. Definitions of a code can belong to several tenants, and the upsert
+// locks a conflicting row before it checks the owner, so two syncs that each
+// hold their own rows would otherwise wait on each other.
+func lockSearchParamCode(ctx context.Context, tx pgx.Tx, code string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "search_param_definitions:"+code); err != nil {
+		return fmt.Errorf("lock search param %s: %w", code, err)
+	}
+	return nil
+}
+
 // deleteCustomDefinitions deletes owner's custom definitions of code on the
 // given resource types and returns the resource types it actually deleted.
 // Base and IG definitions (is_custom = FALSE) and other tenants' custom
@@ -1243,6 +1257,9 @@ func (s *Store) DeleteSearchParameter(ctx context.Context, resourceID string) er
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockSearchParamCode(ctx, tx, code); err != nil {
+		return err
+	}
 	// Remove from the shared registry only what was deleted: a code that
 	// matches a base or IG definition, or another tenant's custom definition,
 	// deletes nothing, and that definition must stay in memory as it stays in

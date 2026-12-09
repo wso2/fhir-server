@@ -335,6 +335,10 @@ func fetchURL(url, name, version string, opts LoadOptions) ([]byte, error) {
 	// Serve from cache if available
 	if cachePath != "" {
 		if data, err := os.ReadFile(cachePath); err == nil {
+			// Entries written by earlier releases can be world-readable.
+			if fi, serr := os.Stat(cachePath); serr == nil && fi.Mode().Perm()&0o077 != 0 {
+				_ = os.Chmod(cachePath, 0o600)
+			}
 			slog.Debug("serving IG from cache", "path", cachePath)
 			return data, nil
 		}
