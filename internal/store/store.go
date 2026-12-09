@@ -20,6 +20,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -1098,18 +1099,31 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 	}
 	targetTypes := strings.Join(targets, "|")
 
+	// The registry is shared by every tenant, so it must only take what the
+	// database took: the upsert leaves base and IG definitions (is_custom =
+	// FALSE) alone, and RETURNING reports a row only when it inserted or
+	// updated one. A SearchParameter whose code matches a built-in definition
+	// therefore changes nothing, in the database or in memory.
 	var defs []searchparam.Definition
+	var skipped []string
 	for rt := range newBases {
-		if _, err := tx.Exec(ctx, `
+		var stored string
+		err := tx.QueryRow(ctx, `
 			INSERT INTO search_param_definitions (resource_type, param_name, param_type, fhirpath_expr, is_custom, target_types)
 			VALUES ($1, $2, $3, $4, TRUE, $5)
 			ON CONFLICT (resource_type, param_name)
 			DO UPDATE SET param_type = EXCLUDED.param_type,
 			              fhirpath_expr = EXCLUDED.fhirpath_expr,
 			              target_types = EXCLUDED.target_types
-			WHERE search_param_definitions.is_custom = TRUE`,
+			WHERE search_param_definitions.is_custom = TRUE
+			RETURNING resource_type`,
 			rt, code, paramType, expression, targetTypes,
-		); err != nil {
+		).Scan(&stored)
+		if errors.Is(err, pgx.ErrNoRows) {
+			skipped = append(skipped, rt)
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("upsert search param %s.%s: %w", rt, code, err)
 		}
 		defs = append(defs, searchparam.Definition{
@@ -1131,11 +1145,7 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 		}
 	}
 	if len(dropped) > 0 {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM search_param_definitions
-			 WHERE param_name = $1 AND is_custom = TRUE AND resource_type = ANY($2)`,
-			code, dropped,
-		); err != nil {
+		if dropped, err = deleteCustomDefinitions(ctx, tx, code, dropped); err != nil {
 			return fmt.Errorf("delete stale search param defs for %s: %w", code, err)
 		}
 	}
@@ -1155,7 +1165,28 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 	for _, rt := range dropped {
 		s.registry.Remove(rt, code)
 	}
+	if len(skipped) > 0 {
+		slog.Warn("custom search parameter not applied: a built-in definition has the same code",
+			"code", code, "resourceTypes", skipped)
+	}
 	return nil
+}
+
+// deleteCustomDefinitions deletes the custom definitions of code on the given
+// resource types and returns the resource types it actually deleted. Base and
+// IG definitions (is_custom = FALSE) are never deleted, so callers must remove
+// only the returned types from the shared registry.
+func deleteCustomDefinitions(ctx context.Context, tx pgx.Tx, code string, resourceTypes []string) ([]string, error) {
+	rows, err := tx.Query(ctx,
+		`DELETE FROM search_param_definitions
+		 WHERE param_name = $1 AND is_custom = TRUE AND resource_type = ANY($2)
+		 RETURNING resource_type`,
+		code, resourceTypes,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // DeleteSearchParameter removes a custom SearchParameter by resource ID.
@@ -1206,10 +1237,11 @@ func (s *Store) DeleteSearchParameter(ctx context.Context, resourceID string) er
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM search_param_definitions WHERE param_name = $1 AND is_custom = TRUE AND resource_type = ANY($2)`,
-		code, bases,
-	); err != nil {
+	// Remove from the shared registry only what was deleted: a code that
+	// matches a base or IG definition deletes nothing, and the built-in
+	// definition must stay in memory as it stays in the database.
+	deleted, err := deleteCustomDefinitions(ctx, tx, code, bases)
+	if err != nil {
 		return err
 	}
 	if err := searchparam.NotifyChange(ctx, tx, "deleted custom search parameter "+code); err != nil {
@@ -1221,10 +1253,12 @@ func (s *Store) DeleteSearchParameter(ctx context.Context, resourceID string) er
 
 	// Update the in-memory registry only after the DB delete commits so the
 	// two stores never diverge in the direction of "registry missing, DB has it."
-	for _, rt := range bases {
+	for _, rt := range deleted {
 		s.registry.Remove(rt, code)
 	}
-	slog.Info("removed custom search parameter", "code", code)
+	if len(deleted) > 0 {
+		slog.Info("removed custom search parameter", "code", code, "resourceTypes", deleted)
+	}
 	return nil
 }
 

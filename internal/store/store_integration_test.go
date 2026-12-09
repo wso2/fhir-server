@@ -2230,6 +2230,120 @@ func TestDeleteSearchParameter_RemovesFromRegistry(t *testing.T) {
 	}
 }
 
+// A SearchParameter whose code matches a base definition must not replace it in
+// the registry, which every tenant shares: the database keeps the base row, so
+// the registry must too.
+func TestSyncSearchParameter_LeavesBuiltInDefinition(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	s := store.New(pool, reg)
+	ctx := context.Background()
+
+	before, ok := reg.Lookup("Patient", "identifier")
+	if !ok || before.IsCustom {
+		t.Fatalf("seeded registry: Patient.identifier = %+v, %v; want a base definition", before, ok)
+	}
+	for _, typ := range []string{"token", "string"} {
+		if err := s.SyncSearchParameter(ctx, map[string]any{
+			"resourceType": "SearchParameter",
+			"code":         "identifier",
+			"type":         typ,
+			"base":         []any{"Patient"},
+			"expression":   "Patient.gender",
+		}); err != nil {
+			t.Fatalf("SyncSearchParameter (%s): %v", typ, err)
+		}
+		after, ok := reg.Lookup("Patient", "identifier")
+		if !ok || after.FHIRPath != before.FHIRPath || after.ParamType != before.ParamType || after.IsCustom {
+			t.Errorf("type %s: Patient.identifier = %+v, %v; want unchanged %+v", typ, after, ok, before)
+		}
+	}
+}
+
+// With several bases, the ones without a built-in definition are still added.
+func TestSyncSearchParameter_AddsOnlyBasesWithoutBuiltIn(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	s := store.New(pool, reg)
+	ctx := context.Background()
+
+	if err := s.SyncSearchParameter(ctx, map[string]any{
+		"resourceType": "SearchParameter",
+		"code":         "gender",
+		"type":         "token",
+		"base":         []any{"Patient", "Observation"},
+		"expression":   "Patient.gender | Observation.extension('http://example.com/gender')",
+	}); err != nil {
+		t.Fatalf("SyncSearchParameter: %v", err)
+	}
+	if def, _ := reg.Lookup("Patient", "gender"); def.IsCustom {
+		t.Errorf("Patient.gender replaced by the custom definition: %+v", def)
+	}
+	if def, ok := reg.Lookup("Observation", "gender"); !ok || !def.IsCustom {
+		t.Errorf("Observation.gender = %+v, %v; want the custom definition", def, ok)
+	}
+}
+
+// Narrowing a custom SearchParameter's base still removes the dropped type.
+func TestSyncSearchParameter_NarrowingBaseRemovesDroppedType(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	s := store.New(pool, reg)
+	ctx := context.Background()
+
+	sp := func(bases ...any) map[string]any {
+		return map[string]any{
+			"resourceType": "SearchParameter",
+			"code":         "narrow-me",
+			"type":         "string",
+			"base":         bases,
+			"expression":   "Patient.extension('http://example.com/n') | Observation.extension('http://example.com/n')",
+		}
+	}
+	if err := s.SyncSearchParameter(ctx, sp("Patient", "Observation")); err != nil {
+		t.Fatalf("SyncSearchParameter: %v", err)
+	}
+	if err := s.SyncSearchParameter(ctx, sp("Patient")); err != nil {
+		t.Fatalf("SyncSearchParameter (narrowed): %v", err)
+	}
+	if _, ok := reg.Lookup("Patient", "narrow-me"); !ok {
+		t.Error("Patient.narrow-me removed; want it kept")
+	}
+	if _, ok := reg.Lookup("Observation", "narrow-me"); ok {
+		t.Error("Observation.narrow-me kept; want it removed after narrowing")
+	}
+}
+
+// Deleting a SearchParameter whose code matches a base definition must not
+// remove the base definition from the registry.
+func TestDeleteSearchParameter_LeavesBuiltInDefinition(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	s := store.New(pool, reg)
+	ctx := context.Background()
+
+	spBody := map[string]any{
+		"resourceType": "SearchParameter",
+		"code":         "identifier",
+		"type":         "token",
+		"base":         []any{"Patient"},
+		"expression":   "Patient.identifier",
+	}
+	created, err := s.Create(ctx, "SearchParameter", spBody)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := s.SyncSearchParameter(ctx, spBody); err != nil {
+		t.Fatalf("SyncSearchParameter: %v", err)
+	}
+	if err := s.DeleteSearchParameter(ctx, created["id"].(string)); err != nil {
+		t.Fatalf("DeleteSearchParameter: %v", err)
+	}
+	if def, ok := reg.Lookup("Patient", "identifier"); !ok || def.IsCustom {
+		t.Errorf("Patient.identifier = %+v, %v; want the base definition kept", def, ok)
+	}
+}
+
 // ─── Concurrency ──────────────────────────────────────────────────────────────
 
 // TestConcurrent_Updates fires N concurrent PUTs to the same resource and
