@@ -131,6 +131,15 @@ their copy over PostgreSQL `LISTEN/NOTIFY` instead of staying stale until a rest
 search parameters](../api/search.md#custom-search-parameters). It is off by default, so a
 single-node deployment is unaffected; enable it when running more than one replica.
 
+## Metrics
+
+| YAML key | Environment variable | Default | Effect |
+| --- | --- | --- | --- |
+| `metrics.enabled` | `METRICS_ENABLED` | `false` | Serve Prometheus metrics at `/metrics` and record per-request metrics. |
+
+Enable it when a Prometheus scraper is set up, and let only the scraper reach `/metrics`: it has no
+authentication of its own. See [Observability](./observability.md#metrics).
+
 ## Reindex jobs
 
 | YAML key | Environment variable | Default | Effect |

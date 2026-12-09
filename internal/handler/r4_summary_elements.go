@@ -169,3 +169,10 @@ var r4SummaryElements = map[string][]string{
 	"VerificationResult":                {"id", "meta", "implicitRules", "target", "targetLocation", "need", "status", "statusDate", "validationType", "validationProcess", "failureAction", "primarySource.modifierExtension", "primarySource.type", "primarySource.communicationMethod", "primarySource.canPushUpdates", "attestation.modifierExtension", "attestation.who", "attestation.onBehalfOf", "attestation.communicationMethod", "attestation.date", "validator.modifierExtension"},
 	"VisionPrescription":                {"id", "meta", "implicitRules", "status", "created", "patient", "dateWritten", "prescriber", "lensSpecification", "lensSpecification.modifierExtension", "lensSpecification.product", "lensSpecification.eye", "lensSpecification.prism.modifierExtension"},
 }
+
+// isR4ResourceType reports whether name is a concrete R4 resource type: every
+// one has an entry above, as do the abstract Resource and DomainResource.
+func isR4ResourceType(name string) bool {
+	_, ok := r4SummaryElements[name]
+	return ok && name != "Resource" && name != "DomainResource"
+}

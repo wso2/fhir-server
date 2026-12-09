@@ -57,6 +57,9 @@ type Options struct {
 	// Controlled by REINDEX_ENABLED; default off. Reindexing should be an
 	// administrator-only operation, so enable it deliberately.
 	ReindexEnabled bool
+	// MetricsEnabled serves GET /metrics and records per-request Prometheus
+	// metrics. Controlled by METRICS_ENABLED; default off.
+	MetricsEnabled bool
 	// ExportEnabled exposes the Bulk Data $export routes and advertises the
 	// operation. Controlled by EXPORT_ENABLED; default off. An export returns
 	// every resource of a tenant, so enable it only behind access control.
@@ -71,19 +74,21 @@ type Options struct {
 // behavior; when omitted, profile validation is off and base FHIR R4 validation
 // is on.
 func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, baseURL string, igReady *atomic.Int32, opts ...Options) http.Handler {
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
 	r := chi.NewRouter()
 	r.Use(middleware.RealIP)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Recoverer)
-	r.Use(obs.Middleware)
+	r.Use(obs.Middleware(obs.Options{MetricsEnabled: opt.MetricsEnabled, IsResourceType: isR4ResourceType}))
 
-	// Prometheus metrics endpoint — outside the FHIR base path so it can be
-	// scraped without traversing the FHIR middleware stack.
-	r.Get("/metrics", obs.MetricsHandler().ServeHTTP)
-
-	var opt Options
-	if len(opts) > 0 {
-		opt = opts[0]
+	// Prometheus metrics endpoint, when enabled — outside the FHIR base path so
+	// it can be scraped without traversing the FHIR middleware stack.
+	if opt.MetricsEnabled {
+		r.Get("/metrics", obs.MetricsHandler().ServeHTTP)
 	}
 	maxBodyBytes := opt.MaxRequestBodyBytes
 	if maxBodyBytes <= 0 {

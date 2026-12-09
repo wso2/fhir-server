@@ -17,9 +17,12 @@
 // Package obs wires up Prometheus metrics and OpenTelemetry tracing for the
 // FHIR server.
 //
-// Prometheus: a /metrics endpoint exposes a standard http_request_duration_seconds
-// histogram with labels {method, route, status_code}, plus fhir_request_total
-// (a counter replica for easy dashboarding).
+// Prometheus (opt-in, METRICS_ENABLED): a /metrics endpoint exposes an
+// http_request_duration_seconds histogram with labels {method, route,
+// resource_type, status_code}, plus fhir_request_total (a counter replica for
+// easy dashboarding). The route label is the router's matched route pattern and
+// resource_type is a known FHIR resource type or "other", so the number of
+// series is bounded by the routes and types, not by the URLs clients send.
 //
 // OTEL: trace spans are emitted for every incoming HTTP request. The TracerProvider
 // is a no-op by default (zero overhead without an exporter configured). Set
@@ -28,12 +31,11 @@
 package obs
 
 import (
-	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -46,51 +48,99 @@ import (
 var (
 	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "http_request_duration_seconds",
-		Help:    "Histogram of HTTP request durations, labelled by method, route, and status.",
+		Help:    "Histogram of HTTP request durations, labelled by method, route, resource type, and status.",
 		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
-	}, []string{"method", "route", "status_code"})
+	}, []string{"method", "route", "resource_type", "status_code"})
 
 	requestTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "fhir_request_total",
 		Help: "Total number of FHIR HTTP requests.",
-	}, []string{"method", "route", "status_code"})
+	}, []string{"method", "route", "resource_type", "status_code"})
 )
+
+// Options configures Middleware.
+type Options struct {
+	// MetricsEnabled records the per-request Prometheus metrics.
+	MetricsEnabled bool
+	// IsResourceType reports whether a {resourceType} URL value is a known FHIR
+	// resource type. Known types are reported in the resource_type label as
+	// is; anything else as "other", so made-up types do not add series. Nil
+	// reports every value as "other".
+	IsResourceType func(string) bool
+}
 
 // MetricsHandler returns the Prometheus /metrics HTTP handler.
 func MetricsHandler() http.Handler { return promhttp.Handler() }
 
-// Middleware wraps an HTTP handler with:
-//   - OTel span per request (attributes: http.method, http.route, http.status_code)
-//   - Prometheus duration histogram + request counter
+// Middleware returns the per-request instrumentation:
+//   - an OTel span per request, named "<method> <route>" once routing is done
+//   - when opts.MetricsEnabled, the Prometheus duration histogram and request
+//     counter
 //
-// routePattern should be the chi route template (e.g. "/fhir/r4/{resourceType}/{id}")
-// for high-cardinality-safe labelling. When empty the raw URL path is truncated and
-// sanitised (fallback only; prefer always passing a pattern).
-func Middleware(next http.Handler) http.Handler {
-	// Wrap with OTel first so span is started before the recorder.
-	otelWrapped := otelhttp.NewHandler(next, "fhir-server",
-		otelhttp.WithTracerProvider(otel.GetTracerProvider()),
-		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return r.Method + " " + sanitisePath(r.URL.Path)
-		}),
-	)
+// The route is chi's matched route pattern (for example
+// "/t/{tenant}/fhir/r4/{resourceType}/{id}"), never the raw URL path: ids,
+// tenant names and made-up paths do not create new label values, so the
+// series stay bounded however many distinct URLs clients send. A request no
+// route matched is labelled "unmatched". The resource_type label carries the
+// {resourceType} URL value when it is a known type, "other" when it is not,
+// and is empty for routes without one. Install it on the chi router whose
+// routes it should report.
+func Middleware(opts Options) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		instrumented := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		otelWrapped.ServeHTTP(rec, r)
-		dur := time.Since(start).Seconds()
+			// Routing has run, so the pattern is complete now.
+			route := routePattern(r)
+			if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+				span.SetName(r.Method + " " + route)
+				span.SetAttributes(attribute.String("http.route", route))
+			}
+			if opts.MetricsEnabled {
+				code := strconv.Itoa(rec.status)
+				rt := resourceTypeLabel(r, opts.IsResourceType)
+				requestDuration.WithLabelValues(r.Method, route, rt, code).Observe(time.Since(start).Seconds())
+				requestTotal.WithLabelValues(r.Method, route, rt, code).Inc()
+			}
+		})
+		// The span starts before routing, so it is named after the method
+		// only, then renamed above.
+		return otelhttp.NewHandler(instrumented, "fhir-server",
+			otelhttp.WithTracerProvider(otel.GetTracerProvider()),
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method }),
+		)
+	}
+}
 
-		route := sanitisePath(r.URL.Path)
-		code := strconv.Itoa(rec.status)
-		requestDuration.WithLabelValues(r.Method, route, code).Observe(dur)
-		requestTotal.WithLabelValues(r.Method, route, code).Inc()
+// resourceTypeLabel returns the request's {resourceType} URL value if it is a
+// known resource type, "other" if it is not, and "" when the route has none.
+func resourceTypeLabel(r *http.Request, known func(string) bool) string {
+	rctx := chi.RouteContext(r.Context())
+	if rctx == nil {
+		return ""
+	}
+	rt := rctx.URLParam("resourceType")
+	switch {
+	case rt == "":
+		return ""
+	case known != nil && known(rt):
+		return rt
+	default:
+		return "other"
+	}
+}
 
-		// Add status attribute to the active span if one was started.
-		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
-			span.SetAttributes(attribute.Int("http.status_code", rec.status))
+// routePattern returns the chi route pattern the request matched, or
+// "unmatched".
+func routePattern(r *http.Request) string {
+	if rctx := chi.RouteContext(r.Context()); rctx != nil {
+		if p := rctx.RoutePattern(); p != "" {
+			return p
 		}
-	})
+	}
+	return "unmatched"
 }
 
 type statusRecorder struct {
@@ -103,32 +153,6 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
-// sanitisePath converts a URL path to a low-cardinality route label by
-// replacing UUID-like and numeric segments with "{id}", resource version
-// segments with "/_history/{vid}", etc.  This is a best-effort heuristic for
-// when the chi route pattern isn't available.
-func sanitisePath(p string) string {
-	parts := strings.Split(strings.Trim(p, "/"), "/")
-	out := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		switch {
-		case isUUID(seg) || isNumeric(seg):
-			out = append(out, "{id}")
-		default:
-			out = append(out, seg)
-		}
-	}
-	return "/" + strings.Join(out, "/")
-}
-
-func isUUID(s string) bool {
-	return len(s) == 36 && strings.Count(s, "-") == 4
-}
-
-func isNumeric(s string) bool {
-	if s == "" {
-		return false
-	}
-	_, err := fmt.Sscanf(s, "%d", new(int))
-	return err == nil
-}
+// Unwrap lets http.ResponseController reach the underlying writer (to flush or
+// change deadlines).
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

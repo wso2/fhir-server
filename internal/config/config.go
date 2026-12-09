@@ -51,6 +51,7 @@ type Config struct {
 	SearchParams   SearchParamsConfig
 	Reindex        ReindexConfig
 	Export         ExportConfig
+	Metrics        MetricsConfig
 	TerminologyURL string // base URL of the FHIR terminology server for :in/:not-in (empty = disabled)
 	CreateTables   bool   // create database tables on startup (requires a DB role with DDL privileges; default off)
 
@@ -118,6 +119,15 @@ type ReindexConfig struct {
 	// Off by default: reindexing rewrites search indexes for existing resources,
 	// so it should be enabled deliberately and restricted to administrators.
 	// Env: REINDEX_ENABLED.
+	Enabled bool
+}
+
+// MetricsConfig groups the Prometheus metrics settings.
+type MetricsConfig struct {
+	// Enabled serves GET /metrics and records per-request metrics. Off by
+	// default: nothing reads them unless a Prometheus scraper is set up, and
+	// the endpoint has no authentication of its own, so keep it off the public
+	// gateway when enabled. Env: METRICS_ENABLED.
 	Enabled bool
 }
 
@@ -222,6 +232,12 @@ type FileConfig struct {
 	Reindex struct {
 		Enabled *bool `yaml:"enabled"`
 	} `yaml:"reindex"`
+
+	// Prometheus metrics settings. Pointer so an absent key is distinguishable
+	// from an explicit `false`.
+	Metrics struct {
+		Enabled *bool `yaml:"enabled"`
+	} `yaml:"metrics"`
 
 	// Bulk Data $export settings. Pointers so an absent key is distinguishable
 	// from an explicit value.
@@ -403,6 +419,11 @@ func resolve(fc *FileConfig) (*Config, error) {
 		return nil, err
 	}
 
+	metricsEnabled, err := resolveBoolSetting(false, fc.Metrics.Enabled, "METRICS_ENABLED")
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
 		DatabaseURL:         dbURL,
 		Port:                serverPort,
@@ -416,6 +437,7 @@ func resolve(fc *FileConfig) (*Config, error) {
 		SearchParams:        SearchParamsConfig{Watch: searchParamsWatch},
 		Reindex:             ReindexConfig{Enabled: reindexEnabled},
 		Export:              export,
+		Metrics:             MetricsConfig{Enabled: metricsEnabled},
 		TerminologyURL:      terminologyURL,
 		CreateTables:        createTables,
 		ReadTimeout:         readTimeout,
