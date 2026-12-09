@@ -122,6 +122,7 @@ func ApplyFHIRPatch(doc map[string]any, params map[string]any) (map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	resourceType, _ := doc["resourceType"].(string)
 	parameters, _ := params["parameter"].([]any)
 	for i, raw := range parameters {
 		p, ok := raw.(map[string]any)
@@ -138,7 +139,7 @@ func ApplyFHIRPatch(doc map[string]any, params map[string]any) (map[string]any, 
 			return nil, fmt.Errorf("parameter %d: missing path", i)
 		}
 		// Convert FHIRPath to JSON Pointer (simple: replace '.' with '/')
-		ptr := fhirPathToPointer(path)
+		ptr := fhirPathToPointer(path, resourceType)
 
 		switch opType {
 		case "replace":
@@ -167,7 +168,7 @@ func ApplyFHIRPatch(doc map[string]any, params map[string]any) (map[string]any, 
 				if sv == "" {
 					return nil, fmt.Errorf("FHIR Patch move: missing source part")
 				}
-				srcPtr = fhirPathToPointer(sv)
+				srcPtr = fhirPathToPointer(sv, resourceType)
 			case float64:
 				srcPtr = fmt.Sprintf("%s/%d", ptr, int(sv))
 			default:
@@ -389,15 +390,26 @@ func setAt(doc map[string]any, parts []string, val any) {
 		return
 	}
 	var cur any = doc
-	for i, key := range parts[:len(parts)-1] {
-		_ = i
+	for _, key := range parts[:len(parts)-1] {
 		switch v := cur.(type) {
 		case map[string]any:
 			cur = v[key]
+		case []any:
+			idx, err := parseIndex(key, len(v))
+			if err != nil {
+				return
+			}
+			cur = v[idx]
 		}
 	}
-	if m, ok := cur.(map[string]any); ok {
-		m[parts[len(parts)-1]] = val
+	last := parts[len(parts)-1]
+	switch c := cur.(type) {
+	case map[string]any:
+		c[last] = val
+	case []any:
+		if idx, err := parseIndex(last, len(c)); err == nil {
+			c[idx] = val
+		}
 	}
 }
 
@@ -476,15 +488,17 @@ func fhirParamValue(parts map[string]any) any {
 }
 
 // fhirPathToPointer converts a simple FHIRPath to a JSON Pointer by:
-//   - stripping the resource type prefix (Patient.active → /active)
+//   - stripping the resource type prefix when it matches resourceType
+//     (Patient.active → /active); relative paths keep every segment
+//     (name[0].family → /name/0/family)
 //   - converting dots to slashes
 //   - converting [n] array indexers to /n
 //
 // This is an approximation; full FHIRPath semantics are not supported.
-func fhirPathToPointer(path string) string {
+func fhirPathToPointer(path, resourceType string) string {
 	// Strip resource-type prefix if present.
-	if i := strings.IndexByte(path, '.'); i >= 0 {
-		path = path[i+1:]
+	if resourceType != "" {
+		path = strings.TrimPrefix(path, resourceType+".")
 	}
 	// Convert [n] → /n, then . → /
 	path = strings.ReplaceAll(path, "[", "/")
