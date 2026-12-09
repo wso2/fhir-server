@@ -50,6 +50,7 @@ type Config struct {
 	Validation     ValidationConfig
 	SearchParams   SearchParamsConfig
 	Reindex        ReindexConfig
+	Subscriptions  SubscriptionsConfig
 	Export         ExportConfig
 	TerminologyURL string // base URL of the FHIR terminology server for :in/:not-in (empty = disabled)
 	CreateTables   bool   // create database tables on startup (requires a DB role with DDL privileges; default off)
@@ -223,6 +224,7 @@ type FileConfig struct {
 		Enabled *bool `yaml:"enabled"`
 	} `yaml:"reindex"`
 
+	Subscriptions fileSubscriptions `yaml:"subscriptions"`
 	// Bulk Data $export settings. Pointers so an absent key is distinguishable
 	// from an explicit value.
 	Export struct {
@@ -398,6 +400,10 @@ func resolve(fc *FileConfig) (*Config, error) {
 		return nil, err
 	}
 
+	subscriptions, err := resolveSubscriptions(fc.Subscriptions)
+	if err != nil {
+		return nil, err
+	}
 	export, err := resolveExport(fc)
 	if err != nil {
 		return nil, err
@@ -415,6 +421,7 @@ func resolve(fc *FileConfig) (*Config, error) {
 		Validation:          validation,
 		SearchParams:        SearchParamsConfig{Watch: searchParamsWatch},
 		Reindex:             ReindexConfig{Enabled: reindexEnabled},
+		Subscriptions:       subscriptions,
 		Export:              export,
 		TerminologyURL:      terminologyURL,
 		CreateTables:        createTables,

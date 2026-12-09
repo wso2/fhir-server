@@ -31,6 +31,7 @@ import (
 	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/index"
 	"github.com/wso2/fhir-server/internal/searchparam"
+	"github.com/wso2/fhir-server/internal/subscription"
 	"github.com/wso2/fhir-server/internal/tenant"
 	"github.com/wso2/fhir-server/internal/terminology"
 )
@@ -88,6 +89,7 @@ type Store struct {
 	tuning       SearchTuning
 	writeTuning  WriteTuning
 	refIntegrity RefIntegrity
+	matchEvents  *matchPublisher
 	// exportStorage is where $export files go; nil leaves export disabled.
 	exportStorage exportstore.Storage
 	exportTuning  ExportTuning
@@ -229,6 +231,12 @@ type bundleWriter struct {
 	refs    map[string][]pendingRef // outgoing local refs of each written resource
 	deletes map[string][2]string    // (resourceType, id) soft-deleted in this transaction
 
+	// subTrees are the Subscription matching trees this transaction has locked,
+	// by resource type; flushAndVerify writes back the changed ones.
+	subTrees map[string]*subTree
+
+	matchWrites []matchWrite
+
 	maxRowsPerStmt   int
 	maxRowsPerBundle int
 }
@@ -326,6 +334,9 @@ func (w *bundleWriter) flush(ctx context.Context, tx pgx.Tx) error {
 // write path (single CRUD and Bundle processing) funnels through this so no
 // path can skip enforcement.
 func (s *Store) flushAndVerify(ctx context.Context, tx pgx.Tx, w *bundleWriter) error {
+	if err := saveSubscriptionTrees(ctx, tx, w); err != nil {
+		return err
+	}
 	if err := w.flush(ctx, tx); err != nil {
 		return err
 	}
@@ -357,7 +368,7 @@ func (s *Store) Create(ctx context.Context, resourceType string, body map[string
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, err
 	}
 
@@ -390,6 +401,12 @@ func (s *Store) createInTx(ctx context.Context, tx pgx.Tx, resourceType string, 
 	now := time.Now().UTC()
 	body = setMeta(body, 1, now)
 
+	if resourceType == subscriptionType {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, nil, body); err != nil {
+			return nil, err
+		}
+	}
+
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal resource: %w", err)
@@ -409,6 +426,7 @@ func (s *Store) createInTx(ctx context.Context, tx pgx.Tx, resourceType string, 
 	s.extractor.Extract(w.rs, resourceType, resourceID, body, now)
 	s.recordWriteIntegrity(w, resourceType, resourceID, body)
 	w.history = append(w.history, []any{w.tenant, resourceID, resourceType, 1, "POST", raw, now})
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, 1, subscription.OpCreate, raw, now})
 
 	return body, nil
 }
@@ -471,7 +489,7 @@ func (s *Store) Update(ctx context.Context, resourceType, resourceID string, bod
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, err
 	}
 
@@ -510,7 +528,7 @@ func (s *Store) UpdateOrCreate(ctx context.Context, resourceType, resourceID str
 		return nil, false, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, false, err
 	}
 
@@ -533,6 +551,16 @@ func (s *Store) updateInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 	}
 	newVersion := currentVersion + 1
 	lastUpdated := time.Now().UTC()
+
+	if resourceType == subscriptionType {
+		var oldBody map[string]any
+		if !wasDeleted {
+			_ = json.Unmarshal(oldRaw, &oldBody)
+		}
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldBody, body); err != nil {
+			return nil, err
+		}
+	}
 
 	body = setMeta(body, newVersion, lastUpdated)
 	raw, err := json.Marshal(body)
@@ -560,6 +588,7 @@ func (s *Store) updateInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 	}
 	s.mergeReindex(w, resourceType, resourceID, oldRaw, body, lastUpdated)
 	w.history = append(w.history, []any{w.tenant, resourceID, resourceType, newVersion, "PUT", raw, lastUpdated})
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, newVersion, subscription.OpUpdate, raw, lastUpdated})
 
 	return body, nil
 }
@@ -616,7 +645,7 @@ func (s *Store) Patch(ctx context.Context, resourceType, resourceID string, patc
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, err
 	}
 
@@ -654,6 +683,7 @@ func (s *Store) patchInTx(ctx context.Context, tx pgx.Tx, resourceType, resource
 	// pre-patch rows.
 	oldRS := index.NewRowSet(w.tenant, 0)
 	s.extractor.Extract(oldRS, resourceType, resourceID, existing, time.Time{})
+	oldSub := map[string]any{"status": existing["status"], "criteria": existing["criteria"]}
 	merged := mergePatch(existing, patch)
 	merged["id"] = resourceID
 	merged["resourceType"] = resourceType
@@ -661,6 +691,11 @@ func (s *Store) patchInTx(ctx context.Context, tx pgx.Tx, resourceType, resource
 	newVersion := versionID + 1
 	now := time.Now().UTC()
 	merged = setMeta(merged, newVersion, now)
+	if resourceType == subscriptionType {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldSub, merged); err != nil {
+			return nil, 0, err
+		}
+	}
 	mergedRaw, err := json.Marshal(merged)
 	if err != nil {
 		return nil, 0, err
@@ -680,6 +715,7 @@ func (s *Store) patchInTx(ctx context.Context, tx pgx.Tx, resourceType, resource
 	w.rs.MergeReindex(oldRS, newRS, resourceType, resourceID)
 	s.recordWriteIntegrity(w, resourceType, resourceID, merged)
 	w.history = append(w.history, []any{w.tenant, resourceID, resourceType, newVersion, "PATCH", mergedRaw, now})
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, newVersion, subscription.OpUpdate, mergedRaw, now})
 
 	return merged, newVersion, nil
 }
@@ -727,7 +763,7 @@ func (s *Store) Delete(ctx context.Context, resourceType, resourceID string) err
 		return err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return err
 	}
 
@@ -782,6 +818,11 @@ func (s *Store) deleteInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 		s.extractor.Extract(oldRS, resourceType, resourceID, oldBody, time.Time{})
 		w.rs.MergeReindex(oldRS, index.NewRowSet(w.tenant, 0), resourceType, resourceID)
 	}
+	if resourceType == subscriptionType && oldBody != nil {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldBody, nil); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE resources SET is_deleted = TRUE, version_id = $1, last_updated = $2
 		 WHERE fhir_id = $3 AND resource_type = $4 AND tenant_id = current_setting('app.current_tenant', true)`,
@@ -789,6 +830,8 @@ func (s *Store) deleteInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 	); err != nil {
 		return err
 	}
+	// Match _lastUpdated against the live version that the delete event carries.
+	s.recordMatchWrite(w, matchWrite{resourceType, resourceID, deleteVersion, subscription.OpDelete, raw, lastUpdated.UTC()})
 	return nil
 }
 

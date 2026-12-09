@@ -51,6 +51,16 @@ resource data. Grant the runtime role access to the new tables; earlier
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE reindex_jobs, reindex_queue TO fhir_app;
 ```
 
+Enabling subscriptions adds `subscription_trees`. Grant the runtime role access before turning
+subscriptions on, otherwise `commitAndPublishMatches` fails and rolls back ordinary FHIR writes:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE subscription_trees TO fhir_app;
+```
+
+Subscriptions stored before this feature do not have a tree yet. Re-save each active Subscription
+after enabling so its tree row is created.
+
 Likewise, a version with `$export` adds `export_jobs`, `export_files`, `export_queue`, and
 `export_tasks`:
 

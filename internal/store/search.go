@@ -71,6 +71,17 @@ type InvalidParamError struct{ Msg string }
 
 func (e *InvalidParamError) Error() string { return e.Msg }
 
+// TerminologyError is returned when an external terminology service call
+// ($expand or subsumption) fails. Unlike UnsupportedParamError, it signals a
+// transient dependency failure so callers can retry instead of dropping matches.
+type TerminologyError struct {
+	Msg string
+	Err error
+}
+
+func (e *TerminologyError) Error() string { return e.Msg }
+func (e *TerminologyError) Unwrap() error { return e.Err }
+
 // newQueryBuilder constructs a query builder carrying the store's configured
 // search tunables, so every search built here honors search.probeCap /
 // search.maxChainDepth (see SearchTuning).
@@ -991,7 +1002,11 @@ func parseChain(paramName, modifier string) (ref, targetType, targetParam, targe
 		return paramName[:i], "", paramName[i+1:], modifier, true
 	}
 	if i := strings.IndexByte(modifier, '.'); i >= 0 {
-		return paramName, modifier[:i], modifier[i+1:], "", true
+		rest := modifier[i+1:]
+		if j := strings.LastIndexByte(rest, ':'); j >= 0 {
+			return paramName, modifier[:i], rest[:j], rest[j+1:], true
+		}
+		return paramName, modifier[:i], rest, "", true
 	}
 	return "", "", "", "", false
 }
@@ -1447,7 +1462,7 @@ func (b *queryBuilder) buildTokenInExists(param, modifier, vsURL string) (string
 	}
 	codes, err := b.terminology.Expand(b.ctx, vsURL)
 	if err != nil {
-		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("ValueSet $expand %s failed: %v", vsURL, err)}
+		b.err = &TerminologyError{Msg: fmt.Sprintf("ValueSet $expand %s failed: %v", vsURL, err), Err: err}
 		return "", false
 	}
 	if len(codes) == 0 {
@@ -1542,7 +1557,7 @@ func (b *queryBuilder) buildTokenHierarchyExists(param, modifier, value string) 
 	}
 	codes, err := b.terminology.ExpandFilter(b.ctx, sys, op, code)
 	if err != nil {
-		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("terminology subsumption (:%s) for %s|%s failed: %v", modifier, sys, code, err)}
+		b.err = &TerminologyError{Msg: fmt.Sprintf("terminology subsumption (:%s) for %s|%s failed: %v", modifier, sys, code, err), Err: err}
 		return "", false
 	}
 	if len(codes) == 0 {
