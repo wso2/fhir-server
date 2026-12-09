@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/wso2/fhir-server/internal/fhirpath"
 	"github.com/wso2/fhir-server/internal/searchparam"
 )
@@ -167,20 +166,6 @@ func Delete(ctx context.Context, tx pgx.Tx, resourceType, resourceID string) err
 		}
 	}
 	return br.Close()
-}
-
-// DeleteWithPool removes all sp_* rows using a pool (for soft-delete paths
-// where no transaction is provided yet).
-func DeleteWithPool(ctx context.Context, pool *pgxpool.Pool, resourceType, resourceID string) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if err := Delete(ctx, tx, resourceType, resourceID); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
 }
 
 func (e *Extractor) appendParam(rs *RowSet, resourceType, resourceID string, resource map[string]any, d searchparam.Definition, lastUpdated time.Time) {
