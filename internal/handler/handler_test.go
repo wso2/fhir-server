@@ -288,6 +288,9 @@ func TestRead_Found(t *testing.T) {
 	if w.Header().Get("ETag") == "" {
 		t.Error("ETag header should be set")
 	}
+	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options: want nosniff, got %q", got)
+	}
 }
 
 func TestRead_InternalErrorHidesCause(t *testing.T) {

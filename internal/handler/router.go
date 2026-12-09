@@ -80,9 +80,9 @@ func NewRouter(s StoreAPI, pool *pgxpool.Pool, registry *searchparam.Registry, b
 	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.RealIP)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Recoverer)
+	r.Use(noSniff)
 	r.Use(obs.Middleware(obs.Options{MetricsEnabled: opt.MetricsEnabled, IsResourceType: isR4ResourceType}))
 
 	// Prometheus metrics endpoint, when enabled — outside the FHIR base path so
@@ -295,4 +295,12 @@ func dbReachable(ctx context.Context, db dbPinger, timeout time.Duration) bool {
 	pingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	return db.Ping(pingCtx) == nil
+}
+
+// noSniff tells browsers to use the declared Content-Type as-is.
+func noSniff(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
 }
