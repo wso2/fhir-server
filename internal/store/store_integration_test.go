@@ -32,6 +32,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/wso2/fhir-server/internal/store"
+	"github.com/wso2/fhir-server/internal/tenant"
 	"github.com/wso2/fhir-server/internal/terminology"
 	"github.com/wso2/fhir-server/internal/testutil"
 )
@@ -2311,6 +2312,123 @@ func TestSyncSearchParameter_NarrowingBaseRemovesDroppedType(t *testing.T) {
 	}
 	if _, ok := reg.Lookup("Observation", "narrow-me"); ok {
 		t.Error("Observation.narrow-me kept; want it removed after narrowing")
+	}
+}
+
+func customSP(code, expr string, bases ...any) map[string]any {
+	return map[string]any{
+		"resourceType": "SearchParameter",
+		"code":         code,
+		"type":         "string",
+		"base":         bases,
+		"expression":   expr,
+	}
+}
+
+// A custom search parameter belongs to the tenant that created it: another
+// tenant's SearchParameter with the same code must not replace, narrow or
+// delete it.
+func TestSyncSearchParameter_OtherTenantCannotChangeCustomDefinition(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	s := store.New(pool, reg)
+	ctxA := tenant.WithTenant(context.Background(), "tenant-a")
+	ctxB := tenant.WithTenant(context.Background(), "tenant-b")
+	const exprA = "Patient.name.given | Practitioner.name.given"
+
+	if err := s.SyncSearchParameter(ctxA, customSP("nickname", exprA, "Patient", "Practitioner")); err != nil {
+		t.Fatalf("tenant-a SyncSearchParameter: %v", err)
+	}
+	want := func(step string) {
+		t.Helper()
+		for _, rt := range []string{"Patient", "Practitioner"} {
+			def, ok := reg.Lookup(rt, "nickname")
+			if !ok || def.FHIRPath != exprA {
+				t.Errorf("%s: %s.nickname = %+v (found %v); want tenant-a's definition", step, rt, def, ok)
+			}
+		}
+		var n int
+		if err := pool.QueryRow(context.Background(),
+			`SELECT count(*) FROM search_param_definitions
+			 WHERE param_name = 'nickname' AND fhirpath_expr = $1 AND owner_tenant = 'tenant-a'`, exprA).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 2 {
+			t.Errorf("%s: %d stored tenant-a definitions; want 2", step, n)
+		}
+	}
+
+	// Replace: same code and bases, different expression.
+	if err := s.SyncSearchParameter(ctxB, customSP("nickname", "Patient.name.family | Practitioner.name.family", "Patient", "Practitioner")); err != nil {
+		t.Fatalf("tenant-b SyncSearchParameter: %v", err)
+	}
+	want("after tenant-b replace")
+
+	// Narrow: tenant-b re-posts with only Patient, which would drop Practitioner.
+	if err := s.SyncSearchParameter(ctxB, customSP("nickname", "Patient.name.family", "Patient")); err != nil {
+		t.Fatalf("tenant-b SyncSearchParameter (narrow): %v", err)
+	}
+	want("after tenant-b narrow")
+
+	// Delete: tenant-b deletes its own SearchParameter with the same code.
+	created, err := s.Create(ctxB, "SearchParameter", customSP("nickname", "Patient.name.family", "Patient", "Practitioner"))
+	if err != nil {
+		t.Fatalf("tenant-b Create: %v", err)
+	}
+	if err := s.DeleteSearchParameter(ctxB, created["id"].(string)); err != nil {
+		t.Fatalf("tenant-b DeleteSearchParameter: %v", err)
+	}
+	want("after tenant-b delete")
+
+	// The owner can still change and delete it.
+	if err := s.SyncSearchParameter(ctxA, customSP("nickname", "Patient.name.given", "Patient")); err != nil {
+		t.Fatalf("tenant-a SyncSearchParameter (update): %v", err)
+	}
+	if def, ok := reg.Lookup("Patient", "nickname"); !ok || def.FHIRPath != "Patient.name.given" {
+		t.Errorf("tenant-a update: Patient.nickname = %+v (found %v); want the new expression", def, ok)
+	}
+	if _, ok := reg.Lookup("Practitioner", "nickname"); ok {
+		t.Error("tenant-a narrow: Practitioner.nickname kept; want it removed")
+	}
+	ownSP, err := s.Create(ctxA, "SearchParameter", customSP("nickname", "Patient.name.given", "Patient"))
+	if err != nil {
+		t.Fatalf("tenant-a Create: %v", err)
+	}
+	if err := s.DeleteSearchParameter(ctxA, ownSP["id"].(string)); err != nil {
+		t.Fatalf("tenant-a DeleteSearchParameter: %v", err)
+	}
+	if _, ok := reg.Lookup("Patient", "nickname"); ok {
+		t.Error("tenant-a delete: Patient.nickname kept; want it removed")
+	}
+}
+
+// Custom definitions stored before ownership was recorded have no owner; the
+// first tenant to update one takes it over.
+func TestSyncSearchParameter_ClaimsDefinitionWithoutOwner(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	s := store.New(pool, reg)
+	ctxA := tenant.WithTenant(context.Background(), "tenant-a")
+	ctxB := tenant.WithTenant(context.Background(), "tenant-b")
+
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO search_param_definitions (resource_type, param_name, param_type, fhirpath_expr, is_custom)
+		 VALUES ('Patient', 'legacy-code', 'string', 'Patient.name.text', TRUE)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncSearchParameter(ctxA, customSP("legacy-code", "Patient.name.given", "Patient")); err != nil {
+		t.Fatalf("tenant-a SyncSearchParameter: %v", err)
+	}
+	if err := s.SyncSearchParameter(ctxB, customSP("legacy-code", "Patient.name.family", "Patient")); err != nil {
+		t.Fatalf("tenant-b SyncSearchParameter: %v", err)
+	}
+	var owner, expr string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT owner_tenant, fhirpath_expr FROM search_param_definitions WHERE resource_type = 'Patient' AND param_name = 'legacy-code'`).Scan(&owner, &expr); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "tenant-a" || expr != "Patient.name.given" {
+		t.Errorf("owner %q, expression %q; want tenant-a and Patient.name.given", owner, expr)
 	}
 }
 

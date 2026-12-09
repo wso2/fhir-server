@@ -188,6 +188,10 @@ against `/metadata` — see [CapabilityStatement](./capability-statement.md).
 
 Create a FHIR `SearchParameter` resource and new writes are indexed against it immediately.
 
+Definitions are shared across tenants. A `SearchParameter` that reuses the `code` of an existing
+definition for the same resource type (a built-in one, or one another tenant created) is stored but
+not applied; see [Shared search parameters](../administration/multi-tenancy.md#shared-search-parameters).
+
 Defining a `SearchParameter` does not backfill existing resources. Start a tenant-scoped
 [`$reindex` job](./operations.md#reindex) after registering or changing a parameter, then poll its
 status until it completes. Reindexing rebuilds search indexes without changing resource content,

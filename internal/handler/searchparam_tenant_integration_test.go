@@ -20,6 +20,7 @@ package handler_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -99,4 +100,64 @@ func TestIntegration_SearchParameterCannotOverrideBuiltInAcrossTenants(t *testin
 			t.Errorf("%s: tenant-b patient MRN-1 found %v times by identifier, want 1", a.name, n)
 		}
 	}
+}
+
+// A custom SearchParameter belongs to the tenant that created it. Another
+// tenant posting or deleting a SearchParameter with the same code must not
+// change how the owner's resources are indexed.
+func TestIntegration_SearchParameterCannotChangeOtherTenantsCustomParameter(t *testing.T) {
+	srv, _ := newServerWithRegistry(t)
+
+	sp := func(id, expr string) map[string]any {
+		return map[string]any{
+			"resourceType": "SearchParameter", "id": id, "url": "http://example.com/sp/" + id, "name": id,
+			"status": "active", "description": id, "code": "nickname", "base": []any{"Patient"},
+			"type": "string", "expression": expr,
+		}
+	}
+	put := func(path string, body map[string]any) {
+		t.Helper()
+		resp := iDo(t, srv, http.MethodPut, path, body)
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			t.Fatalf("PUT %s: status %d", path, resp.StatusCode)
+		}
+	}
+	patient := func(id string) {
+		t.Helper()
+		put("/t/tenant-a/fhir/r4/Patient/"+id, map[string]any{
+			"resourceType": "Patient", "id": id,
+			"name": []any{map[string]any{"given": []any{"Zed"}, "family": "Other"}},
+		})
+	}
+	found := func(step string, want ...string) {
+		t.Helper()
+		m := iJSON(t, iDo(t, srv, http.MethodGet, "/t/tenant-a/fhir/r4/Patient?nickname=Zed&_sort=_id", nil))
+		var got []string
+		entries, _ := m["entry"].([]any)
+		for _, e := range entries {
+			res, _ := e.(map[string]any)["resource"].(map[string]any)
+			id, _ := res["id"].(string)
+			got = append(got, id)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: tenant-a nickname=Zed found %v, want %v", step, got, want)
+		}
+	}
+
+	put("/t/tenant-a/fhir/r4/SearchParameter/sp-a", sp("sp-a", "Patient.name.given"))
+	patient("n1")
+	found("tenant-a's parameter", "n1")
+
+	put("/t/tenant-b/fhir/r4/SearchParameter/sp-b", sp("sp-b", "Patient.name.family"))
+	patient("n2")
+	found("after tenant-b creates the same code", "n1", "n2")
+
+	resp := iDo(t, srv, http.MethodDelete, "/t/tenant-b/fhir/r4/SearchParameter/sp-b", nil)
+	resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		t.Fatalf("tenant-b delete: status %d", resp.StatusCode)
+	}
+	patient("n3")
+	found("after tenant-b deletes its parameter", "n1", "n2", "n3")
 }

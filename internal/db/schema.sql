@@ -654,6 +654,12 @@ CREATE TABLE IF NOT EXISTS search_param_definitions (
     UNIQUE (resource_type, param_name)
 );
 
+-- owner_tenant: the tenant whose SearchParameter resource created a custom
+-- definition (is_custom = TRUE); only that tenant may change or delete it. ''
+-- for base and IG definitions, and for custom definitions created before the
+-- column existed (the first tenant to update or delete one takes it over).
+ALTER TABLE search_param_definitions ADD COLUMN IF NOT EXISTS owner_tenant TEXT NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_spd_resource ON search_param_definitions (resource_type);
 CREATE INDEX IF NOT EXISTS idx_spd_custom   ON search_param_definitions (resource_type) WHERE is_custom = TRUE;
 CREATE INDEX IF NOT EXISTS idx_spd_ig       ON search_param_definitions (ig_source) WHERE ig_source != '';

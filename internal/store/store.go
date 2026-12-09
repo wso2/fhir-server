@@ -1056,6 +1056,7 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 		return nil
 	}
 
+	owner := tenant.From(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -1068,8 +1069,8 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 	// would leave the Observation definition behind.
 	rows, err := tx.Query(ctx,
 		`SELECT resource_type FROM search_param_definitions
-		 WHERE param_name = $1 AND is_custom = TRUE FOR UPDATE`,
-		code,
+		 WHERE param_name = $1 AND is_custom = TRUE AND owner_tenant IN ($2, '') FOR UPDATE`,
+		code, owner,
 	)
 	if err != nil {
 		return fmt.Errorf("read existing search param bases for %s: %w", code, err)
@@ -1101,23 +1102,26 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 
 	// The registry is shared by every tenant, so it must only take what the
 	// database took: the upsert leaves base and IG definitions (is_custom =
-	// FALSE) alone, and RETURNING reports a row only when it inserted or
-	// updated one. A SearchParameter whose code matches a built-in definition
-	// therefore changes nothing, in the database or in memory.
+	// FALSE) and other tenants' custom definitions alone, and RETURNING reports
+	// a row only when it inserted or updated one. A SearchParameter whose code
+	// matches one of those therefore changes nothing, in the database or in
+	// memory.
 	var defs []searchparam.Definition
 	var skipped []string
 	for rt := range newBases {
 		var stored string
 		err := tx.QueryRow(ctx, `
-			INSERT INTO search_param_definitions (resource_type, param_name, param_type, fhirpath_expr, is_custom, target_types)
-			VALUES ($1, $2, $3, $4, TRUE, $5)
+			INSERT INTO search_param_definitions (resource_type, param_name, param_type, fhirpath_expr, is_custom, target_types, owner_tenant)
+			VALUES ($1, $2, $3, $4, TRUE, $5, $6)
 			ON CONFLICT (resource_type, param_name)
 			DO UPDATE SET param_type = EXCLUDED.param_type,
 			              fhirpath_expr = EXCLUDED.fhirpath_expr,
-			              target_types = EXCLUDED.target_types
+			              target_types = EXCLUDED.target_types,
+			              owner_tenant = EXCLUDED.owner_tenant
 			WHERE search_param_definitions.is_custom = TRUE
+			  AND search_param_definitions.owner_tenant IN (EXCLUDED.owner_tenant, '')
 			RETURNING resource_type`,
-			rt, code, paramType, expression, targetTypes,
+			rt, code, paramType, expression, targetTypes, owner,
 		).Scan(&stored)
 		if errors.Is(err, pgx.ErrNoRows) {
 			skipped = append(skipped, rt)
@@ -1145,7 +1149,7 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 		}
 	}
 	if len(dropped) > 0 {
-		if dropped, err = deleteCustomDefinitions(ctx, tx, code, dropped); err != nil {
+		if dropped, err = deleteCustomDefinitions(ctx, tx, owner, code, dropped); err != nil {
 			return fmt.Errorf("delete stale search param defs for %s: %w", code, err)
 		}
 	}
@@ -1166,22 +1170,24 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 		s.registry.Remove(rt, code)
 	}
 	if len(skipped) > 0 {
-		slog.Warn("custom search parameter not applied: a built-in definition has the same code",
+		slog.Warn("custom search parameter not applied: a definition with the same code already exists",
 			"code", code, "resourceTypes", skipped)
 	}
 	return nil
 }
 
-// deleteCustomDefinitions deletes the custom definitions of code on the given
-// resource types and returns the resource types it actually deleted. Base and
-// IG definitions (is_custom = FALSE) are never deleted, so callers must remove
-// only the returned types from the shared registry.
-func deleteCustomDefinitions(ctx context.Context, tx pgx.Tx, code string, resourceTypes []string) ([]string, error) {
+// deleteCustomDefinitions deletes owner's custom definitions of code on the
+// given resource types and returns the resource types it actually deleted.
+// Base and IG definitions (is_custom = FALSE) and other tenants' custom
+// definitions are never deleted, so callers must remove only the returned
+// types from the shared registry.
+func deleteCustomDefinitions(ctx context.Context, tx pgx.Tx, owner, code string, resourceTypes []string) ([]string, error) {
 	rows, err := tx.Query(ctx,
 		`DELETE FROM search_param_definitions
 		 WHERE param_name = $1 AND is_custom = TRUE AND resource_type = ANY($2)
+		   AND owner_tenant IN ($3, '')
 		 RETURNING resource_type`,
-		code, resourceTypes,
+		code, resourceTypes, owner,
 	)
 	if err != nil {
 		return nil, err
@@ -1238,9 +1244,10 @@ func (s *Store) DeleteSearchParameter(ctx context.Context, resourceID string) er
 	}
 	defer tx.Rollback(ctx)
 	// Remove from the shared registry only what was deleted: a code that
-	// matches a base or IG definition deletes nothing, and the built-in
-	// definition must stay in memory as it stays in the database.
-	deleted, err := deleteCustomDefinitions(ctx, tx, code, bases)
+	// matches a base or IG definition, or another tenant's custom definition,
+	// deletes nothing, and that definition must stay in memory as it stays in
+	// the database.
+	deleted, err := deleteCustomDefinitions(ctx, tx, tenant.From(ctx), code, bases)
 	if err != nil {
 		return err
 	}
