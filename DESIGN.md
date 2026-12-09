@@ -418,6 +418,54 @@ Provision the additive job and queue tables before upgrading the runtime. Reinde
 existing external authorization model, without an internal admin role. See the
 [API reference](website/docs/api/operations.md#reindex) for requests and status fields.
 
+### Bulk Data export
+
+`GET|POST [base]/$export` (FHIR Bulk Data Access IG, system level), `Patient/$export`,
+`Group/[id]/$export`, and `Patient/[id]/$export` record a job and return `202` with a status URL;
+background workers write NDJSON files and the status URL answers `202` until it returns the
+manifest. Off by default (`EXPORT_ENABLED`).
+
+- **Patient and group levels.** The patients are fixed at kick-off: a Group's current Patient
+  members (not `inactive`, `period` covering now), the POST `patient` list, or the one patient of
+  the instance form, stored in tenant-protected `export_job_patients`; `Patient/$export` without
+  `patient` covers every patient. Each task exports one Patient-compartment type: Patient rows by
+  id, and other rows whose version as of `transaction_time` references a covered patient through
+  the type's compartment parameters. For a row unchanged since then, `sp_reference` indexes exactly
+  that version, so the index decides; a patient set is driven from the index's target side, so a
+  small group never scans a whole type. A row changed after it (deleted included) may be indexed
+  differently or not at all, so those rows (few: only what was written during the export) are read
+  regardless, and membership is decided from their `resource_history` version as of
+  `transaction_time`, with references extracted by the indexer itself (`Extractor.References`).
+  `Group` and `List` are left out (they can name other patients), as are referenced resources
+  outside the compartment.
+
+- **Tables.** `export_jobs` (status, `transaction_time`, counts) and `export_files` (one row per
+  finished file, with the task's resume cursor) are tenant-protected. `export_queue` (per-job
+  cleanup time) and `export_tasks` (units of work) are shared scheduling tables holding only
+  identifiers, like `reindex_queue`.
+- **Tasks and leases.** Kick-off queues a `plan` task; planning queues one `type` task per resource
+  type present (a loose index scan over the primary key). A worker leases a task (`lease_until`,
+  `owner`) instead of locking it, so no transaction stays open while it streams; it renews the lease
+  as it goes, and an expired lease lets another worker take the task over. Every file is recorded
+  as it is finished, together with the last `fhir_id` it holds, so a retried task resumes after it
+  and nothing is exported twice; files are only visible in storage once committed.
+- **Snapshot without a long transaction.** `transaction_time` is fixed at kick-off. Planning waits
+  until no transaction that started before it is still open: a write stamps `last_updated` before
+  it commits, so one in flight at that moment could otherwise commit an older timestamp that both
+  this export and a follow-up `_since` export would miss. Rows are then read in `fhir_id` pages; a
+  row changed after `transaction_time` is replaced by its last `resource_history` version at or
+  before it, so the export is the state at `transaction_time` without holding a snapshot open for
+  the whole export (which would stall vacuum).
+- **No decoding.** Stored `resource_json` already carries `meta.versionId` and `meta.lastUpdated`
+  (every write sets them before storing), so each line is the stored bytes as they are.
+- **Client binding.** Off by default (tenant scoping only). With `EXPORT_CLIENT_ID_HEADER` set, the
+  gateway-supplied header is required on every export request (`401` without it), stored as
+  `export_jobs.client_id`, and matched by status, cancel, and download queries, so another client's
+  job is `404`. The active-job limit is a unique index on `(tenant_id, client_id)`.
+- **Files.** `internal/exportstore` writes them under `EXPORT_DIR` and the server serves them, with
+  `Range` support, under the same access control as the API. Cleanup deletes a job's files and rows
+  after its retention, after a failure's retention, or one lease period after `DELETE`.
+
 ---
 
 ## 8. Validation
@@ -665,6 +713,7 @@ Consolidated here so they're easy to find. Each is a conscious choice, not an ov
 | Referential integrity | Enforced by default on write (422) and delete (409); each independently disableable via `validation.*` | Safe by default — dangling references corrupt clinical data silently; bulk loaders can opt out |
 | Unknown profile URL | Soft-skip, not 422 | A resource may reference an IG this server hasn't loaded |
 | Reindex | Explicit tenant-scoped background jobs; no automatic trigger on definition changes | Operators control when to rebuild existing indexes and monitor completion |
+| Bulk export | Leased tasks per resource type; state at `transactionTime` via history, not a held snapshot | Exports run for minutes to hours; a long transaction would block vacuum and other exports |
 | Search params | Composite & special (e.g. `Location.near` without support) fail closed | Don't silently widen result sets |
 | Unknown param | Heuristic typing, not rejection | Graceful degradation for not-yet-loaded custom params |
 | FHIRPath | Scoped subset (no arithmetic/string ops) | Engine exists for search extraction, not general evaluation |
