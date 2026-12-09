@@ -107,3 +107,61 @@ persistence.igCache is enabled.
 {{- define "fhir-server.igCachePath" -}}
 /data/fhir-ig-cache
 {{- end }}
+
+{{/*
+Literal value of an environment variable as the container sees it: an extraEnv
+entry with a plain value (rendered last, so it wins), else config.env, else
+"default". Values the chart cannot see (valueFrom, extraEnvFrom) are ignored.
+Usage: include "fhir-server.envValue" (dict "root" . "name" "X" "default" "")
+*/}}
+{{- define "fhir-server.envValue" -}}
+{{- $val := toString (dig .name .default .root.Values.config.env) }}
+{{- range .root.Values.extraEnv }}
+{{- if and (eq (toString .name) $.name) (hasKey . "value") }}
+{{- $val = toString .value }}
+{{- end }}
+{{- end }}
+{{- trim $val }}
+{{- end }}
+
+{{/*
+Bulk Data $export file directory (EXPORT_DIR), /data/fhir-export unless
+overridden. A mounted volume: the root filesystem is read-only.
+*/}}
+{{- define "fhir-server.exportPath" -}}
+{{- range .Values.extraEnv }}
+{{- if and (eq (toString .name) "EXPORT_DIR") (not (hasKey . "value")) }}
+{{- fail "extraEnv sets EXPORT_DIR without a literal value (valueFrom?): the chart mounts the export volume at EXPORT_DIR, so it must know the path when rendering. Set it with value, or in config.env." }}
+{{- end }}
+{{- end }}
+{{- $dir := include "fhir-server.envValue" (dict "root" . "name" "EXPORT_DIR" "default" "") | default "/data/fhir-export" }}
+{{- if not (hasPrefix "/" $dir) }}
+{{- fail (printf "EXPORT_DIR must be an absolute path in this chart (it is a volume mount point), got %q" $dir) }}
+{{- end }}
+{{- $dir }}
+{{- end }}
+
+{{/*
+"true" when EXPORT_ENABLED turns export on, by the same rules as the server
+(true, 1, yes, on; any case, surrounding spaces ignored).
+*/}}
+{{- define "fhir-server.exportEnabled" -}}
+{{- $v := include "fhir-server.envValue" (dict "root" . "name" "EXPORT_ENABLED" "default" "false") | lower }}
+{{- ternary "true" "false" (has $v (list "true" "1" "yes" "on")) }}
+{{- end }}
+
+{{/*
+"true" when the export volume is a PVC that one node (ReadWriteOnce) or one pod
+(ReadWriteOncePod) can use at a time.
+*/}}
+{{- define "fhir-server.exportRWO" -}}
+{{- ternary "true" "false" (and .Values.persistence.export.enabled (has .Values.persistence.export.accessMode (list "ReadWriteOnce" "ReadWriteOncePod"))) }}
+{{- end }}
+
+{{/*
+Highest replica count the chart allows: autoscaling.maxReplicas when the HPA is
+enabled, else replicaCount.
+*/}}
+{{- define "fhir-server.maxReplicas" -}}
+{{- ternary (int .Values.autoscaling.maxReplicas) (int .Values.replicaCount) .Values.autoscaling.enabled -}}
+{{- end }}

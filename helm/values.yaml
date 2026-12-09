@@ -117,6 +117,19 @@ persistence:
     size: 1Gi
     storageClassName: ""
     accessMode: ReadWriteOnce
+  export:
+    # -- Bulk Data $export files (EXPORT_DIR), used when
+    # config.env.EXPORT_ENABLED is "true". Disabled, each pod writes to its
+    # own emptyDir: files are lost on restart, and with more than one replica a
+    # download can reach a pod that does not hold the file. Enable with
+    # ReadWriteMany for several replicas. Size it for every export retained at
+    # once (EXPORT_RETENTION, default 24h), across all tenants. With
+    # ReadWriteOnce or ReadWriteOncePod, rollouts stop the old pod first
+    # (maxSurge 0, maxUnavailable 1), so a single replica is briefly down.
+    enabled: false
+    size: 10Gi
+    storageClassName: ""
+    accessMode: ReadWriteOnce
 
 # Probes target the server's own health endpoints (see internal/handler/router.go):
 # /health/live is 200 as soon as the process is up; /health/ready is 503 until any
