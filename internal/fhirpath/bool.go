@@ -37,6 +37,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // EvaluateBool evaluates expr as a boolean FHIRPath expression against resource.
@@ -45,67 +46,167 @@ func EvaluateBool(expr string, resource map[string]any) (bool, error) {
 	if expr == "" {
 		return true, nil
 	}
-	return evalBool(expr, resource)
+	return compileBool(expr).eval(resource)
 }
 
-func evalBool(expr string, res map[string]any) (bool, error) {
+type boolKind int
+
+const (
+	boolImplies boolKind = iota
+	boolXor
+	boolOr
+	boolAnd
+	boolCompare
+	boolGroup
+	boolNot
+	boolExists
+	boolEmpty
+	boolNotFn
+	boolCount
+	boolMatches
+	boolStartsWith
+	boolPath
+)
+
+// boolExpr is a boolean expression parsed once; only path lookups run per resource.
+type boolExpr struct {
+	kind        boolKind
+	left, right *boolExpr
+	path        string // path operand; left operand of a comparison
+	rhs         string // right operand of a comparison
+	op          string // comparison operator; text after .count()
+	arg         string // .matches() pattern or .startsWith() argument
+	re          *regexp.Regexp
+}
+
+var boolCache sync.Map // map[string]*boolExpr
+
+func compileBool(expr string) *boolExpr {
+	if cached, ok := boolCache.Load(expr); ok {
+		return cached.(*boolExpr)
+	}
+	b := parseBool(expr)
+	boolCache.Store(expr, b)
+	return b
+}
+
+func parseBool(expr string) *boolExpr {
 	expr = strings.TrimSpace(expr)
 
-	// implies (lowest precedence)
-	if left, right, ok := splitBinaryOp(expr, "implies"); ok {
-		l, err := evalBool(left, res)
+	// Lowest precedence first: implies, xor, or, and.
+	for _, bin := range []struct {
+		op   string
+		kind boolKind
+	}{{"implies", boolImplies}, {"xor", boolXor}, {" or ", boolOr}, {" and ", boolAnd}} {
+		if left, right, ok := splitBinaryOp(expr, bin.op); ok {
+			return &boolExpr{kind: bin.kind, left: parseBool(left), right: parseBool(right)}
+		}
+	}
+
+	// Comparison operators
+	for _, op := range []string{"!=", "<=", ">=", "=", "<", ">"} {
+		if left, right, ok := splitComparison(expr, op); ok {
+			return &boolExpr{kind: boolCompare, path: left, rhs: right, op: op}
+		}
+	}
+
+	// Path expression with terminal function.
+	return parsePathExpr(expr)
+}
+
+func (b *boolExpr) eval(res map[string]any) (bool, error) {
+	switch b.kind {
+	case boolImplies:
+		l, err := b.left.eval(res)
 		if err != nil {
 			return false, err
 		}
 		if !l {
 			return true, nil // vacuously true
 		}
-		return evalBool(right, res)
-	}
-	// xor
-	if left, right, ok := splitBinaryOp(expr, "xor"); ok {
-		l, err := evalBool(left, res)
+		return b.right.eval(res)
+	case boolXor:
+		l, err := b.left.eval(res)
 		if err != nil {
 			return false, err
 		}
-		r, err := evalBool(right, res)
+		r, err := b.right.eval(res)
 		if err != nil {
 			return false, err
 		}
 		return l != r, nil
-	}
-	// or
-	if left, right, ok := splitBinaryOp(expr, " or "); ok {
-		l, err := evalBool(left, res)
+	case boolOr:
+		l, err := b.left.eval(res)
 		if err != nil {
 			return false, err
 		}
 		if l {
 			return true, nil
 		}
-		return evalBool(right, res)
-	}
-	// and
-	if left, right, ok := splitBinaryOp(expr, " and "); ok {
-		l, err := evalBool(left, res)
+		return b.right.eval(res)
+	case boolAnd:
+		l, err := b.left.eval(res)
 		if err != nil {
 			return false, err
 		}
 		if !l {
 			return false, nil
 		}
-		return evalBool(right, res)
-	}
-
-	// Comparison operators
-	for _, op := range []string{"!=", "<=", ">=", "=", "<", ">"} {
-		if left, right, ok := splitComparison(expr, op); ok {
-			return evalComparison(left, right, op, res)
+		return b.right.eval(res)
+	case boolCompare:
+		return evalComparison(b.path, b.rhs, b.op, res)
+	case boolGroup:
+		return b.left.eval(res)
+	case boolNot:
+		v, err := b.left.eval(res)
+		return !v, err
+	case boolExists, boolEmpty, boolNotFn:
+		vals, err := Evaluate(b.path, res)
+		if err != nil {
+			return false, nil // treat as empty
 		}
+		switch b.kind {
+		case boolExists:
+			return len(vals) > 0 && !isNilOrEmpty(vals[0]), nil
+		case boolEmpty:
+			return len(vals) == 0 || isNilOrEmpty(vals[0]), nil
+		}
+		v, _ := b.left.eval(res)
+		return !v, nil
+	case boolCount:
+		vals, err := Evaluate(b.path, res)
+		cnt := 0
+		if err == nil {
+			cnt = len(vals)
+		}
+		if b.op == "" {
+			return cnt > 0, nil
+		}
+		return parseBool(fmt.Sprintf("%d%s", cnt, b.op)).eval(res)
+	case boolMatches:
+		vals, err := Evaluate(b.path, res)
+		if err != nil || len(vals) == 0 {
+			return false, nil
+		}
+		sv := fmt.Sprintf("%v", vals[0])
+		if b.re == nil {
+			return strings.Contains(sv, b.arg), nil // fallback to substring
+		}
+		return b.re.MatchString(sv), nil
+	case boolStartsWith:
+		vals, err := Evaluate(b.path, res)
+		if err != nil || len(vals) == 0 {
+			return false, nil
+		}
+		return strings.HasPrefix(fmt.Sprintf("%v", vals[0]), b.arg), nil
 	}
 
-	// Path expression with terminal function.
-	return evalPathExpr(expr, res)
+	// Bare path — truthy if non-empty.
+	vals, err := Evaluate(b.path, res)
+	if err != nil {
+		return false, nil
+	}
+	return len(vals) > 0 && !isNilOrEmpty(vals[0]), nil
 }
 
 // splitBinaryOp splits expr on the LAST occurrence of op that is not inside
@@ -201,96 +302,59 @@ func evalLeafStr(expr string, res map[string]any) string {
 	return fmt.Sprintf("%v", vals[0])
 }
 
-// evalPathExpr handles path expressions with terminal boolean functions
+// parsePathExpr handles path expressions with terminal boolean functions
 // like .exists(), .empty(), .count(), .not(), .matches(), .startsWith().
-func evalPathExpr(expr string, res map[string]any) (bool, error) {
+func parsePathExpr(expr string) *boolExpr {
 	expr = strings.TrimSpace(expr)
 
 	// Strip outer parentheses (grouping).
 	if strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")") {
-		inner := strings.TrimSpace(expr[1 : len(expr)-1])
-		return evalBool(inner, res)
+		return &boolExpr{kind: boolGroup, left: parseBool(strings.TrimSpace(expr[1 : len(expr)-1]))}
 	}
 
 	// not(inner)
 	if strings.HasPrefix(expr, "not(") && strings.HasSuffix(expr, ")") {
-		inner := strings.TrimSpace(expr[4 : len(expr)-1])
-		v, err := evalBool(inner, res)
-		return !v, err
+		return &boolExpr{kind: boolNot, left: parseBool(strings.TrimSpace(expr[4 : len(expr)-1]))}
 	}
 
 	// Terminal functions on a path: path.func(arg)
-	for _, suffix := range []string{
-		".exists()", ".empty()", ".not()",
-	} {
-		if strings.HasSuffix(expr, suffix) {
-			path := expr[:len(expr)-len(suffix)]
-			vals, err := Evaluate(path, res)
-			if err != nil {
-				return false, nil // treat as empty
+	for _, fn := range []struct {
+		suffix string
+		kind   boolKind
+	}{{".exists()", boolExists}, {".empty()", boolEmpty}, {".not()", boolNotFn}} {
+		if path, ok := strings.CutSuffix(expr, fn.suffix); ok {
+			b := &boolExpr{kind: fn.kind, path: path}
+			if fn.kind == boolNotFn {
+				b.left = parseBool(path)
 			}
-			switch suffix {
-			case ".exists()":
-				return len(vals) > 0 && !isNilOrEmpty(vals[0]), nil
-			case ".empty()":
-				return len(vals) == 0 || isNilOrEmpty(vals[0]), nil
-			case ".not()":
-				v, _ := evalBool(path, res)
-				return !v, nil
-			}
+			return b
 		}
 	}
 
 	// .count() comparisons: path.count() op N
 	if idx := strings.LastIndex(expr, ".count()"); idx >= 0 {
-		path := expr[:idx]
-		rest := strings.TrimSpace(expr[idx+8:])
-		vals, err := Evaluate(path, res)
-		cnt := 0
-		if err == nil {
-			cnt = len(vals)
-		}
-		if rest == "" {
-			return cnt > 0, nil
-		}
-		return evalBool(fmt.Sprintf("%d%s", cnt, rest), res)
+		return &boolExpr{kind: boolCount, path: expr[:idx], op: strings.TrimSpace(expr[idx+8:])}
 	}
 
 	// .matches(pattern)
 	if idx := strings.LastIndex(expr, ".matches("); idx >= 0 {
-		path := expr[:idx]
 		patStr := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(expr[idx+9:]), "'"), "')")
 		patStr = strings.TrimSuffix(strings.TrimSuffix(patStr, "'"), ")")
-		vals, err := Evaluate(path, res)
-		if err != nil || len(vals) == 0 {
-			return false, nil
+		b := &boolExpr{kind: boolMatches, path: expr[:idx], arg: patStr}
+		if re, err := regexp.Compile(patStr); err == nil {
+			b.re = re
 		}
-		sv := fmt.Sprintf("%v", vals[0])
-		re, rerr := regexp.Compile(patStr)
-		if rerr != nil {
-			return strings.Contains(sv, patStr), nil // fallback to substring
-		}
-		return re.MatchString(sv), nil
+		return b
 	}
 
 	// .startsWith(str)
 	if idx := strings.LastIndex(expr, ".startsWith("); idx >= 0 {
-		path := expr[:idx]
 		arg := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(expr[idx+12:]), "'"), "')")
 		arg = strings.TrimSuffix(strings.TrimSuffix(arg, "'"), ")")
-		vals, err := Evaluate(path, res)
-		if err != nil || len(vals) == 0 {
-			return false, nil
-		}
-		return strings.HasPrefix(fmt.Sprintf("%v", vals[0]), arg), nil
+		return &boolExpr{kind: boolStartsWith, path: expr[:idx], arg: arg}
 	}
 
-	// Bare path — truthy if non-empty.
-	vals, err := Evaluate(expr, res)
-	if err != nil {
-		return false, nil
-	}
-	return len(vals) > 0 && !isNilOrEmpty(vals[0]), nil
+	return &boolExpr{kind: boolPath, path: expr}
 }
 
 func isNilOrEmpty(v any) bool {
