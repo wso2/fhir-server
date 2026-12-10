@@ -47,7 +47,7 @@ func (h *fhirHandler) everythingType(w http.ResponseWriter, r *http.Request) {
 		ResourceType: rt, Page: 1, PageSize: 1000,
 	})
 	if err != nil {
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -76,12 +76,12 @@ func (h *fhirHandler) everythingType(w http.ResponseWriter, r *http.Request) {
 		add(anchor, "match")
 		fwd, err := h.store.FetchReferences(r.Context(), rt, id, false)
 		if err != nil {
-			operationOutcome(w, http.StatusInternalServerError, "error", "exception", "forward reference fetch failed: "+err.Error())
+			internalError(w, r, fmt.Errorf("forward reference fetch failed: %w", err))
 			return
 		}
 		rev, err := h.store.FetchReferences(r.Context(), rt, id, true)
 		if err != nil {
-			operationOutcome(w, http.StatusInternalServerError, "error", "exception", "reverse reference fetch failed: "+err.Error())
+			internalError(w, r, fmt.Errorf("reverse reference fetch failed: %w", err))
 			return
 		}
 		for _, res := range append(fwd, rev...) {
@@ -136,7 +136,7 @@ func (h *fhirHandler) lastN(w http.ResponseWriter, r *http.Request) {
 			operationOutcome(w, http.StatusBadRequest, "error", "invalid", invalid.Msg)
 			return
 		}
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -171,7 +171,7 @@ func (h *fhirHandler) document(w http.ResponseWriter, r *http.Request) {
 
 	comp, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
@@ -192,7 +192,7 @@ func (h *fhirHandler) document(w http.ResponseWriter, r *http.Request) {
 		queue = queue[1:]
 		refs, err := h.store.FetchReferences(r.Context(), cur.rt, cur.id, false)
 		if err != nil {
-			operationOutcome(w, http.StatusInternalServerError, "error", "exception", "document assembly failed: "+err.Error())
+			internalError(w, r, fmt.Errorf("document assembly failed: %w", err))
 			return
 		}
 		for _, res := range refs {

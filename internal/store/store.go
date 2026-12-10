@@ -20,6 +20,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -1055,11 +1056,15 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 		return nil
 	}
 
+	owner := tenant.From(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockSearchParamCode(ctx, tx, code); err != nil {
+		return err
+	}
 
 	// Read previously persisted resource_types for this code so we can drop
 	// any that have been removed from base in this update. Without this,
@@ -1067,8 +1072,8 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 	// would leave the Observation definition behind.
 	rows, err := tx.Query(ctx,
 		`SELECT resource_type FROM search_param_definitions
-		 WHERE param_name = $1 AND is_custom = TRUE FOR UPDATE`,
-		code,
+		 WHERE param_name = $1 AND is_custom = TRUE AND owner_tenant IN ($2, '') FOR UPDATE`,
+		code, owner,
 	)
 	if err != nil {
 		return fmt.Errorf("read existing search param bases for %s: %w", code, err)
@@ -1098,18 +1103,34 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 	}
 	targetTypes := strings.Join(targets, "|")
 
+	// The registry is shared by every tenant, so it must only take what the
+	// database took: the upsert leaves base and IG definitions (is_custom =
+	// FALSE) and other tenants' custom definitions alone, and RETURNING reports
+	// a row only when it inserted or updated one. A SearchParameter whose code
+	// matches one of those therefore changes nothing, in the database or in
+	// memory.
 	var defs []searchparam.Definition
+	var skipped []string
 	for rt := range newBases {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO search_param_definitions (resource_type, param_name, param_type, fhirpath_expr, is_custom, target_types)
-			VALUES ($1, $2, $3, $4, TRUE, $5)
+		var stored string
+		err := tx.QueryRow(ctx, `
+			INSERT INTO search_param_definitions (resource_type, param_name, param_type, fhirpath_expr, is_custom, target_types, owner_tenant)
+			VALUES ($1, $2, $3, $4, TRUE, $5, $6)
 			ON CONFLICT (resource_type, param_name)
 			DO UPDATE SET param_type = EXCLUDED.param_type,
 			              fhirpath_expr = EXCLUDED.fhirpath_expr,
-			              target_types = EXCLUDED.target_types
-			WHERE search_param_definitions.is_custom = TRUE`,
-			rt, code, paramType, expression, targetTypes,
-		); err != nil {
+			              target_types = EXCLUDED.target_types,
+			              owner_tenant = EXCLUDED.owner_tenant
+			WHERE search_param_definitions.is_custom = TRUE
+			  AND search_param_definitions.owner_tenant IN (EXCLUDED.owner_tenant, '')
+			RETURNING resource_type`,
+			rt, code, paramType, expression, targetTypes, owner,
+		).Scan(&stored)
+		if errors.Is(err, pgx.ErrNoRows) {
+			skipped = append(skipped, rt)
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("upsert search param %s.%s: %w", rt, code, err)
 		}
 		defs = append(defs, searchparam.Definition{
@@ -1131,11 +1152,7 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 		}
 	}
 	if len(dropped) > 0 {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM search_param_definitions
-			 WHERE param_name = $1 AND is_custom = TRUE AND resource_type = ANY($2)`,
-			code, dropped,
-		); err != nil {
+		if dropped, err = deleteCustomDefinitions(ctx, tx, owner, code, dropped); err != nil {
 			return fmt.Errorf("delete stale search param defs for %s: %w", code, err)
 		}
 	}
@@ -1155,7 +1172,41 @@ func (s *Store) SyncSearchParameter(ctx context.Context, body map[string]any) er
 	for _, rt := range dropped {
 		s.registry.Remove(rt, code)
 	}
+	if len(skipped) > 0 {
+		slog.Warn("custom search parameter not applied: a definition with the same code already exists",
+			"code", code, "resourceTypes", skipped)
+	}
 	return nil
+}
+
+// lockSearchParamCode serializes changes to the definitions of one code until
+// tx ends. Definitions of a code can belong to several tenants, and the upsert
+// locks a conflicting row before it checks the owner, so two syncs that each
+// hold their own rows would otherwise wait on each other.
+func lockSearchParamCode(ctx context.Context, tx pgx.Tx, code string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "search_param_definitions:"+code); err != nil {
+		return fmt.Errorf("lock search param %s: %w", code, err)
+	}
+	return nil
+}
+
+// deleteCustomDefinitions deletes owner's custom definitions of code on the
+// given resource types and returns the resource types it actually deleted.
+// Base and IG definitions (is_custom = FALSE) and other tenants' custom
+// definitions are never deleted, so callers must remove only the returned
+// types from the shared registry.
+func deleteCustomDefinitions(ctx context.Context, tx pgx.Tx, owner, code string, resourceTypes []string) ([]string, error) {
+	rows, err := tx.Query(ctx,
+		`DELETE FROM search_param_definitions
+		 WHERE param_name = $1 AND is_custom = TRUE AND resource_type = ANY($2)
+		   AND owner_tenant IN ($3, '')
+		 RETURNING resource_type`,
+		code, resourceTypes, owner,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // DeleteSearchParameter removes a custom SearchParameter by resource ID.
@@ -1206,10 +1257,15 @@ func (s *Store) DeleteSearchParameter(ctx context.Context, resourceID string) er
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM search_param_definitions WHERE param_name = $1 AND is_custom = TRUE AND resource_type = ANY($2)`,
-		code, bases,
-	); err != nil {
+	if err := lockSearchParamCode(ctx, tx, code); err != nil {
+		return err
+	}
+	// Remove from the shared registry only what was deleted: a code that
+	// matches a base or IG definition, or another tenant's custom definition,
+	// deletes nothing, and that definition must stay in memory as it stays in
+	// the database.
+	deleted, err := deleteCustomDefinitions(ctx, tx, tenant.From(ctx), code, bases)
+	if err != nil {
 		return err
 	}
 	if err := searchparam.NotifyChange(ctx, tx, "deleted custom search parameter "+code); err != nil {
@@ -1221,10 +1277,12 @@ func (s *Store) DeleteSearchParameter(ctx context.Context, resourceID string) er
 
 	// Update the in-memory registry only after the DB delete commits so the
 	// two stores never diverge in the direction of "registry missing, DB has it."
-	for _, rt := range bases {
+	for _, rt := range deleted {
 		s.registry.Remove(rt, code)
 	}
-	slog.Info("removed custom search parameter", "code", code)
+	if len(deleted) > 0 {
+		slog.Info("removed custom search parameter", "code", code, "resourceTypes", deleted)
+	}
 	return nil
 }
 

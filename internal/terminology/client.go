@@ -55,7 +55,17 @@ type CodeEntry struct {
 	Code   string
 }
 
-const cacheTTL = 5 * time.Minute
+const (
+	cacheTTL = 5 * time.Minute
+	// maxCacheEntries bounds the expansion cache. When it is full, expired
+	// entries are dropped first, then arbitrary ones.
+	maxCacheEntries = 1024
+	// maxErrorBody bounds how much of an error response is kept for the
+	// returned error.
+	maxErrorBody = 4 << 10
+	// maxExpansionBody bounds the size of an $expand response.
+	maxExpansionBody = 64 << 20
+)
 
 // New creates a client pointing at baseURL (the FHIR base, e.g. https://tx.fhir.org/r4).
 // Returns nil if baseURL is empty.
@@ -73,22 +83,48 @@ func New(baseURL string) *Client {
 // Expand returns the codes in a ValueSet identified by vsURL. Results are
 // cached for cacheTTL to avoid hammering the terminology server on each search.
 func (c *Client) Expand(ctx context.Context, vsURL string) ([]CodeEntry, error) {
-	c.mu.RLock()
-	if cached, ok := c.cache[vsURL]; ok && time.Since(cached.at) < cacheTTL {
-		c.mu.RUnlock()
-		return cached.codes, nil
+	key := "url|" + vsURL
+	if codes, ok := c.cached(key); ok {
+		return codes, nil
 	}
-	c.mu.RUnlock()
 
 	codes, err := c.expand(ctx, vsURL)
 	if err != nil {
 		return nil, err
 	}
-
-	c.mu.Lock()
-	c.cache[vsURL] = cachedExpansion{codes: codes, at: time.Now()}
-	c.mu.Unlock()
+	c.put(key, codes)
 	return codes, nil
+}
+
+// cached returns the unexpired expansion stored under key.
+func (c *Client) cached(key string) ([]CodeEntry, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if e, ok := c.cache[key]; ok && time.Since(e.at) < cacheTTL {
+		return e.codes, true
+	}
+	return nil, false
+}
+
+// put stores an expansion, keeping the cache within maxCacheEntries.
+func (c *Client) put(key string, codes []CodeEntry) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.cache[key]; !ok && len(c.cache) >= maxCacheEntries {
+		for k, e := range c.cache {
+			if now.Sub(e.at) >= cacheTTL {
+				delete(c.cache, k)
+			}
+		}
+		for k := range c.cache {
+			if len(c.cache) < maxCacheEntries {
+				break
+			}
+			delete(c.cache, k)
+		}
+	}
+	c.cache[key] = cachedExpansion{codes: codes, at: now}
 }
 
 // ExpandFilter expands an ad-hoc ValueSet that includes the codes from system
@@ -96,13 +132,10 @@ func (c *Client) Expand(ctx context.Context, vsURL string) ([]CodeEntry, error) 
 // ancestors of value). Used by token :below / :above. Results cached by
 // (system, op, value).
 func (c *Client) ExpandFilter(ctx context.Context, system, op, value string) ([]CodeEntry, error) {
-	key := system + "|" + op + "|" + value
-	c.mu.RLock()
-	if cached, ok := c.cache[key]; ok && time.Since(cached.at) < cacheTTL {
-		c.mu.RUnlock()
-		return cached.codes, nil
+	key := "filter|" + system + "|" + op + "|" + value
+	if codes, ok := c.cached(key); ok {
+		return codes, nil
 	}
-	c.mu.RUnlock()
 
 	vs := map[string]any{
 		"resourceType": "ValueSet",
@@ -136,16 +169,14 @@ func (c *Client) ExpandFilter(ctx context.Context, system, op, value string) ([]
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return nil, fmt.Errorf("terminology $expand filter: HTTP %d: %s", resp.StatusCode, string(b))
 	}
 	codes, err := parseExpansion(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	c.cache[key] = cachedExpansion{codes: codes, at: time.Now()}
-	c.mu.Unlock()
+	c.put(key, codes)
 	return codes, nil
 }
 
@@ -164,7 +195,7 @@ func (c *Client) expand(ctx context.Context, vsURL string) ([]CodeEntry, error) 
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return nil, fmt.Errorf("terminology $expand %s: HTTP %d: %s", vsURL, resp.StatusCode, string(body))
 	}
 
@@ -174,7 +205,7 @@ func (c *Client) expand(ctx context.Context, vsURL string) ([]CodeEntry, error) 
 // parseExpansion reads a ValueSet $expand response body and returns its codes.
 func parseExpansion(r io.Reader) ([]CodeEntry, error) {
 	var vs map[string]any
-	if err := json.NewDecoder(r).Decode(&vs); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r, maxExpansionBody)).Decode(&vs); err != nil {
 		return nil, fmt.Errorf("terminology $expand parse: %w", err)
 	}
 	expansion, _ := vs["expansion"].(map[string]any)

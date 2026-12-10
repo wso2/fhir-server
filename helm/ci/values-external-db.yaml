@@ -55,3 +55,7 @@ persistence:
     # every replica mounts this same PVC -- ReadWriteOnce would fail the chart's
     # own guard (see templates/pvc.yaml) since it only attaches to one node.
     accessMode: ReadWriteMany
+  export:
+    enabled: true
+    # ReadWriteMany for the same reason: any replica may write or serve a file.
+    accessMode: ReadWriteMany

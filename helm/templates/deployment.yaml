@@ -33,8 +33,16 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
+      {{- if eq (include "fhir-server.exportRWO" .) "true" }}
+      # A ReadWriteOnce (one node) or ReadWriteOncePod (one pod) export volume:
+      # stop the old pod before starting its replacement, or the replacement
+      # cannot mount the volume and the rollout stalls.
+      maxSurge: 0
+      maxUnavailable: 1
+      {{- else }}
       maxSurge: {{ .Values.strategy.rollingUpdate.maxSurge }}
       maxUnavailable: {{ .Values.strategy.rollingUpdate.maxUnavailable }}
+      {{- end }}
   selector:
     matchLabels:
       {{- include "fhir-server.selectorLabels" . | nindent 6 }}
@@ -74,14 +82,18 @@ spec:
               value: {{ .Values.service.port | quote }}
             - name: IG_CACHE_DIR
               value: {{ include "fhir-server.igCachePath" . | quote }}
+            - name: EXPORT_DIR
+              value: {{ include "fhir-server.exportPath" . | quote }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ include "fhir-server.databaseSecretName" . }}
                   key: {{ include "fhir-server.databaseSecretKey" . }}
             {{- range $key, $val := .Values.config.env }}
+            {{- if ne $key "EXPORT_DIR" }}
             - name: {{ $key }}
               value: {{ $val | quote }}
+            {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -125,6 +137,8 @@ spec:
           volumeMounts:
             - name: ig-cache
               mountPath: {{ include "fhir-server.igCachePath" . }}
+            - name: export
+              mountPath: {{ include "fhir-server.exportPath" . }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -133,6 +147,13 @@ spec:
           {{- if .Values.persistence.igCache.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "fhir-server.fullname" . }}-ig-cache
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: export
+          {{- if .Values.persistence.export.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "fhir-server.fullname" . }}-export
           {{- else }}
           emptyDir: {}
           {{- end }}

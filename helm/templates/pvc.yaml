@@ -16,8 +16,7 @@
 
 {{- if .Values.persistence.igCache.enabled }}
 {{- if eq .Values.persistence.igCache.accessMode "ReadWriteOnce" }}
-{{- $maxReplicas := ternary (int .Values.autoscaling.maxReplicas) (int .Values.replicaCount) .Values.autoscaling.enabled }}
-{{- if gt $maxReplicas 1 }}
+{{- if gt (int (include "fhir-server.maxReplicas" .)) 1 }}
 {{- fail "persistence.igCache.accessMode=ReadWriteOnce can only be attached to one node at a time, but replicaCount/autoscaling.maxReplicas allows more than one replica -- every pod mounts this same PVC, so a replica scheduled on another node would stay Pending. Use accessMode=ReadWriteMany, or keep replicas at 1." }}
 {{- end }}
 {{- end }}
@@ -36,4 +35,27 @@ spec:
   resources:
     requests:
       storage: {{ .Values.persistence.igCache.size }}
+{{- end }}
+{{- if .Values.persistence.export.enabled }}
+{{- if eq (include "fhir-server.exportRWO" .) "true" }}
+{{- if gt (int (include "fhir-server.maxReplicas" .)) 1 }}
+{{- fail (printf "persistence.export.accessMode=%s can only be used by one node (ReadWriteOnce) or one pod (ReadWriteOncePod) at a time, but replicaCount/autoscaling.maxReplicas allows more than one replica -- every pod mounts this same PVC, so another replica would stay Pending. Use accessMode=ReadWriteMany, or keep replicas at 1." .Values.persistence.export.accessMode) }}
+{{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "fhir-server.fullname" . }}-export
+  labels:
+    {{- include "fhir-server.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.persistence.export.accessMode }}
+  {{- if .Values.persistence.export.storageClassName }}
+  storageClassName: {{ .Values.persistence.export.storageClassName }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.export.size }}
 {{- end }}

@@ -50,7 +50,7 @@ func (h *fhirHandler) startReindex(w http.ResponseWriter, r *http.Request) {
 			operationOutcome(w, http.StatusConflict, "error", "conflict", err.Error())
 			return
 		}
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	location := h.tenantBaseURL(r.Context()) + "/_operations/reindex/" + job.ID
@@ -130,7 +130,7 @@ func (h *fhirHandler) reindexStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := h.store.GetReindex(r.Context(), jobID.String())
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	writeFHIR(w, r, http.StatusOK, reindexParameters(job))

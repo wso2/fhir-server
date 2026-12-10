@@ -206,7 +206,7 @@ func (s *Store) runExportTask(ctx context.Context) (bool, error) {
 	}
 	if task.attempts >= exportMaxAttempts {
 		slog.Warn("export job failed", "job_id", task.jobID, "attempts", task.attempts, "err", err)
-		return true, errors.Join(err, s.failExportJob(rctx, task, fmt.Errorf("export failed after %d attempts: %w", task.attempts, err)))
+		return true, errors.Join(err, s.failExportJob(rctx, task, fmt.Errorf("export failed after %d attempts; see server logs", task.attempts)))
 	}
 	return true, errors.Join(err, s.releaseExportTask(rctx, task, exportBackoff(task.attempts), true))
 }

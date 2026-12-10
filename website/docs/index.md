@@ -21,7 +21,7 @@ no per-resource schema migrations.
 | Capability | Implementation |
 | --- | --- |
 | FHIR version | R4 (4.0.1) |
-| Runtime | Go 1.25 |
+| Runtime | Go 1.26 |
 | Database | PostgreSQL 14 through 18 |
 | API formats | FHIR JSON, XML, and RDF Turtle |
 | Tenancy | Dedicated deployments or logical tenant isolation |

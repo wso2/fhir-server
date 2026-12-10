@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/wso2/fhir-server/internal/basedef"
 	"github.com/wso2/fhir-server/internal/compartment"
 	"github.com/wso2/fhir-server/internal/fhirttl"
@@ -89,6 +90,18 @@ func operationOutcome(w http.ResponseWriter, status int, severity, code, diagnos
 	})
 }
 
+// internalError logs err with the request ID and writes a 500 whose
+// diagnostics carry only that ID.
+func internalError(w http.ResponseWriter, r *http.Request, err error) {
+	reqID := middleware.GetReqID(r.Context())
+	slog.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "request_id", reqID, "err", err)
+	msg := "internal server error; see server logs"
+	if reqID != "" {
+		msg += " (request id " + reqID + ")"
+	}
+	operationOutcome(w, http.StatusInternalServerError, "error", "exception", msg)
+}
+
 // defaultMaxRequestBodyBytes is the fallback request-body cap when none is
 // configured (see config.MaxRequestBodyBytes / Options.MaxRequestBodyBytes).
 const defaultMaxRequestBodyBytes = 200 << 20 // 200 MiB
@@ -136,7 +149,7 @@ func negotiatedFormat(r *http.Request) string {
 			return "json"
 		}
 	}
-	accept := r.Header.Get("Accept")
+	accept := strings.ToLower(r.Header.Get("Accept"))
 	switch {
 	case strings.Contains(accept, "application/fhir+xml") || strings.Contains(accept, "application/xml"):
 		return "xml"
@@ -153,7 +166,7 @@ func writeFHIR(w http.ResponseWriter, r *http.Request, status int, body map[stri
 	case "xml":
 		out, err := fhirxml.ToXML(body)
 		if err != nil {
-			writeSerErr(w, "XML", err)
+			writeSerErr(w, r, "XML", err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/fhir+xml")
@@ -162,7 +175,7 @@ func writeFHIR(w http.ResponseWriter, r *http.Request, status int, body map[stri
 	case "turtle":
 		out, err := fhirttl.ToTurtle(body)
 		if err != nil {
-			writeSerErr(w, "Turtle", err)
+			writeSerErr(w, r, "Turtle", err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/fhir+turtle")
@@ -173,12 +186,8 @@ func writeFHIR(w http.ResponseWriter, r *http.Request, status int, body map[stri
 	}
 }
 
-func writeSerErr(w http.ResponseWriter, format string, err error) {
-	writeJSON(w, http.StatusInternalServerError, map[string]any{
-		"resourceType": "OperationOutcome",
-		"issue": []any{map[string]any{"severity": "error", "code": "exception",
-			"diagnostics": format + " serialisation failed: " + err.Error()}},
-	})
+func writeSerErr(w http.ResponseWriter, r *http.Request, format string, err error) {
+	internalError(w, r, fmt.Errorf("%s serialisation: %w", format, err))
 }
 
 // requireFHIRContent returns false (and writes 415) only when Content-Type is
@@ -321,7 +330,7 @@ func (h *fhirHandler) read(w http.ResponseWriter, r *http.Request) {
 
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	setVersionHeaders(w, resource)
@@ -341,7 +350,7 @@ func (h *fhirHandler) vread(w http.ResponseWriter, r *http.Request) {
 
 	resource, err := h.store.GetVersion(r.Context(), rt, id, vid)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	setVersionHeaders(w, resource)
@@ -377,7 +386,7 @@ func (h *fhirHandler) search(w http.ResponseWriter, r *http.Request) {
 		if writeSearchParamError(w, err) {
 			return
 		}
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -422,7 +431,7 @@ func (h *fhirHandler) searchPost(w http.ResponseWriter, r *http.Request) {
 		if writeSearchParamError(w, err) {
 			return
 		}
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -661,7 +670,7 @@ func (h *fhirHandler) everything(w http.ResponseWriter, r *http.Request) {
 	// Read the anchor resource
 	anchor, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
@@ -674,14 +683,14 @@ func (h *fhirHandler) everything(w http.ResponseWriter, r *http.Request) {
 	// Forward references (resources this resource points to)
 	forward, err := h.store.FetchReferences(r.Context(), rt, id, false)
 	if err != nil {
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
 	// Reverse references (resources that point to this resource)
 	reverse, err := h.store.FetchReferences(r.Context(), rt, id, true)
 	if err != nil {
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -775,7 +784,7 @@ func (h *fhirHandler) create(w http.ResponseWriter, r *http.Request) {
 		case count == 1:
 			existing, err := h.store.Read(r.Context(), rt, existingID)
 			if err != nil {
-				handleError(w, err)
+				handleError(w, r, err)
 				return
 			}
 			slog.Debug("conditional create matched existing resource", "resourceType", rt, "id", existingID)
@@ -794,7 +803,7 @@ func (h *fhirHandler) create(w http.ResponseWriter, r *http.Request) {
 	resource, err := h.store.Create(r.Context(), rt, body)
 	if err != nil {
 		slog.Error("create failed", "resourceType", rt, "err", err)
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -864,7 +873,7 @@ func (h *fhirHandler) update(w http.ResponseWriter, r *http.Request) {
 
 	resource, created, err := h.store.UpdateOrCreate(r.Context(), rt, id, body, ifMatchVersion)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
@@ -910,7 +919,7 @@ func (h *fhirHandler) patch(w http.ResponseWriter, r *http.Request) {
 		}
 		resource, err := h.store.Patch(r.Context(), rt, id, body)
 		if err != nil {
-			handleError(w, err)
+			handleError(w, r, err)
 			return
 		}
 		h.setWriteHeaders(w, r, rt, resource)
@@ -927,7 +936,7 @@ func (h *fhirHandler) jsonPatch(w http.ResponseWriter, r *http.Request, rt, id s
 	}
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	patched, err := patch.ApplyJSONPatch(resource, ops)
@@ -939,7 +948,7 @@ func (h *fhirHandler) jsonPatch(w http.ResponseWriter, r *http.Request, rt, id s
 	patched["resourceType"] = rt
 	updated, err := h.store.Update(r.Context(), rt, id, patched, -1)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	h.setWriteHeaders(w, r, rt, updated)
@@ -955,7 +964,7 @@ func (h *fhirHandler) fhirPatch(w http.ResponseWriter, r *http.Request, rt, id s
 	}
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	patched, err := patch.ApplyFHIRPatch(resource, params)
@@ -967,7 +976,7 @@ func (h *fhirHandler) fhirPatch(w http.ResponseWriter, r *http.Request, rt, id s
 	patched["resourceType"] = rt
 	updated, err := h.store.Update(r.Context(), rt, id, patched, -1)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	h.setWriteHeaders(w, r, rt, updated)
@@ -983,7 +992,7 @@ func (h *fhirHandler) xmlPatch(w http.ResponseWriter, r *http.Request, rt, id st
 	}
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	patched, err := patch.ApplyXMLPatch(resource, xmlBytes)
@@ -995,7 +1004,7 @@ func (h *fhirHandler) xmlPatch(w http.ResponseWriter, r *http.Request, rt, id st
 	patched["resourceType"] = rt
 	updated, err := h.store.Update(r.Context(), rt, id, patched, -1)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	h.setWriteHeaders(w, r, rt, updated)
@@ -1016,7 +1025,7 @@ func (h *fhirHandler) delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.Delete(r.Context(), rt, id); err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1071,7 +1080,7 @@ func (h *fhirHandler) conditionalUpdate(w http.ResponseWriter, r *http.Request) 
 	if count == 1 {
 		resource, err := h.store.Update(r.Context(), rt, existingID, body, -1)
 		if err != nil {
-			handleError(w, err)
+			handleError(w, r, err)
 			return
 		}
 		if rt == "SearchParameter" {
@@ -1086,7 +1095,7 @@ func (h *fhirHandler) conditionalUpdate(w http.ResponseWriter, r *http.Request) 
 	resource, err := h.store.Create(r.Context(), rt, body)
 	if err != nil {
 		slog.Error("conditional update create failed", "resourceType", rt, "err", err)
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 	if rt == "SearchParameter" {
@@ -1131,7 +1140,7 @@ func (h *fhirHandler) conditionalDelete(w http.ResponseWriter, r *http.Request) 
 		_ = h.store.DeleteSearchParameter(r.Context(), existingID)
 	}
 	if err := h.store.Delete(r.Context(), rt, existingID); err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1145,7 +1154,7 @@ func (h *fhirHandler) history(w http.ResponseWriter, r *http.Request) {
 
 	entries, err := h.store.GetHistory(r.Context(), rt, id)
 	if err != nil {
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -1196,7 +1205,7 @@ func (h *fhirHandler) serveHistory(w http.ResponseWriter, r *http.Request, rt st
 		PageSize:     pageSize,
 	})
 	if err != nil {
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+		internalError(w, r, err)
 		return
 	}
 
@@ -1312,7 +1321,7 @@ func (h *fhirHandler) validateInstance(w http.ResponseWriter, r *http.Request) {
 	} else {
 		stored, err := h.store.Read(r.Context(), rt, id)
 		if err != nil {
-			handleError(w, err)
+			handleError(w, r, err)
 			return
 		}
 		// A stored resource is validated as-is — never unwrapped, so a stored
@@ -1883,7 +1892,7 @@ func (h *fhirHandler) compartmentSearch(w http.ResponseWriter, r *http.Request) 
 		if ownerType == targetRT {
 			resource, err := h.store.Read(r.Context(), ownerType, ownerID)
 			if err != nil {
-				handleError(w, err)
+				handleError(w, r, err)
 				return
 			}
 			writeFHIR(w, r, http.StatusOK, map[string]any{
@@ -1940,7 +1949,7 @@ func (h *fhirHandler) compartmentSearch(w http.ResponseWriter, r *http.Request) 
 		})
 		if err != nil {
 			if !writeSearchParamError(w, err) {
-				operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+				internalError(w, r, err)
 			}
 			return
 		}
@@ -2020,7 +2029,7 @@ func writeSearchParamError(w http.ResponseWriter, err error) bool {
 	return false
 }
 
-func handleError(w http.ResponseWriter, err error) {
+func handleError(w http.ResponseWriter, r *http.Request, err error) {
 	var notFound store.NotFoundError
 	if errors.As(err, &notFound) {
 		operationOutcome(w, http.StatusNotFound, "error", "not-found", err.Error())
@@ -2051,7 +2060,7 @@ func handleError(w http.ResponseWriter, err error) {
 		operationOutcome(w, http.StatusConflict, "error", "conflict", err.Error())
 		return
 	}
-	operationOutcome(w, http.StatusInternalServerError, "error", "exception", err.Error())
+	internalError(w, r, err)
 }
 
 func versionFromMeta(resource map[string]any) string {

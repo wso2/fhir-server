@@ -19,7 +19,8 @@ The server ships as a Go binary and container image. A production deployment als
 8. Configure liveness (`/health/live`) and readiness (`/health/ready`) probes separately.
 9. Establish backup, restore, retention, and disaster-recovery procedures.
 10. For multi-replica deployments, set `SEARCH_PARAM_WATCH=true` so search-parameter changes reach every replica.
-11. Run smoke, search, tenancy, and restore tests before accepting traffic.
+11. If you enable Prometheus metrics (`METRICS_ENABLED=true`), keep `/metrics` reachable only by your scraper, not through the public gateway.
+12. Run smoke, search, tenancy, and restore tests before accepting traffic.
 
 ## Container
 

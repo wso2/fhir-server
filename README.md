@@ -19,7 +19,7 @@
 - **Fast.** Write-time indexing and per-query plan selection in PostgreSQL, engineered for FHIR-shaped data.
 - **Lightweight.** One binary, one database, a container image under 25 MB — and cold start to ready in under a second.
 - **Open source.** Apache 2.0 licensed and community-driven — inspect it, extend it, and own your deployment and your data outright.
-- **Cloud-native.** Stateless and Helm-deployable, with health probes, Prometheus metrics, OpenTelemetry tracing, and multi-tenancy built in.
+- **Cloud-native.** Stateless and Helm-deployable, with health probes, opt-in Prometheus metrics, OpenTelemetry tracing, and multi-tenancy built in.
 - **Sovereign.** Deploy in your preferred environment — VMs, Docker, Kubernetes, any cloud.
 
 ## What is WSO2 FHIR Server?

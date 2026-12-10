@@ -88,6 +88,11 @@ searchParams:
   # Env: SEARCH_PARAM_WATCH.
   watch: false
 
+metrics:
+  # Prometheus metrics at /metrics. Off by default; /metrics has no
+  # authentication, so let only your scraper reach it. Env: METRICS_ENABLED.
+  enabled: false
+
 export:
   # FHIR Bulk Data $export (system level). Off by default: an export returns
   # every resource of a tenant, so enable it only behind access control.

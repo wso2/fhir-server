@@ -326,7 +326,7 @@ func fetchURL(url, name, version string, opts LoadOptions) ([]byte, error) {
 	// Determine cache path
 	cachePath := ""
 	if opts.CacheDir != "" && name != "" && version != "" {
-		if err := os.MkdirAll(opts.CacheDir, 0o755); err == nil {
+		if err := os.MkdirAll(opts.CacheDir, 0o750); err == nil {
 			safe := strings.ReplaceAll(name, "/", "_")
 			cachePath = filepath.Join(opts.CacheDir, safe+"-"+version+".tgz")
 		}
@@ -335,6 +335,10 @@ func fetchURL(url, name, version string, opts LoadOptions) ([]byte, error) {
 	// Serve from cache if available
 	if cachePath != "" {
 		if data, err := os.ReadFile(cachePath); err == nil {
+			// Entries written by earlier releases can be world-readable.
+			if fi, serr := os.Stat(cachePath); serr == nil && fi.Mode().Perm()&0o077 != 0 {
+				_ = os.Chmod(cachePath, 0o600)
+			}
 			slog.Debug("serving IG from cache", "path", cachePath)
 			return data, nil
 		}
@@ -347,7 +351,7 @@ func fetchURL(url, name, version string, opts LoadOptions) ([]byte, error) {
 
 	// Write to cache (best-effort)
 	if cachePath != "" {
-		if werr := os.WriteFile(cachePath, data, 0o644); werr != nil {
+		if werr := os.WriteFile(cachePath, data, 0o600); werr != nil {
 			slog.Warn("failed to write IG cache", "path", cachePath, "err", werr)
 		} else {
 			slog.Debug("cached IG package", "path", cachePath)
