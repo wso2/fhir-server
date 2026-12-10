@@ -5,13 +5,18 @@ description: Scrape Prometheus metrics, read the structured logs, and decide wha
 
 # Observability
 
-The server emits Prometheus metrics and structured JSON logs. Neither carries resource content by
-default, but both can carry identifiers — see the warning at the end of this page.
+The server can emit Prometheus metrics, and writes structured JSON logs. Neither carries resource
+content; logs can carry identifiers — see the warning at the end of this page.
 
 ## Metrics
 
-Metrics are exposed at `/metrics`, outside the FHIR base path so a scraper does not traverse the
-FHIR middleware stack.
+Metrics are off by default. Set `METRICS_ENABLED=true` (or `metrics.enabled: true`) to serve them
+at `/metrics` and record per-request metrics; with metrics off, the endpoint returns `404` and no
+per-request metrics are kept. See [Configuration](./configuration.md#metrics).
+
+`/metrics` has no authentication of its own and sits outside the FHIR base path. Let only your
+Prometheus scraper reach it — over the cluster network or a separate ingress rule — and do not route
+it through the public API gateway.
 
 ```bash title="Request"
 curl -sS http://localhost:9090/metrics | grep fhir_
@@ -20,28 +25,30 @@ curl -sS http://localhost:9090/metrics | grep fhir_
 ```text title="Response"
 # HELP fhir_request_total Total number of FHIR HTTP requests.
 # TYPE fhir_request_total counter
-fhir_request_total{method="GET",route="/fhir/r4/Patient",status_code="200"} 1
-fhir_request_total{method="GET",route="/fhir/r4/Patient/{id}",status_code="404"} 1
-fhir_request_total{method="GET",route="/t/acme/fhir/r4/Patient",status_code="200"} 2
+fhir_request_total{method="GET",resource_type="Patient",route="/fhir/r4/{resourceType}",status_code="200"} 1
+fhir_request_total{method="GET",resource_type="Observation",route="/fhir/r4/{resourceType}/{id}",status_code="404"} 1
+fhir_request_total{method="GET",resource_type="Patient",route="/t/{tenant}/fhir/r4/{resourceType}",status_code="200"} 2
+fhir_request_total{method="GET",resource_type="",route="/fhir/r4/metadata",status_code="200"} 1
+fhir_request_total{method="GET",resource_type="",route="unmatched",status_code="404"} 1
 ```
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `fhir_request_total` | counter | `method`, `route`, `status_code` |
+| `fhir_request_total` | counter | `method`, `route`, `resource_type`, `status_code` |
+| `http_request_duration_seconds` | histogram | `method`, `route`, `resource_type`, `status_code` |
 
-The `route` label is the matched route pattern, not the raw URL, so ids are collapsed to `{id}` and
-cardinality stays bounded. In a multi-tenant deployment the tenant prefix is part of the pattern
-(`/t/acme/fhir/r4/Patient`), which lets you break traffic down per tenant.
+The `route` label is the route pattern the request matched, never the raw URL: resource types, ids
+and tenant names appear as `{resourceType}`, `{id}` and `{tenant}`, and a request that matched no
+route is counted as `unmatched`. `resource_type` carries the resource type of the request
+(`Patient`, `Observation`, ...) so you can break traffic and latency down per type; it is `other`
+for a name that is not an R4 resource type, and empty for routes without one, such as `/metadata`.
+`method` is the HTTP method, or `OTHER` for a non-standard one.
+The number of series is therefore bounded by the server's routes, the HTTP methods and the R4 resource types,
+whatever URLs clients send, and the metrics do not reveal tenant names. Break traffic down per
+tenant from your gateway or access logs instead.
 
-Alongside it, `/metrics` exposes the standard Go runtime and process collectors — `go_goroutines`,
-`go_memstats_*`, `go_gc_duration_seconds`, `process_resident_memory_bytes`, and so on — roughly 40
-metric families in total.
-
-:::note
-`fhir_request_total` is the only FHIR-specific metric. There is **no** request-latency histogram, so
-response-time monitoring has to come from your ingress, service mesh, or APM agent rather than from
-this endpoint.
-:::
+Alongside them, `/metrics` exposes the standard Go runtime and process collectors — `go_goroutines`,
+`go_memstats_*`, `go_gc_duration_seconds`, `process_resident_memory_bytes`, and so on.
 
 A minimal scrape config:
 
@@ -83,7 +90,7 @@ took effect.
 | Signal | Where it comes from | Why |
 | --- | --- | --- |
 | Request volume and status classes | `fhir_request_total` | Detect error spikes and traffic shifts |
-| Request latency | Ingress or APM | Not exposed by this server |
+| Request latency | `http_request_duration_seconds`, or ingress / APM | Track p95/p99 per route and resource type |
 | Readiness state and restart count | `/health/ready`, orchestrator | Distinguish crash loops from slow startup |
 | PostgreSQL connections, lock waits, statement latency, disk, autovacuum | Database monitoring | The database is the capacity limit for search and writes |
 | Transaction Bundle duration and rejection counts | Logs, `fhir_request_total` by status | Large Bundles are the most common timeout source |

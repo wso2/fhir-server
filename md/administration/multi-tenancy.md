@@ -147,6 +147,9 @@ prefix at the gateway, or accept that the bare path is its own isolated dataset.
 A URL tenant identifier is routing context, not proof of identity or authorization. Place an authenticated gateway or equivalent security layer in front of the service and bind the authenticated tenant to the routed tenant value.
 :::
 
+Tenant identifiers are case-sensitive: `/t/Acme` and `/t/acme` are different tenants. Map each
+authenticated tenant to exactly one identifier at the gateway.
+
 ## Tenant-scoped export
 
 A [`$export`](../api/operations.md#export) job exports the tenant whose path started it:
@@ -193,6 +196,24 @@ indexes and update status. Apply the new tables and runtime grants when upgradin
 
 Bind these routes to authenticated tenants at the gateway as you do for resource requests. The
 server does not assign an admin role or authorize a caller to choose a tenant.
+
+## Shared search parameters
+
+Search-parameter definitions are shared by every tenant: a `SearchParameter` created in one tenant
+changes how new resources are indexed in all of them.
+
+- A custom definition belongs to the tenant that created it. Only that tenant can change it, narrow
+  its `base`, or remove it by deleting its `SearchParameter`.
+- Conflicts are checked per resource type. If a `SearchParameter`'s `code` matches a built-in,
+  Implementation Guide, or another tenant's definition for one of the types in its `base`, it is
+  not applied to that type, but it is still applied to the other types in `base`. The resource is
+  stored either way, and the server logs a warning naming the code and the skipped resource types.
+- Custom definitions created before version 2.3.0 have no owner. The first tenant to update one
+  becomes its owner. While a definition has no owner, any tenant that deletes a `SearchParameter`
+  with its `code` and `base` removes the definition.
+
+Because the definitions are shared, treat `SearchParameter` writes like other administrative
+operations and allow them only for administrators at the gateway.
 
 ## Selection guide
 
