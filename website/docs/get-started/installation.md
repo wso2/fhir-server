@@ -14,7 +14,7 @@ cd fhir-server
 
 ## Build a binary
 
-**Prerequisite:** Go 1.25 or later.
+**Prerequisite:** Go 1.26 or later.
 
 ```bash
 go build -o fhir-server ./cmd/server

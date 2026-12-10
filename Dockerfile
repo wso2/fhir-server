@@ -1,7 +1,7 @@
 # Build on the native builder arch and cross-compile to the target platform via
 # GOOS/GOARCH — far faster than emulating the whole toolchain under QEMU when
 # building multi-arch images with buildx.
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine@sha256:523c3effe300580ed375e43f43b1c9b091b68e935a7c3a92bfcc4e7ed55b18c2 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:e48d0fb2a2d1aa6959b08cc4424ac6ec0f166af3812b6beec13b56dfc401c674 AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download

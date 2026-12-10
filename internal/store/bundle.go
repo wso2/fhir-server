@@ -18,6 +18,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -67,6 +68,25 @@ type BundleError struct {
 	Code        string // FHIR issue code, e.g. "processing", "not-found"
 	EntryIndex  int    // 0-based index of the offending entry, or -1
 	Diagnostics string
+
+	cause error // unexpected error behind a 500; logged, not returned to the client
+}
+
+// internalErrorDiagnostics is the diagnostics text returned for unexpected
+// errors; the error itself is written to the server log.
+const internalErrorDiagnostics = "internal server error; see server logs"
+
+// internalBundleError returns a 500 BundleError with generic diagnostics. err
+// is logged once the entry's final index is known (see logCause).
+func internalBundleError(entryIndex int, err error) *BundleError {
+	return &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: entryIndex, Diagnostics: internalErrorDiagnostics, cause: err}
+}
+
+// logCause logs the error behind an internal BundleError, if there is one.
+func (e *BundleError) logCause(entryIndex int) {
+	if e.cause != nil {
+		slog.Error("bundle processing failed", "entry", entryIndex, "err", e.cause)
+	}
 }
 
 func (e *BundleError) Error() string {
@@ -113,7 +133,12 @@ type bundleOp struct {
 func (s *Store) ExecuteBundle(ctx context.Context, bundleType, baseURL string, entries []BundleEntryRequest) ([]BundleEntryResult, error) {
 	switch bundleType {
 	case "transaction":
-		return s.executeTransaction(ctx, baseURL, entries)
+		results, err := s.executeTransaction(ctx, baseURL, entries)
+		var be *BundleError
+		if errors.As(err, &be) {
+			be.logCause(be.EntryIndex)
+		}
+		return results, err
 	case "batch":
 		return s.executeBatch(ctx, baseURL, entries), nil
 	default:
@@ -148,12 +173,12 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
+		return nil, internalBundleError(-1, err)
 	}
 	defer tx.Rollback(ctx)
 
 	if err := setTenantTx(ctx, tx); err != nil {
-		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
+		return nil, internalBundleError(-1, err)
 	}
 
 	// A resource created by a POST can have its resources row buffered for a
@@ -196,7 +221,7 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
+		return nil, internalBundleError(-1, err)
 	}
 
 	slog.Debug("processed transaction bundle", "entries", len(entries))
@@ -348,7 +373,7 @@ func (s *Store) execGetInTx(ctx context.Context, tx pgx.Tx, op bundleOp) (Bundle
 	// Bundles that mix writes and reads against the same data.
 	result, err := s.Search(ctx, SearchParams{ResourceType: op.resourceType, Params: valuesToMap(op.query)})
 	if err != nil {
-		return BundleEntryResult{}, &BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: err.Error()}
+		return BundleEntryResult{}, internalBundleError(0, err)
 	}
 	return BundleEntryResult{Status: "200 OK", Resource: searchsetBundle(result)}, nil
 }
@@ -360,7 +385,7 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 	for i, e := range entries {
 		ops, _, err := s.planOps(ctx, baseURL, []BundleEntryRequest{e})
 		if err != nil {
-			results[i] = batchFailure(err)
+			results[i] = batchFailure(i, err)
 			continue
 		}
 		op := ops[0]
@@ -368,12 +393,12 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 
 		tx, txerr := s.pool.Begin(ctx)
 		if txerr != nil {
-			results[i] = batchFailure(&BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: txerr.Error()})
+			results[i] = batchFailure(i, internalBundleError(i, txerr))
 			continue
 		}
 		if txerr := setTenantTx(ctx, tx); txerr != nil {
 			tx.Rollback(ctx)
-			results[i] = batchFailure(&BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: txerr.Error()})
+			results[i] = batchFailure(i, internalBundleError(i, txerr))
 			continue
 		}
 		// Each batch entry is its own transaction, so it uses its own writer and,
@@ -382,16 +407,16 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 		res, berr := s.execOpInTx(ctx, tx, op, w, false)
 		if berr != nil {
 			tx.Rollback(ctx)
-			results[i] = batchFailure(berr)
+			results[i] = batchFailure(i, berr)
 			continue
 		}
 		if ferr := s.flushAndVerify(ctx, tx, w); ferr != nil {
 			tx.Rollback(ctx)
-			results[i] = batchFailure(storeErrToBundleErr(ferr))
+			results[i] = batchFailure(i, storeErrToBundleErr(ferr))
 			continue
 		}
 		if cerr := tx.Commit(ctx); cerr != nil {
-			results[i] = batchFailure(&BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: cerr.Error()})
+			results[i] = batchFailure(i, internalBundleError(i, cerr))
 			continue
 		}
 		results[i] = res
@@ -400,11 +425,12 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 	return results
 }
 
-func batchFailure(err error) BundleEntryResult {
+func batchFailure(entryIndex int, err error) BundleEntryResult {
 	be, ok := err.(*BundleError)
 	if !ok {
-		be = &BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: err.Error()}
+		be = internalBundleError(entryIndex, err)
 	}
+	be.logCause(entryIndex)
 	return BundleEntryResult{
 		Status:  fmt.Sprintf("%d %s", be.HTTPStatus, httpReason(be.HTTPStatus)),
 		Outcome: operationOutcomeMap("error", be.Code, be.Diagnostics),
@@ -453,7 +479,7 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 				}
 				existingID, count, serr := s.conditionalMatch(ctx, rt, query)
 				if serr != nil {
-					return nil, nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: i, Diagnostics: serr.Error()}
+					return nil, nil, internalBundleError(i, serr)
 				}
 				if count > 1 {
 					return nil, nil, &BundleError{HTTPStatus: 412, Code: "conflict", EntryIndex: i, Diagnostics: fmt.Sprintf("If-None-Exist matched %d resources", count)}
@@ -497,7 +523,7 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 			if id == "" && len(query) > 0 {
 				existingID, count, serr := s.conditionalMatch(ctx, rt, query.Encode())
 				if serr != nil {
-					return nil, nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: i, Diagnostics: serr.Error()}
+					return nil, nil, internalBundleError(i, serr)
 				}
 				if count > 1 {
 					return nil, nil, &BundleError{HTTPStatus: 412, Code: "conflict", EntryIndex: i, Diagnostics: fmt.Sprintf("conditional update matched %d resources", count)}
@@ -523,7 +549,7 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 			if id == "" && len(query) > 0 {
 				existingID, count, serr := s.conditionalMatch(ctx, rt, query.Encode())
 				if serr != nil {
-					return nil, nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: i, Diagnostics: serr.Error()}
+					return nil, nil, internalBundleError(i, serr)
 				}
 				if count == 0 {
 					op.skip = true
@@ -798,7 +824,7 @@ func storeErrToBundleErr(err error) *BundleError {
 	case ReferencedByError:
 		return &BundleError{HTTPStatus: 409, Code: "conflict", Diagnostics: e.Error()}
 	default:
-		return &BundleError{HTTPStatus: 500, Code: "exception", Diagnostics: err.Error()}
+		return internalBundleError(0, err)
 	}
 }
 

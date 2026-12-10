@@ -188,6 +188,7 @@ func run() error {
 		}()
 	}
 	slog.Info("reindex jobs configured", "enabled", cfg.Reindex.Enabled)
+	slog.Info("metrics configured", "enabled", cfg.Metrics.Enabled)
 	if cfg.Export.Enabled {
 		background.Add(1)
 		go func() {
@@ -224,6 +225,7 @@ func run() error {
 		ReferentialIntegrityEnforced: refIntegrity.OnWrite && refIntegrity.OnDelete,
 		MaxRequestBodyBytes:          int64(cfg.MaxRequestBodyBytes),
 		ReindexEnabled:               cfg.Reindex.Enabled,
+		MetricsEnabled:               cfg.Metrics.Enabled,
 		ExportEnabled:                cfg.Export.Enabled,
 		ExportClientIDHeader:         cfg.Export.ClientIDHeader,
 	})

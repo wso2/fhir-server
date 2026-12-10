@@ -168,7 +168,7 @@ func (h *fhirHandler) startExport(w http.ResponseWriter, r *http.Request, opts s
 			operationOutcome(w, http.StatusBadRequest, "error", "invalid", invalid.Msg)
 			return
 		}
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Location", base+"/_operations/export/"+job.ID)
@@ -385,7 +385,7 @@ func (h *fhirHandler) exportStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := h.store.GetExport(r.Context(), chi.URLParam(r, "jobId"), client)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	switch job.Status {
@@ -442,7 +442,7 @@ func (h *fhirHandler) exportCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "jobId")
 	if err := h.store.CancelExport(r.Context(), id, client); err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	operationOutcome(w, http.StatusAccepted, "information", "informational", "export job "+id+" deleted")
@@ -456,7 +456,7 @@ func (h *fhirHandler) exportFile(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := h.store.OpenExportFile(r.Context(), chi.URLParam(r, "jobId"), chi.URLParam(r, "fileId"), client)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	defer f.Close()

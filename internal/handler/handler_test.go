@@ -288,6 +288,28 @@ func TestRead_Found(t *testing.T) {
 	if w.Header().Get("ETag") == "" {
 		t.Error("ETag header should be set")
 	}
+	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options: want nosniff, got %q", got)
+	}
+}
+
+func TestRead_InternalErrorHidesCause(t *testing.T) {
+	ms := &mockStore{}
+	ms.readFn = func(_ context.Context, _, _ string) (map[string]any, error) {
+		return nil, errors.New(`ERROR: relation "resources" does not exist (SQLSTATE 42P01)`)
+	}
+
+	h := newRouter(ms)
+	w := do(t, h, http.MethodGet, "/fhir/r4/Patient/p1", nil)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "SQLSTATE") || strings.Contains(w.Body.String(), "relation") {
+		t.Errorf("response exposes the underlying error: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "request id ") {
+		t.Errorf("response should carry the request id: %s", w.Body.String())
+	}
 }
 
 func TestRead_NotFound(t *testing.T) {

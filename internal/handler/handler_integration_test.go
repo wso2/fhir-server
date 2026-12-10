@@ -1146,11 +1146,24 @@ func TestIntegration_FHIRPatch(t *testing.T) {
 }
 
 func TestIntegration_Metrics_Endpoint(t *testing.T) {
-	srv := newRealServer(t)
+	// Off by default.
+	resp := iDo(t, newRealServer(t), http.MethodGet, "/metrics", nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("metrics off by default: want 404, got %d", resp.StatusCode)
+	}
+
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	var ready atomic.Int32
+	ready.Store(1)
+	srv := httptest.NewServer(handler.NewRouter(store.New(pool, reg), pool, reg, "http://test-server/fhir/r4", &ready,
+		handler.Options{MetricsEnabled: true}))
+	t.Cleanup(srv.Close)
 	// Make a request to populate the histogram.
 	iDo(t, srv, http.MethodGet, "/fhir/r4/Patient/does-not-exist", nil).Body.Close()
 
-	resp := iDo(t, srv, http.MethodGet, "/metrics", nil)
+	resp = iDo(t, srv, http.MethodGet, "/metrics", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("metrics: want 200, got %d", resp.StatusCode)
 	}
@@ -1159,7 +1172,10 @@ func TestIntegration_Metrics_Endpoint(t *testing.T) {
 	if !strings.Contains(string(body), "http_request_duration_seconds") {
 		t.Error("metrics should contain http_request_duration_seconds")
 	}
-	if !strings.Contains(string(body), "fhir_request_total") {
-		t.Error("metrics should contain fhir_request_total")
+	if !strings.Contains(string(body), `fhir_request_total{method="GET",resource_type="Patient",route="/fhir/r4/{resourceType}/{id}",status_code="404"}`) {
+		t.Error("metrics should count the read under its route pattern and resource type")
+	}
+	if strings.Contains(string(body), "does-not-exist") {
+		t.Error("metrics labels should not contain the requested id")
 	}
 }

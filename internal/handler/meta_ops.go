@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -29,7 +30,7 @@ import (
 func (h *fhirHandler) metaSystem(w http.ResponseWriter, r *http.Request) {
 	meta, err := h.store.AggregateMeta(r.Context(), "")
 	if err != nil {
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", "meta aggregation failed: "+err.Error())
+		internalError(w, r, fmt.Errorf("meta aggregation failed: %w", err))
 		return
 	}
 	writeFHIR(w, r, http.StatusOK, metaParameters(meta))
@@ -40,7 +41,7 @@ func (h *fhirHandler) metaType(w http.ResponseWriter, r *http.Request) {
 	rt := chi.URLParam(r, "resourceType")
 	meta, err := h.store.AggregateMeta(r.Context(), rt)
 	if err != nil {
-		operationOutcome(w, http.StatusInternalServerError, "error", "exception", "meta aggregation failed: "+err.Error())
+		internalError(w, r, fmt.Errorf("meta aggregation failed: %w", err))
 		return
 	}
 	writeFHIR(w, r, http.StatusOK, metaParameters(meta))
@@ -52,7 +53,7 @@ func (h *fhirHandler) metaInstance(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	meta, _ := resource["meta"].(map[string]any)
@@ -91,7 +92,7 @@ func (h *fhirHandler) metaMutate(w http.ResponseWriter, r *http.Request, add boo
 
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	meta, _ := resource["meta"].(map[string]any)
@@ -114,7 +115,7 @@ func (h *fhirHandler) metaMutate(w http.ResponseWriter, r *http.Request, add boo
 
 	updated, err := h.store.Update(r.Context(), rt, id, resource, -1)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	outMeta, _ := updated["meta"].(map[string]any)

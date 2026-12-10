@@ -84,7 +84,7 @@ Helm release history; prefer `existingSecret` for anything else.
 | `persistence.export.enabled` | `false` | Keep `$export` files on a PVC, mounted at `EXPORT_DIR` (default `/data/fhir-export`; an override must be an absolute path); otherwise each pod uses its own `emptyDir`. With more than one replica, enable it with `accessMode: ReadWriteMany` so any pod can serve any file. Export itself is enabled with `config.env.EXPORT_ENABLED: "true"`. |
 | `database.url` | `""` | Dev/quickstart-only literal DSN. |
 | `database.existingSecret.name` / `.key` | `""` / `database-url` | Recommended production path. |
-| `config.env` | `{LOG_LEVEL: info}` | Free-form env vars — covers every knob in [`config.example.yaml`](../config.example.yaml) (`BASE_URL`, `IG_PACKAGES`, `IG_REGISTRY_URL`, `SEARCH_PROBE_CAP`, `FHIR_VALIDATION_*`, `FHIR_TERMINOLOGY_URL`, `WRITE_*`, ...). |
+| `config.env` | `{LOG_LEVEL: info}` | Free-form env vars — covers every knob in [`config.example.yaml`](../config.example.yaml) (`BASE_URL`, `IG_PACKAGES`, `IG_REGISTRY_URL`, `SEARCH_PROBE_CAP`, `FHIR_VALIDATION_*`, `FHIR_TERMINOLOGY_URL`, `WRITE_*`, ...). Set `METRICS_ENABLED: "true"` to serve Prometheus metrics at `/metrics` (off by default). |
 | `extraEnv` / `extraEnvFrom` / `extraVolumes` / `extraVolumeMounts` | `[]` | Escape hatches for anything not covered above. |
 | `probes.startup` / `.liveness` / `.readiness` | see `values.yaml` | Wired to `GET /health/live` and `GET /health/ready`. |
 | `nodeSelector` / `tolerations` / `affinity` / `topologySpreadConstraints` | `{}` / `[]` | Raw passthroughs. |
