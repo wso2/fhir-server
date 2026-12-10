@@ -190,6 +190,15 @@ func writeSerErr(w http.ResponseWriter, r *http.Request, format string, err erro
 	internalError(w, r, fmt.Errorf("%s serialisation: %w", format, err))
 }
 
+// contentBase is the request's media type without its parameters, in lower
+// case. RFC 2045 §5.1 makes media type and subtype names case-insensitive, so
+// Application/FHIR+JSON names the same type as application/fhir+json, and a
+// client or proxy that changes the case must not be refused or read as another
+// type (#92).
+func contentBase(r *http.Request) string {
+	return strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+}
+
 // requireFHIRContent returns false (and writes 415) only when Content-Type is
 // explicitly set to an unsupported type. Both JSON and XML are accepted;
 // missing Content-Type is allowed (defaults to JSON).
@@ -198,8 +207,7 @@ func requireFHIRContent(w http.ResponseWriter, r *http.Request) bool {
 	if ct == "" {
 		return true
 	}
-	base := strings.TrimSpace(strings.SplitN(ct, ";", 2)[0])
-	switch base {
+	switch contentBase(r) {
 	case "application/fhir+json", "application/json",
 		"application/fhir+xml", "application/xml",
 		"application/fhir+turtle", "text/turtle":
@@ -213,9 +221,7 @@ func requireFHIRContent(w http.ResponseWriter, r *http.Request) bool {
 // readFHIRBody parses a request body that may be JSON, XML, or Turtle.
 func (h *fhirHandler) readFHIRBody(r *http.Request) (map[string]any, error) {
 	r.Body = http.MaxBytesReader(nil, r.Body, h.maxBodyBytes)
-	ct := r.Header.Get("Content-Type")
-	base := strings.TrimSpace(strings.SplitN(ct, ";", 2)[0])
-	switch base {
+	switch contentBase(r) {
 	case "application/fhir+xml", "application/xml":
 		b, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -252,8 +258,7 @@ func writeBodyError(w http.ResponseWriter, badRequestMsg string, err error) {
 // isStructuredContentType reports whether the request body is XML or Turtle
 // (as opposed to JSON, which already carries typed primitives).
 func isStructuredContentType(r *http.Request) bool {
-	base := strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0])
-	switch base {
+	switch contentBase(r) {
 	case "application/fhir+xml", "application/xml", "application/fhir+turtle", "text/turtle":
 		return true
 	}
@@ -902,9 +907,7 @@ func (h *fhirHandler) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ct := strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0])
-
-	switch ct {
+	switch contentBase(r) {
 	case "application/json-patch+json":
 		h.jsonPatch(w, r, rt, id)
 	case "application/xml-patch+xml":
