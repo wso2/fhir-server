@@ -699,12 +699,19 @@ evolves (currently up to v6: the write-amplification index diet at v5, RLS at v6
   an explicit DROP+recreate migration on already-provisioned databases — fresh installs
   get the lean form directly.
 
-The numeric equality covering indexes are included in fresh installs. On an
-existing database, run `psql "$DATABASE_URL" -X -f scripts/upgrade-numeric-search-indexes.sql`
-as the table owner, with the application's schema first on the search path. The script
-builds replacements concurrently, swaps the names in a short transaction, then
-drops the old indexes concurrently. It can be re-run if interrupted. Allow disk
-space for both sets of indexes during the build.
+The numeric equality covering indexes are included in fresh installs. For an
+existing database, first run
+`psql "$DATABASE_URL" -X -f scripts/upgrade-numeric-search-indexes.sql` as the table
+owner, with the application's schema first on the search path. Run the script
+before reapplying `schema.sql` or starting a server with
+`FHIR_CREATE_TABLES=true` (or `database.createTables: true`). The subsequent
+schema application skips the `idx_sp_num_value` index already created by the
+script. Applying the schema first would build that index without
+`CONCURRENTLY`, blocking writes to `sp_number` during the build.
+
+The script builds replacements concurrently, swaps the names in a short
+transaction, then drops the old indexes concurrently. It can be re-run if
+interrupted. Allow disk space for both sets of indexes during the build.
 
 The B-tree recency and per-resource indexes carry the stored value for
 `eq`/`ne`. Selective number queries can also seek on that value directly.
