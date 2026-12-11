@@ -25,14 +25,14 @@ name: Release
 #      published (never dangling if an earlier step failed).
 #   8. Opens a PR against main bumping version.txt to
 #      <next_version>-dev.
-#   9. Commits the release docs snapshot directly to main as version
+#   9. Opens a PR against main adding the release docs snapshot as version
 #      <release_version>.
 #
 # Prerequisites (repo/org settings):
 #   - Settings > Actions > General > Workflow permissions:
 #       "Read and write permissions" enabled, and
 #       "Allow GitHub Actions to create and approve pull requests" enabled
-#       (required for step 7; the release itself still succeeds without it).
+#       (required for steps 8 and 9; the release itself still succeeds without it).
 #   - GHCR push uses the built-in GITHUB_TOKEN (packages: write below); no extra
 #     secrets are needed for images under the repo owner's namespace.
 
@@ -254,7 +254,7 @@ jobs:
     needs: release
     permissions:
       contents: write
-      actions: write
+      pull-requests: write
     uses: ./.github/workflows/cut-docs-version.yml
     with:
       version: ${{ inputs.release_version }}
