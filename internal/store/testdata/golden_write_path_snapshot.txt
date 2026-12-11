@@ -27,7 +27,7 @@ pat-update|Patient|given|Newname|newname
 pat-update|Patient|name|map[family:Updated given:[Newname]]|map[family:updated given:[newname]]
 pat-update|Patient|phonetic|map[family:Updated given:[Newname]]|map[family:updated given:[newname]]
 
-=== sp_token (15 rows) ===
+=== sp_token (17 rows) ===
 obs-new|Observation|category|http://terminology.hl7.org/CodeSystem/observation-category|vital-signs||<TS>
 obs-new|Observation|code|http://loinc.org|8867-4|Heart rate|<TS>
 obs-new|Observation|combo-code|http://loinc.org|8867-4|Heart rate|<TS>
@@ -35,10 +35,12 @@ obs-new|Observation|component-code|http://loinc.org|8480-6||<TS>
 obs-new|Observation|status||final||<TS>
 org-existing|Organization|identifier|http://example.org/orgs|ORG-1||<TS>
 org-new|Organization|identifier|http://example.org/orgs|ORG-2||<TS>
+pat-new|Patient|deceased||false||<TS>
 pat-new|Patient|gender||other||<TS>
 pat-new|Patient|identifier|http://example.org/mrn|MRN-Newman||<TS>
 pat-new|Patient|phone|phone|555-0100||<TS>
 pat-new|Patient|telecom|phone|555-0100||<TS>
+pat-update|Patient|deceased||false||<TS>
 pat-update|Patient|gender||other||<TS>
 pat-update|Patient|identifier|http://example.org/mrn|MRN-Updated||<TS>
 pat-update|Patient|phone|phone|555-0100||<TS>
