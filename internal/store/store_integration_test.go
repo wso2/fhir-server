@@ -25,6 +25,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2132,6 +2134,72 @@ func TestFetchReferences_Reverse(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected obsID %q in reverse refs, got: %v", obsID, refs)
+	}
+}
+
+func TestSearch_IncludeAndRevIncludeAcrossEntries(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	var orgIDs, patIDs []string
+	for i := 0; i < 2; i++ {
+		org, err := s.Create(ctx, "Organization", map[string]any{"resourceType": "Organization", "name": fmt.Sprint("Org ", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		orgIDs = append(orgIDs, org["id"].(string))
+	}
+	for _, orgID := range []string{orgIDs[0], orgIDs[0], orgIDs[1]} {
+		pat, err := s.Create(ctx, "Patient", map[string]any{
+			"resourceType":         "Patient",
+			"managingOrganization": map[string]any{"reference": "Organization/" + orgID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		patIDs = append(patIDs, pat["id"].(string))
+	}
+
+	res, err := s.Search(ctx, store.SearchParams{
+		ResourceType: "Patient",
+		Params:       map[string][]string{"_id": {strings.Join(patIDs, ",")}, "_include": {"Patient:organization"}},
+		Total:        "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, e := range res.Entries {
+		ref := e["managingOrganization"].(map[string]any)["reference"].(string)
+		if id := strings.TrimPrefix(ref, "Organization/"); !slices.Contains(want, id) {
+			want = append(want, id)
+		}
+	}
+	var got []string
+	for _, inc := range res.Included {
+		got = append(got, inc["id"].(string))
+	}
+	if len(res.Entries) != 3 || !slices.Equal(got, want) {
+		t.Fatalf("_include: %d entries, included %v, want %v", len(res.Entries), got, want)
+	}
+
+	res, err = s.Search(ctx, store.SearchParams{
+		ResourceType: "Organization",
+		Params:       map[string][]string{"_id": {strings.Join(orgIDs, ",")}, "_revinclude": {"Patient:organization"}},
+		Total:        "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = got[:0]
+	for _, inc := range res.Included {
+		got = append(got, inc["id"].(string))
+	}
+	slices.Sort(got)
+	want = slices.Clone(patIDs)
+	slices.Sort(want)
+	if len(res.Entries) != 2 || !slices.Equal(got, want) {
+		t.Fatalf("_revinclude: %d entries, included %v, want %v", len(res.Entries), got, want)
 	}
 }
 

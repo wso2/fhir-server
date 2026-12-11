@@ -422,18 +422,28 @@ func (s *Store) Read(ctx context.Context, resourceType, resourceID string) (map[
 	var lastUpdated time.Time
 	var isDeleted bool
 
-	c, err := s.tenantConn(ctx)
+	c, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Release()
 
-	err = c.QueryRow(ctx, `
+	// Tenant setup and the lookup go out in one round trip; if set_config fails the select is skipped.
+	b := &pgx.Batch{}
+	b.Queue(setTenantSessionSQL, tenant.From(ctx))
+	b.Queue(`
 		SELECT resource_json, version_id, last_updated, is_deleted
 		FROM resources
 		WHERE fhir_id = $1 AND resource_type = $2 AND tenant_id = current_setting('app.current_tenant', true)`,
 		resourceID, resourceType,
-	).Scan(&raw, &versionID, &lastUpdated, &isDeleted)
+	)
+	br := c.SendBatch(ctx, b)
+	if _, err = br.Exec(); err == nil {
+		err = br.QueryRow().Scan(&raw, &versionID, &lastUpdated, &isDeleted)
+	}
+	if cerr := br.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		if isNoRows(err) {
 			return nil, NotFoundError{resourceType, resourceID}
