@@ -274,7 +274,12 @@ func jsonPatchGet(doc map[string]any, ptr string) (any, error) {
 	for _, key := range parts {
 		switch v := cur.(type) {
 		case map[string]any:
-			cur = v[key]
+			// A missing key is an error; a present JSON null is a value (RFC 6902).
+			next, ok := v[key]
+			if !ok {
+				return nil, fmt.Errorf("key %q not found", key)
+			}
+			cur = next
 		case []any:
 			idx, e := parseIndex(key, len(v))
 			if e != nil {
