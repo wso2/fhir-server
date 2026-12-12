@@ -222,8 +222,9 @@ semantics (`internal/db/schema.sql`):
 - **`sp_date`** — partial-precision dates (`2000`, `2000-04`) are **expanded into a
   `[value_low, value_high]` range at write time**, so all eight FHIR date comparators
   (`eq/ne/lt/gt/le/ge/sa/eb`) work without special-casing precision at query time.
-- **`sp_number`** — stores a precision range so FHIR's "approximately equal" `eq`
-  semantics hold (searching `100` matches `100.4` but not `100.5`).
+- **`sp_number`** — stores the number and an indexed range around it. Equality
+  matches the stored number in the half-open range implied by the query's written
+  precision. For example, `100` matches values in `[99.5, 100.5)`.
 - **`sp_quantity`** — stores the raw value *and* a UCUM-canonicalized value/units, so
   cross-unit comparisons work (`1g` matches `1000mg`).
 - **`sp_uri`** — exact match plus `:below` prefix/hierarchy match via `text_pattern_ops`.
@@ -698,6 +699,28 @@ evolves (currently up to v6: the write-amplification index diet at v5, RLS at v6
   an explicit DROP+recreate migration on already-provisioned databases — fresh installs
   get the lean form directly.
 
+The numeric equality covering indexes are included in fresh installs. For an
+existing database, first run
+`psql "$DATABASE_URL" -X -f scripts/upgrade-numeric-search-indexes.sql` as the table
+owner, with the application's schema first on the search path. Run the script
+before reapplying `schema.sql` or starting a server with
+`FHIR_CREATE_TABLES=true` (or `database.createTables: true`). The subsequent
+schema application skips the `idx_sp_num_value` index already created by the
+script. Applying the schema first would build that index without
+`CONCURRENTLY`, blocking writes to `sp_number` during the build.
+
+The script builds replacements concurrently, swaps the names in a short
+transaction, then drops the old indexes concurrently. It can be re-run if
+interrupted. Allow disk space for both sets of indexes during the build.
+
+The B-tree range, recency and per-resource indexes used for `eq`/`ne` carry the
+stored value. Selective number queries can also seek on that value directly.
+For quantity and composite searches the GiST indexes include both inputs of
+the `numrange` expression, the exact value, the optional filters and the
+candidate ID and sort key. This lets PostgreSQL choose an index-only scan for
+narrow overlaps. The extra columns increase index size and write cost. Heap
+fetches still depend on the chosen plan and the visibility map.
+
 ---
 
 ## 17. Deliberate non-goals & known limitations
@@ -714,6 +737,7 @@ Consolidated here so they're easy to find. Each is a conscious choice, not an ov
 | Reindex | Explicit tenant-scoped background jobs; no automatic trigger on definition changes | Operators control when to rebuild existing indexes and monitor completion |
 | Bulk export | Leased tasks per resource type; state at `transactionTime` via history, not a held snapshot | Exports run for minutes to hours; a long transaction would block vacuum and other exports |
 | Search params | Composite & special (e.g. `Location.near` without support) fail closed | Don't silently widen result sets |
+| Numeric search | Number, quantity and composite searches compare against values stored as `DECIMAL(20,6)` | Indexing rounds values to six fractional digits. Exact query bounds cannot recover digits lost on write. |
 | Unknown param | Heuristic typing, not rejection | Graceful degradation for not-yet-loaded custom params |
 | FHIRPath | Scoped subset (no arithmetic/string ops) | Engine exists for search extraction, not general evaluation |
 | Serialization | XML/Turtle best-effort; JSON first-class | JSON is the dominant FHIR wire format |

@@ -30,6 +30,10 @@ This chart **never** provisions PostgreSQL and **never** creates the schema —
 both are out-of-band, one-time steps, run against an admin/DDL-capable role,
 *before* `helm install`:
 
+When upgrading an existing database, follow the
+[numeric index upgrade steps](../DESIGN.md#16-schema-versioning--migrations)
+before reapplying the schema.
+
 ```bash
 # 1. Create the database and a least-privilege runtime role (see the main
 #    README's "Multi-Tenancy" section for the full statement set). The role
@@ -37,7 +41,7 @@ both are out-of-band, one-time steps, run against an admin/DDL-capable role,
 #    have BYPASSRLS -- either silently disables tenant isolation.
 psql "$ADMIN_DATABASE_URL" -c "CREATE ROLE fhir_app LOGIN PASSWORD '...';"
 
-# 2. Apply the schema (idempotent, safe to re-run on upgrade).
+# 2. Apply the schema.
 psql "$ADMIN_DATABASE_URL" -f internal/db/schema.sql
 
 # 3. Create a Secret the chart will reference (recommended path -- see below).
