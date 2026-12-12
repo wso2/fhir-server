@@ -340,3 +340,32 @@ func TestFHIRPatch_DeleteNestedArrayElement(t *testing.T) {
 		t.Errorf("name[0].given: got %v, want [Beth]", given)
 	}
 }
+
+func TestJSONPatch_MissingPath(t *testing.T) {
+	// RFC 6902: test, copy and move must fail when the path does not exist,
+	// instead of reading the missing member as null (#91).
+	if _, err := jsonPatchGet(doc(), "/missing"); err == nil {
+		t.Error("get /missing: expected error")
+	}
+	ops := []map[string]any{
+		{"op": "test", "path": "/missing", "value": nil},
+		{"op": "copy", "from": "/missing", "path": "/b"},
+		{"op": "move", "from": "/missing", "path": "/b"},
+	}
+	for _, op := range ops {
+		if out, err := ApplyJSONPatch(doc(), []map[string]any{op}); err == nil {
+			t.Errorf("%s from /missing: expected error, got %#v", op["op"], out)
+		}
+	}
+}
+
+func TestJSONPatch_Test_PresentNull(t *testing.T) {
+	d := doc()
+	d["deceasedBoolean"] = nil
+	_, err := ApplyJSONPatch(d, []map[string]any{
+		{"op": "test", "path": "/deceasedBoolean", "value": nil},
+	})
+	if err != nil {
+		t.Errorf("test on a present null should pass: %v", err)
+	}
+}
