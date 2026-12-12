@@ -1,8 +1,10 @@
 name: Cut docs version
 
-# Snapshots website/docs at the given ref as a Docusaurus version and commits
-# it directly to main. Called by the release workflow with the release tag, or
-# dispatched manually to backfill an existing release.
+# Snapshots website/docs at the given ref as a Docusaurus version and opens a
+# PR against main with it (main only accepts changes through pull requests).
+# Merging the PR publishes the docs through docs-publish.yml. Called by the
+# release workflow with the release tag, or dispatched manually to backfill an
+# existing release.
 on:
   workflow_dispatch:
     inputs:
@@ -25,7 +27,7 @@ on:
 
 permissions:
   contents: write
-  actions: write
+  pull-requests: write
 
 concurrency:
   group: cut-docs-version
@@ -77,10 +79,21 @@ jobs:
             exit 0
           fi
 
+          branch="docs/freeze-v${VERSION}"
+          git checkout -B "$branch"
           git commit -m "docs: freeze version ${VERSION}"
-          git pull --rebase origin main
-          git push origin HEAD:main
+          git push --force-with-lease origin "$branch"
 
-          # Pushes made with GITHUB_TOKEN do not trigger `push` workflows, so
-          # dispatch the Pages deployment explicitly for the new snapshot.
-          gh workflow run docs-publish.yml --ref main
+          if gh pr view "$branch" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
+            echo "PR for ${branch} is already open; branch updated."
+            exit 0
+          fi
+
+          # PR creation needs "Allow GitHub Actions to create and approve pull
+          # requests". If it's disabled, surface the manual step instead.
+          if ! gh pr create \
+                --base main --head "$branch" \
+                --title "docs: freeze version ${VERSION}" \
+                --body "Adds the documentation snapshot for v${VERSION} (from \`${REF}\`). Merging publishes the docs."; then
+            echo "::warning::Could not open the docs PR automatically. Branch '${branch}' is pushed; open the PR manually or enable Actions PR creation in repo settings."
+          fi

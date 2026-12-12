@@ -98,6 +98,9 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	if sp.Page <= 0 {
 		sp.Page = 1
 	}
+	if sp.Page > math.MaxInt/sp.PageSize {
+		return SearchResult{}, &InvalidParamError{Msg: fmt.Sprintf("_page %d is too large", sp.Page)}
+	}
 	offset := (sp.Page - 1) * sp.PageSize
 
 	// _list=<id>: resolve the named List resource and inject its entry IDs as
@@ -138,7 +141,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	}
 
 	// Acquire a tenant-scoped connection for the search query. _include /
-	// _revinclude below resolve on their own connections (FetchReferences),
+	// _revinclude below resolve on their own connection (resolveIncludes),
 	// so this one is released as soon as the primary result set is fetched.
 	c, err := s.tenantConn(ctx)
 	if err != nil {
@@ -253,28 +256,50 @@ func (s *Store) resolveListIDs(ctx context.Context, listIDs []string) ([]string,
 	return out, nil
 }
 
-// resolveIncludes fetches include/revinclude resources for a set of matched entries.
+// resolveIncludes fetches include/revinclude resources for all matched entries in one query.
 func (s *Store) resolveIncludes(ctx context.Context, entries []map[string]any, resourceType string, reverse bool) ([]map[string]any, error) {
-	seen := make(map[string]bool)
-	var results []map[string]any
-
+	ids := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		id, _ := entry["id"].(string)
-		if id == "" {
-			continue
+		if id, _ := entry["id"].(string); id != "" {
+			ids = append(ids, id)
 		}
-		refs, err := s.FetchReferences(ctx, resourceType, id, reverse)
-		if err != nil {
-			continue
-		}
-		for _, ref := range refs {
-			refID, _ := ref["id"].(string)
-			key := ref["resourceType"].(string) + "/" + refID
-			if !seen[key] {
-				seen[key] = true
-				results = append(results, ref)
-			}
-		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	// from* are the sp_reference columns on the matched side, to* on the included side.
+	fromID, fromType, toID, toType := "resource_id", "resource_type", "target_id", "target_type"
+	if reverse {
+		fromID, fromType, toID, toType = toID, toType, fromID, fromType
+	}
+	q := fmt.Sprintf(`SELECT r.resource_json, r.version_id, r.last_updated
+		FROM (
+			SELECT sr.%[3]s AS ref_id, sr.%[4]s AS ref_type, MIN(u.pos) AS pos
+			FROM unnest($1::text[]) WITH ORDINALITY AS u(id, pos)
+			JOIN sp_reference sr ON sr.%[1]s = u.id
+			WHERE sr.tenant_id = current_setting('app.current_tenant', true)
+			  AND sr.%[2]s = $2
+			GROUP BY sr.%[3]s, sr.%[4]s
+		) t
+		JOIN resources r ON r.fhir_id = t.ref_id AND r.resource_type = t.ref_type
+		WHERE r.is_deleted = FALSE AND r.tenant_id = current_setting('app.current_tenant', true)
+		ORDER BY t.pos`, fromID, fromType, toID, toType)
+
+	// As before, a failed lookup drops the includes rather than failing the search.
+	c, err := s.tenantConn(ctx)
+	if err != nil {
+		return nil, nil
+	}
+	defer c.Release()
+	rows, err := c.Query(ctx, q, ids, resourceType)
+	if err != nil {
+		return nil, nil
+	}
+	defer rows.Close()
+	results, err := scanResourceRows(rows)
+	if err != nil {
+		return nil, nil
 	}
 	return results, nil
 }
@@ -502,7 +527,9 @@ func (b *queryBuilder) applyParam(rawKey, value string) {
 			b.and("(" + strings.Join(ors, " OR ") + ")")
 		}
 	case "_lastUpdated":
-		b.applyLastUpdated(value)
+		if value != "" {
+			b.applyLastUpdated(value)
+		}
 	case "_text", "_content":
 		p := b.next(value)
 		b.and(fmt.Sprintf("r.search_text @@ plainto_tsquery('english', %s)", p))
@@ -552,7 +579,7 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 	// FHIR R4 search: empty parameters are ignored, not an error.
 	if value == "" {
 		switch b.resolvedParamType(param) {
-		case "number", "quantity":
+		case "number", "quantity", "date":
 			return
 		}
 	}
@@ -2011,6 +2038,15 @@ func (b *queryBuilder) orderTerms() []orderTerm {
 		table, col := "", ""
 		if b.reg != nil {
 			if def, ok := b.reg.Lookup(b.rt, k.param); ok {
+				// A HumanName `name` is indexed as one row per text part, so MIN/MAX
+				// over it would sort by whichever part is smallest (a prefix, a given
+				// name). Sort people by family name instead.
+				if def.FHIRPath == b.rt+".name" {
+					if fam, ok := b.reg.Lookup(b.rt, "family"); ok {
+						def = fam
+						k.param = "family"
+					}
+				}
 				table = tableForType(def.ParamType)
 				col = sortColumnForTable(table)
 			}
