@@ -1833,6 +1833,8 @@ func TestSearch_NumericEqualityPrecision(t *testing.T) {
 		{"Observation", "value-quantity", "5.40|" + ucum + "|mg", nil},
 		{"Observation", "value-quantity", "ne5.4|" + ucum + "|mg", []string{"upper"}},
 		{"Observation", "code-value-quantity", "1234-5$5.4|" + ucum + "|mg", []string{"inside", "lower"}},
+		{"Observation", "code-value-quantity", "1234-5$5.40|" + ucum + "|mg", nil},
+		{"Observation", "code-value-quantity", "1234-5$ne5.4|" + ucum + "|mg", []string{"upper"}},
 	} {
 		t.Run(tc.param+"="+tc.value, func(t *testing.T) {
 			result, err := s.Search(ctx, store.SearchParams{

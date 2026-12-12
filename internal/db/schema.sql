@@ -389,9 +389,8 @@ CREATE INDEX IF NOT EXISTS idx_sp_date_range_gist ON sp_date
 
 -- ─── sp_number ───────────────────────────────────────────────────────────────
 -- FHIR number search parameters.
--- value_low / value_high encode the implicit precision range around value so
--- FHIR's "approximately equal" (eq) semantics work: searching 100 matches 100.4
--- but not 100.5.
+-- The stored band filters candidates. The exact value must lie in the query's
+-- half-open precision interval for eq: 100 matches 100.4 but not 100.5.
 -- last_updated is a denormalised copy of resources.last_updated, set at index
 -- time, so idx_sp_num_recent can sort candidates without a per-match lookup.
 
@@ -418,7 +417,7 @@ CREATE INDEX IF NOT EXISTS idx_sp_num_value  ON sp_number (tenant_id, resource_t
 -- value_high family (ge / gt / eb) — the sp_number mirror of idx_sp_qty_high, so
 -- half-bounded high-side number searches seek instead of scanning the partition
 -- (plan-selection standard §4.3). value_low family already rides idx_sp_num_range.
-CREATE INDEX IF NOT EXISTS idx_sp_num_high   ON sp_number (tenant_id, resource_type, param_name, value_high) INCLUDE (value_low, resource_id, last_updated);
+CREATE INDEX IF NOT EXISTS idx_sp_num_high   ON sp_number (tenant_id, resource_type, param_name, value_high) INCLUDE (value_low, resource_id, last_updated, value);
 
 -- ─── sp_quantity ─────────────────────────────────────────────────────────────
 -- FHIR quantity search parameters.
@@ -445,9 +444,8 @@ CREATE TABLE IF NOT EXISTS sp_quantity (
 );
 
 -- Raw value range search (same system+code, no unit conversion needed).
--- INCLUDE (resource_id, last_updated) makes the range scan covering so the
--- id-first candidate resolve is index-only.
-CREATE INDEX IF NOT EXISTS idx_sp_qty_raw       ON sp_quantity (tenant_id, resource_type, param_name, value_low, value_high, system, code) INCLUDE (resource_id, last_updated);
+-- Cover the id-first candidate resolve and the exact eq/ne check.
+CREATE INDEX IF NOT EXISTS idx_sp_qty_raw       ON sp_quantity (tenant_id, resource_type, param_name, value_low, value_high, system, code) INCLUDE (resource_id, last_updated, value);
 -- Cover value_low/value_high, the exact eq/ne value, and optional system/code.
 CREATE INDEX IF NOT EXISTS idx_sp_qty_source    ON sp_quantity (tenant_id, resource_id, resource_type, param_name, value_low, value_high, system, code) INCLUDE (value);
 -- Canonical search (cross-unit comparison via UCUM normalisation).
@@ -471,16 +469,19 @@ CREATE INDEX IF NOT EXISTS idx_sp_qty_high       ON sp_quantity (tenant_id, reso
 -- explicit windows such as value-quantity=ge10&value-quantity=le140), reachable
 -- only through the numrange && operator. Those probe ranges are narrow, so the
 -- time-ordered-insert clustering weakness does not bite. buildQuantityExists emits
--- the predicate as numrange(s.value_low, s.value_high, '[]') && numrange(searchLow,
--- searchHigh, '[]'); the index expression below must stay byte-for-byte identical
+-- the predicate as numrange(s.value_low, s.value_high, '[]') && a search range
+-- (half-open for equality). The index expression below must stay identical
 -- to that stored numrange, or the planner will not match it. The half-bounded
 -- prefixes (ge/gt/eb, le/lt/sa) no longer come here — a half-open probe overlaps
 -- nearly every leaf — they ride idx_sp_qty_high / idx_sp_qty_raw scalar instead.
 -- The leading (tenant_id, resource_type, param_name) equality columns are varchar,
 -- which have no default gist opclass, so the multicolumn GiST needs btree_gist.
+-- Include both inputs of the numrange expression so the planner can satisfy
+-- the entire predicate, unit filters and candidate projection from the index.
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 CREATE INDEX IF NOT EXISTS idx_sp_qty_range_gist ON sp_quantity
-    USING gist (tenant_id, resource_type, param_name, numrange(value_low, value_high, '[]'));
+    USING gist (tenant_id, resource_type, param_name, numrange(value_low, value_high, '[]'))
+    INCLUDE (value_low, value_high, value, resource_id, last_updated, system, code);
 
 -- ─── sp_composite_token_quantity ─────────────────────────────────────────────
 -- Materialized token+quantity composite search parameter pairs
@@ -515,7 +516,7 @@ CREATE TABLE IF NOT EXISTS sp_composite_token_quantity (
 -- and the sort key index-only.
 CREATE INDEX IF NOT EXISTS idx_sp_comp_tokqty_code_value ON sp_composite_token_quantity
     (tenant_id, resource_type, param_name, code, value_low, value_high)
-    INCLUDE (resource_id, system, qty_system, qty_code, last_updated);
+    INCLUDE (resource_id, system, qty_system, qty_code, last_updated, value);
 
 -- Dense-intersection drive: recency walk scoped to the code; early-exit for
 -- combinations where most rows match the value predicate.
@@ -541,7 +542,8 @@ CREATE INDEX IF NOT EXISTS idx_sp_comp_tokqty_code_high ON sp_composite_token_qu
 -- created above for idx_sp_qty_range_gist.
 CREATE INDEX IF NOT EXISTS idx_sp_comp_tokqty_range_gist ON sp_composite_token_quantity
     USING gist (tenant_id, resource_type, param_name, code,
-                numrange(value_low, value_high, '[]'));
+                numrange(value_low, value_high, '[]'))
+    INCLUDE (value_low, value_high, value, resource_id, last_updated, system, qty_system, qty_code);
 
 -- Per-resource source probe + reindex DELETE / FK cascade support. Cover the
 -- exact value and optional token system and quantity unit predicates.

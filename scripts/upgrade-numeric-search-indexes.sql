@@ -17,8 +17,17 @@ INSERT INTO numeric_search_indexes (name, definition, required_columns) VALUES
     ('idx_sp_num_source', 'ON sp_number (tenant_id, resource_id, resource_type, param_name, value_low, value_high) INCLUDE (value)', ARRAY['value']),
     ('idx_sp_num_recent', 'ON sp_number (tenant_id, resource_type, param_name, last_updated DESC) INCLUDE (value_low, value_high, resource_id, value)', ARRAY['value']),
     ('idx_sp_num_value', 'ON sp_number (tenant_id, resource_type, param_name, value) INCLUDE (resource_id, last_updated, value_low, value_high)', ARRAY['value']),
+    ('idx_sp_num_high', 'ON sp_number (tenant_id, resource_type, param_name, value_high) INCLUDE (value_low, resource_id, last_updated, value)', ARRAY['value']),
+    ('idx_sp_qty_raw', 'ON sp_quantity (tenant_id, resource_type, param_name, value_low, value_high, system, code) INCLUDE (resource_id, last_updated, value)', ARRAY['value']),
     ('idx_sp_qty_source', 'ON sp_quantity (tenant_id, resource_id, resource_type, param_name, value_low, value_high, system, code) INCLUDE (value)', ARRAY['value']),
     ('idx_sp_qty_recent', 'ON sp_quantity (tenant_id, resource_type, param_name, last_updated DESC) INCLUDE (value_low, value_high, resource_id, system, code, value)', ARRAY['value']),
+    ('idx_sp_qty_range_gist', $$ON sp_quantity USING gist (tenant_id, resource_type, param_name, numrange(value_low, value_high, '[]'))
+        INCLUDE (value_low, value_high, value, resource_id, last_updated, system, code)$$,
+        ARRAY['value_low', 'value_high', 'value', 'resource_id', 'last_updated', 'system', 'code']),
+    ('idx_sp_comp_tokqty_code_value', 'ON sp_composite_token_quantity (tenant_id, resource_type, param_name, code, value_low, value_high) INCLUDE (resource_id, system, qty_system, qty_code, last_updated, value)', ARRAY['value']),
+    ('idx_sp_comp_tokqty_range_gist', $$ON sp_composite_token_quantity USING gist (tenant_id, resource_type, param_name, code, numrange(value_low, value_high, '[]'))
+        INCLUDE (value_low, value_high, value, resource_id, last_updated, system, qty_system, qty_code)$$,
+        ARRAY['value_low', 'value_high', 'value', 'resource_id', 'last_updated', 'system', 'qty_system', 'qty_code']),
     ('idx_sp_comp_tokqty_recent', 'ON sp_composite_token_quantity (tenant_id, resource_type, param_name, code, last_updated DESC) INCLUDE (value_low, value_high, resource_id, system, qty_system, qty_code, value)', ARRAY['value']),
     ('idx_sp_comp_tokqty_source', 'ON sp_composite_token_quantity (tenant_id, resource_id, resource_type, param_name, code, value_low, value_high) INCLUDE (value, system, qty_system, qty_code)', ARRAY['value', 'system', 'qty_system', 'qty_code']);
 

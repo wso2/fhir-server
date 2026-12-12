@@ -713,10 +713,13 @@ The script builds replacements concurrently, swaps the names in a short
 transaction, then drops the old indexes concurrently. It can be re-run if
 interrupted. Allow disk space for both sets of indexes during the build.
 
-The B-tree recency and per-resource indexes carry the stored value for
-`eq`/`ne`. Selective number queries can also seek on that value directly.
-Quantity and composite queries can still use the GiST range indexes for narrow
-overlap scans, where PostgreSQL may choose to fetch the matching heap rows.
+The B-tree range, recency and per-resource indexes used for `eq`/`ne` carry the
+stored value. Selective number queries can also seek on that value directly.
+For quantity and composite searches the GiST indexes include both inputs of
+the `numrange` expression, the exact value, the optional filters and the
+candidate ID and sort key. This lets PostgreSQL choose an index-only scan for
+narrow overlaps. The extra columns increase index size and write cost. Heap
+fetches still depend on the chosen plan and the visibility map.
 
 ---
 
@@ -734,6 +737,7 @@ Consolidated here so they're easy to find. Each is a conscious choice, not an ov
 | Reindex | Explicit tenant-scoped background jobs; no automatic trigger on definition changes | Operators control when to rebuild existing indexes and monitor completion |
 | Bulk export | Leased tasks per resource type; state at `transactionTime` via history, not a held snapshot | Exports run for minutes to hours; a long transaction would block vacuum and other exports |
 | Search params | Composite & special (e.g. `Location.near` without support) fail closed | Don't silently widen result sets |
+| Numeric search | Number, quantity and composite searches compare against values stored as `DECIMAL(20,6)` | Indexing rounds values to six fractional digits. Exact query bounds cannot recover digits lost on write. |
 | Unknown param | Heuristic typing, not rejection | Graceful degradation for not-yet-loaded custom params |
 | FHIRPath | Scoped subset (no arithmetic/string ops) | Engine exists for search extraction, not general evaluation |
 | Serialization | XML/Turtle best-effort; JSON first-class | JSON is the dominant FHIR wire format |
