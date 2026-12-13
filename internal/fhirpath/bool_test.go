@@ -96,3 +96,28 @@ func TestEvaluateBool_Matches(t *testing.T) {
 		t.Error("id matching pattern should be true")
 	}
 }
+
+func TestEvaluateBool_DoubleQuotedArguments(t *testing.T) {
+	r := map[string]any{"resourceType": "Patient", "id": "A12"}
+	cases := []struct {
+		expr string
+		want bool
+	}{
+		{`id.matches("[A-Z][0-9]+")`, true},
+		{`id.startsWith("A")`, true},
+		{`id.matches('[A-Z][0-9]+')`, true},
+		{`id.startsWith('A')`, true},
+		{`id.startsWith("B")`, false},
+		{`id.matches("^B")`, false},
+	}
+	for _, c := range cases {
+		got, err := EvaluateBool(c.expr, r)
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", c.expr, err)
+			continue
+		}
+		if got != c.want {
+			t.Errorf("%s = %v, want %v", c.expr, got, c.want)
+		}
+	}
+}

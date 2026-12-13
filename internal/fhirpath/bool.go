@@ -259,8 +259,7 @@ func evalPathExpr(expr string, res map[string]any) (bool, error) {
 	// .matches(pattern)
 	if idx := strings.LastIndex(expr, ".matches("); idx >= 0 {
 		path := expr[:idx]
-		patStr := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(expr[idx+9:]), "'"), "')")
-		patStr = strings.TrimSuffix(strings.TrimSuffix(patStr, "'"), ")")
+		patStr := callArgument(expr[idx+9:])
 		vals, err := Evaluate(path, res)
 		if err != nil || len(vals) == 0 {
 			return false, nil
@@ -276,8 +275,7 @@ func evalPathExpr(expr string, res map[string]any) (bool, error) {
 	// .startsWith(str)
 	if idx := strings.LastIndex(expr, ".startsWith("); idx >= 0 {
 		path := expr[:idx]
-		arg := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(expr[idx+12:]), "'"), "')")
-		arg = strings.TrimSuffix(strings.TrimSuffix(arg, "'"), ")")
+		arg := callArgument(expr[idx+12:])
 		vals, err := Evaluate(path, res)
 		if err != nil || len(vals) == 0 {
 			return false, nil
@@ -291,6 +289,19 @@ func evalPathExpr(expr string, res map[string]any) (bool, error) {
 		return false, nil
 	}
 	return len(vals) > 0 && !isNilOrEmpty(vals[0]), nil
+}
+
+// callArgument returns the literal argument of a function call such as
+// .matches("...") or .startsWith('...'), with the closing parenthesis and one
+// layer of single or double quotes removed. Both quote styles are accepted, as
+// evalLeafStr already does for comparison literals.
+func callArgument(rest string) string {
+	arg := strings.TrimSuffix(strings.TrimSpace(rest), ")")
+	arg = strings.TrimSpace(arg)
+	if len(arg) >= 2 && (arg[0] == '\'' || arg[0] == '"') && arg[len(arg)-1] == arg[0] {
+		return arg[1 : len(arg)-1]
+	}
+	return arg
 }
 
 func isNilOrEmpty(v any) bool {
