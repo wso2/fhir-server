@@ -149,14 +149,45 @@ func negotiatedFormat(r *http.Request) string {
 			return "json"
 		}
 	}
-	accept := strings.ToLower(r.Header.Get("Accept"))
-	switch {
-	case strings.Contains(accept, "application/fhir+xml") || strings.Contains(accept, "application/xml"):
-		return "xml"
-	case strings.Contains(accept, "turtle") || strings.Contains(accept, "application/fhir+ttl"):
-		return "turtle"
+	// Highest q per format; on a tie XML beats Turtle beats JSON, as before q-values were read.
+	q := map[string]float64{}
+	for _, part := range strings.Split(strings.ToLower(r.Header.Get("Accept")), ",") {
+		mt, params, _ := strings.Cut(part, ";")
+		mt = strings.TrimSpace(mt)
+		var f string
+		switch {
+		case strings.Contains(mt, "application/fhir+xml") || strings.Contains(mt, "application/xml"):
+			f = "xml"
+		case strings.Contains(mt, "turtle") || strings.Contains(mt, "application/fhir+ttl"):
+			f = "turtle"
+		case strings.Contains(mt, "json") || mt == "*/*" || mt == "application/*":
+			f = "json"
+		default:
+			continue
+		}
+		if w := acceptWeight(params); w > q[f] {
+			q[f] = w
+		}
 	}
-	return "json"
+	best, bestQ := "json", 0.0
+	for _, f := range []string{"xml", "turtle", "json"} {
+		if q[f] > bestQ {
+			best, bestQ = f, q[f]
+		}
+	}
+	return best
+}
+
+// acceptWeight returns the q parameter of one Accept entry, 1 when it is absent or malformed.
+func acceptWeight(params string) float64 {
+	for _, p := range strings.Split(params, ";") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(p), "q="); ok {
+			if w, err := strconv.ParseFloat(v, 64); err == nil {
+				return w
+			}
+		}
+	}
+	return 1
 }
 
 // writeFHIR writes a FHIR resource as JSON, XML, or Turtle depending on the

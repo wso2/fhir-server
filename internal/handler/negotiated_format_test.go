@@ -36,3 +36,23 @@ func TestNegotiatedFormatAcceptCaseInsensitive(t *testing.T) {
 		}
 	}
 }
+
+func TestNegotiatedFormatAcceptQValues(t *testing.T) {
+	cases := map[string]string{
+		"application/fhir+json;q=1.0, application/fhir+xml;q=0.5": "json",
+		"application/fhir+xml;q=0, application/fhir+json":         "json",
+		"application/fhir+xml;q=0":                                "json",
+		"text/turtle;q=0.2, */*;q=0.8":                            "json",
+		"application/fhir+json;q=0.4, text/turtle;q=0.9":          "turtle",
+		"application/fhir+json;q=0.5, application/fhir+xml":       "xml",
+		"application/fhir+json, application/fhir+xml":             "xml",
+		"application/xml;q=0.9, */*;q=0.8":                        "xml",
+	}
+	for accept, want := range cases {
+		r := httptest.NewRequest("GET", "/fhir/r4/Patient/1", nil)
+		r.Header.Set("Accept", accept)
+		if got := negotiatedFormat(r); got != want {
+			t.Errorf("Accept=%q -> %q, want %q", accept, got, want)
+		}
+	}
+}
