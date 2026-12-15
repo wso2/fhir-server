@@ -89,6 +89,78 @@ func TestEvaluateBool_Comparison(t *testing.T) {
 	}
 }
 
+// Quoted FHIRPath literals must stay one operand. The right-to-left scan used
+// to treat the opening quote as another closer, so the operator to its left
+// was never split and the whole comparison was evaluated as a path.
+// https://hl7.org/fhirpath/N1/#string
+// https://hl7.org/fhirpath/N1/#equals
+func TestEvaluateBool_QuotedComparison(t *testing.T) {
+	male := map[string]any{"resourceType": "Patient", "gender": "male", "family": "Smith"}
+	searchset := map[string]any{"resourceType": "Bundle", "type": "searchset", "total": float64(2)}
+	history := map[string]any{"resourceType": "Bundle", "type": "history", "total": float64(2)}
+	message := map[string]any{"resourceType": "Bundle", "type": "message", "total": float64(1)}
+	documentNoTime := map[string]any{"resourceType": "Bundle", "type": "document"}
+	document := map[string]any{"resourceType": "Bundle", "type": "document", "timestamp": "2020-01-01T00:00:00Z"}
+	collection := map[string]any{"resourceType": "Bundle", "type": "collection"}
+	changes := map[string]any{
+		"resourceType": "List",
+		"mode":         "changes",
+		"entry":        []any{map[string]any{"deleted": true}},
+	}
+	workingDeleted := map[string]any{
+		"resourceType": "List",
+		"mode":         "working",
+		"entry":        []any{map[string]any{"deleted": true}},
+	}
+	working := map[string]any{"resourceType": "List", "mode": "working"}
+	instance := map[string]any{"resourceType": "CapabilityStatement", "kind": "instance"}
+	capability := map[string]any{"resourceType": "CapabilityStatement", "kind": "capability"}
+
+	// R4 Bundle bdl-1, bdl-9; List lst-2; CapabilityStatement cpb-14.
+	bdl1 := "total.empty() or (type = 'searchset') or (type = 'history')"
+	bdl9 := "type = 'document' implies timestamp.exists()"
+	lst2 := "mode = 'changes' or entry.deleted.empty()"
+	cpb14 := "(kind != 'instance') or implementation.exists()"
+
+	cases := []struct {
+		name string
+		expr string
+		res  map[string]any
+		want bool
+	}{
+		{"gender equals male", "gender = 'male'", male, true},
+		{"gender equals female", "gender = 'female'", male, false},
+		{"double quoted literal", `gender = "male"`, male, true},
+		{"no space around equals", "gender='male'", male, true},
+		{"ordering against a literal", "family > 'A'", male, true},
+		{"literal contains or", "family = 'Smith and Jones'", map[string]any{"family": "Smith and Jones"}, true},
+		{"literal contains equals", "note = 'a = b'", map[string]any{"note": "a = b"}, true},
+		{"equals inside matches pattern", "id.matches('a=b')", map[string]any{"id": "a=b"}, true},
+		{"bdl-1 searchset with total", bdl1, searchset, true},
+		{"bdl-1 history with total", bdl1, history, true},
+		{"bdl-1 message with total", bdl1, message, false},
+		{"bdl-9 document without timestamp", bdl9, documentNoTime, false},
+		{"bdl-9 document with timestamp", bdl9, document, true},
+		{"bdl-9 collection implies vacuously", bdl9, collection, true},
+		{"lst-2 changes list may delete", lst2, changes, true},
+		{"lst-2 working list must not delete", lst2, workingDeleted, false},
+		{"lst-2 working list without deletes", lst2, working, true},
+		{"cpb-14 instance requires implementation", cpb14, instance, false},
+		{"cpb-14 capability does not", cpb14, capability, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EvaluateBool(tc.expr, tc.res)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.expr, err)
+			}
+			if got != tc.want {
+				t.Fatalf("%s = %v, want %v", tc.expr, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestEvaluateBool_Matches(t *testing.T) {
 	r := map[string]any{"resourceType": "Patient", "id": "P12345"}
 	ok, _ := EvaluateBool("id.matches('[A-Z][0-9]+')", r)
