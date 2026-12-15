@@ -49,8 +49,21 @@ func Evaluate(expr string, resource map[string]any) ([]any, error) {
 	for _, chain := range chains {
 		// Start each chain with the resource as the single input.
 		current := []any{resource}
-		for _, n := range chain {
-			next, err := evalNode(n, current)
+		for i := 0; i < len(chain); i++ {
+			// field.ofType(Type) is either a choice-type path, where the JSON
+			// key is fieldType, or a native type filter on an existing field
+			// such as entry.resource.ofType(Patient). Handle the pair together
+			// so both work without rewriting the expression text.
+			if n := chain[i]; n.kind == kindPath && i+1 < len(chain) && chain[i+1].kind == kindOfType {
+				next, err := evalFieldOfType(n, chain[i+1], current)
+				if err != nil {
+					return nil, err
+				}
+				current = next
+				i++ // the ofType node is consumed here
+				continue
+			}
+			next, err := evalNode(chain[i], current)
 			if err != nil {
 				return nil, err
 			}
@@ -59,6 +72,60 @@ func Evaluate(expr string, resource map[string]any) ([]any, error) {
 		results = append(results, current...)
 	}
 	return results, nil
+}
+
+// evalFieldOfType evaluates field.ofType(Type). When the field resolves, the
+// type is applied as a filter, which is what entry.resource.ofType(Patient)
+// needs. When it does not resolve, the field is a FHIR choice element whose
+// concrete key is field+Type, such as valueQuantity for value.ofType(Quantity).
+func evalFieldOfType(field, of node, inputs []any) ([]any, error) {
+	var out []any
+	for _, input := range inputs {
+		if m, ok := input.(map[string]any); ok {
+			if v, exists := m[field.field]; exists {
+				// The field is present: ofType acts as a filter on its value.
+				filtered, err := applyNode(of, elementsOf(v))
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, filtered...)
+				continue
+			}
+			if v, exists := m[choiceKey(field.field, of.typeName)]; exists {
+				// Choice element: the concrete key is field+Type.
+				out = append(out, elementsOf(v)...)
+			}
+			continue
+		}
+		vals, err := applyNode(field, input)
+		if err != nil {
+			return nil, err
+		}
+		if len(vals) > 0 {
+			filtered, err := applyNode(of, vals)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, filtered...)
+		}
+	}
+	return out, nil
+}
+
+func elementsOf(v any) []any {
+	if arr, ok := v.([]any); ok {
+		return arr
+	}
+	return []any{v}
+}
+
+// choiceKey returns the concrete JSON key for a choice element, e.g.
+// ("value", "Quantity") -> "valueQuantity".
+func choiceKey(field, typeName string) string {
+	if typeName == "" {
+		return field
+	}
+	return field + strings.ToUpper(typeName[:1]) + typeName[1:]
 }
 
 // ─── AST ─────────────────────────────────────────────────────────────────────

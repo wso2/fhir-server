@@ -96,3 +96,84 @@ func TestEvaluateBool_Matches(t *testing.T) {
 		t.Error("id matching pattern should be true")
 	}
 }
+
+// Choice-type paths such as value.ofType(Quantity) resolve to the concrete
+// key valueQuantity. EvaluatePolymorphic already rewrites them; invariants are
+// evaluated through EvaluateBool, which did not, so the lookup used a literal
+// "value" key and every polymorphic invariant failed closed.
+func TestEvaluateBool_OfTypeOnChoiceType(t *testing.T) {
+	obs := map[string]any{
+		"resourceType":  "Observation",
+		"status":        "final",
+		"valueQuantity": map[string]any{"value": 1.5, "unit": "kg"},
+	}
+
+	ok, err := EvaluateBool("value.ofType(Quantity).exists()", obs)
+	if err != nil {
+		t.Fatalf("ofType(Quantity).exists(): %v", err)
+	}
+	if !ok {
+		t.Fatal("value.ofType(Quantity).exists() should be true for valueQuantity")
+	}
+
+	// Control: the polymorphic entry point already resolves the same path.
+	got, err := EvaluatePolymorphic("value.ofType(Quantity)", obs)
+	if err != nil || len(got) == 0 {
+		t.Fatalf("control EvaluatePolymorphic: got=%v err=%v", got, err)
+	}
+
+	// A choice type that is not present must still be false, not an error.
+	ok, err = EvaluateBool("value.ofType(string).exists()", obs)
+	if err != nil {
+		t.Fatalf("ofType(string).exists(): %v", err)
+	}
+	if ok {
+		t.Fatal("value.ofType(string).exists() should be false when only valueQuantity is present")
+	}
+
+	// Non-polymorphic invariants keep working unchanged.
+	ok, err = EvaluateBool("status.count() = 1", obs)
+	if err != nil || !ok {
+		t.Fatalf("status.count() = 1: ok=%v err=%v", ok, err)
+	}
+	ok, err = EvaluateBool("status.exists()", obs)
+	if err != nil || !ok {
+		t.Fatalf("status.exists(): ok=%v err=%v", ok, err)
+	}
+}
+
+// ofType on a field that exists is a type filter, not a choice lookup:
+// entry.resource.ofType(Patient) must still select resources by resourceType.
+func TestEvaluateBool_OfTypeFiltersResourceType(t *testing.T) {
+	bundle := map[string]any{"resourceType": "Bundle", "id": "b1", "entry": []any{
+		map[string]any{"resource": map[string]any{"resourceType": "Composition", "id": "c1"}},
+		map[string]any{"resource": map[string]any{"resourceType": "Patient", "id": "p1"}},
+	}}
+	ok, err := EvaluateBool("entry.resource.ofType(Patient).exists()", bundle)
+	if err != nil {
+		t.Fatalf("entry.resource.ofType(Patient).exists(): %v", err)
+	}
+	if !ok {
+		t.Fatal("ofType(Patient) should find the Patient entry")
+	}
+	ok, err = EvaluateBool("entry.resource.ofType(Observation).exists()", bundle)
+	if err != nil {
+		t.Fatalf("entry.resource.ofType(Observation).exists(): %v", err)
+	}
+	if ok {
+		t.Fatal("ofType(Observation) should not match a Composition or Patient")
+	}
+}
+
+// A quoted literal that happens to contain ".ofType(" must be evaluated as
+// written; the choice lookup must not rewrite text inside string literals.
+func TestEvaluateBool_OfTypeMarkerInsideLiteral(t *testing.T) {
+	r := map[string]any{"resourceType": "Patient", "id": "a.ofType(b)"}
+	ok, err := EvaluateBool("id.startsWith('a.ofType(')", r)
+	if err != nil {
+		t.Fatalf("startsWith: %v", err)
+	}
+	if !ok {
+		t.Fatal("a literal containing .ofType( must be compared unchanged")
+	}
+}
