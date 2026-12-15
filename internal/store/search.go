@@ -574,14 +574,6 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 		return
 	}
 
-	// FHIR R4 search: empty parameters are ignored, not an error.
-	if value == "" {
-		switch b.resolvedParamType(param) {
-		case "number", "quantity", "date":
-			return
-		}
-	}
-
 	// :not negates the match. :not-in is also negated (handled in buildTypedExists
 	// but needs to be NOT EXISTS at the applyParam level).
 	// suppressDirectDrive around the negated branches: a :not / :not-in predicate
@@ -1122,6 +1114,14 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 // combinedExists builds the EXISTS predicate for a (possibly comma-separated)
 // value, OR-joining the parts. Returns "" when no part produced a condition.
 func (b *queryBuilder) combinedExists(param, modifier, value string) string {
+	// FHIR R4 search: empty parameters are ignored, not an error.
+	if value == "" {
+		switch b.resolvedParamType(param) {
+		case "number", "quantity", "date":
+			return ""
+		}
+	}
+
 	// Multi-value reference searches (comma = logical OR): coalesce the targets
 	// into a single EXISTS with target_id = ANY(...) rather than OR-ing separate
 	// EXISTS subqueries. A lone EXISTS lets Postgres invert the plan and drive

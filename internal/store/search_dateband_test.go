@@ -170,3 +170,20 @@ func TestApplyParam_EmptyDateValueIgnored(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyParam_EmptyChainedDateValueIgnored(t *testing.T) {
+	reg := searchparam.NewRegistry()
+	reg.Upsert(searchparam.Definition{ResourceType: "Patient", ParamName: "birthdate", ParamType: "date"})
+	reg.Upsert(searchparam.Definition{ResourceType: "Observation", ParamName: "date", ParamType: "date"})
+
+	for _, c := range []struct{ rt, key string }{
+		{"Observation", "subject:Patient.birthdate"},
+		{"Patient", "_has:Observation:subject:date"},
+	} {
+		b := &queryBuilder{rt: c.rt, reg: reg}
+		b.applyParam(c.key, "")
+		if b.err != nil || b.where.Len() != 0 {
+			t.Errorf("%s?%s=: b.err = %v, where = %q, want no error and no filter", c.rt, c.key, b.err, b.where.String())
+		}
+	}
+}
