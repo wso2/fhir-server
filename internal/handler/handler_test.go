@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wso2/fhir-server/internal/exportstore"
 	"github.com/wso2/fhir-server/internal/handler"
@@ -787,9 +788,14 @@ func TestSearch_LinksUseStorePageSize(t *testing.T) {
 
 func TestHistory_ReturnsBundle(t *testing.T) {
 	ms := &mockStore{}
-	ms.getHistoryFn = func(_ context.Context, rt, id string) ([]store.HistoryEntry, error) {
-		return []store.HistoryEntry{
-			{VersionID: 1, Operation: "POST", Resource: map[string]any{"resourceType": rt, "id": id}},
+	var got store.HistoryParams
+	ms.getTypeHistoryFn = func(_ context.Context, p store.HistoryParams) (store.HistoryResult, error) {
+		got = p
+		return store.HistoryResult{
+			Total: 1,
+			Entries: []store.HistoryEntry{
+				{VersionID: 1, Operation: "POST", Resource: map[string]any{"resourceType": "Patient", "id": "p1"}},
+			},
 		}, nil
 	}
 
@@ -802,6 +808,109 @@ func TestHistory_ReturnsBundle(t *testing.T) {
 	if body["type"] != "history" {
 		t.Errorf("want type=history, got %v", body["type"])
 	}
+	if got.ResourceType != "Patient" || got.ResourceID != "p1" {
+		t.Errorf("history params = %+v, want Patient/p1", got)
+	}
+	if body["total"] != float64(1) {
+		t.Errorf("total = %v, want 1", body["total"])
+	}
+	entries, _ := body["entry"].([]any)
+	if len(entries) != 1 {
+		t.Errorf("entries = %d, want 1", len(entries))
+	}
+	rels := historyLinks(t, body)
+	if !strings.Contains(rels["self"], "/Patient/p1/_history?") {
+		t.Errorf("self = %q, want instance history URL", rels["self"])
+	}
+}
+
+// TestInstanceHistory_SinceCountPage verifies instance history forwards
+// _since, _count, and _page and pages the Bundle the same way type history does.
+func TestInstanceHistory_SinceCountPage(t *testing.T) {
+	ms := &mockStore{}
+	var got store.HistoryParams
+	ms.getTypeHistoryFn = func(_ context.Context, p store.HistoryParams) (store.HistoryResult, error) {
+		got = p
+		return store.HistoryResult{
+			Total: 5,
+			Entries: []store.HistoryEntry{
+				{VersionID: 4, Operation: "PUT", Resource: map[string]any{"resourceType": "Patient", "id": "p1"}},
+			},
+		}, nil
+	}
+
+	h := newRouter(ms)
+	w := do(t, h, http.MethodGet, "/fhir/r4/Patient/p1/_history?_since=2020-01-02T03:04:05Z&_count=1&_page=2", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if got.ResourceType != "Patient" || got.ResourceID != "p1" {
+		t.Fatalf("params = %+v, want Patient/p1", got)
+	}
+	if got.Page != 2 || got.PageSize != 1 {
+		t.Fatalf("page/size = %d/%d, want 2/1", got.Page, got.PageSize)
+	}
+	wantSince := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if !got.Since.Equal(wantSince) {
+		t.Fatalf("since = %v, want %v", got.Since, wantSince)
+	}
+
+	body := decodeJSON(t, w)
+	if body["type"] != "history" || body["total"] != float64(5) {
+		t.Fatalf("bundle type/total = %v/%v, want history/5", body["type"], body["total"])
+	}
+	entries, _ := body["entry"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want the single page", len(entries))
+	}
+	rels := historyLinks(t, body)
+	for _, rel := range []string{"self", "first", "last", "next", "previous"} {
+		if !strings.Contains(rels[rel], "/fhir/r4/Patient/p1/_history?") {
+			t.Errorf("%s = %q, want instance history URL", rel, rels[rel])
+		}
+		if !strings.Contains(rels[rel], "_since=") || !strings.Contains(rels[rel], "_count=1") {
+			t.Errorf("%s = %q, want _since and _count preserved", rel, rels[rel])
+		}
+	}
+	if !strings.Contains(rels["self"], "_page=2") {
+		t.Errorf("self = %q, want _page=2", rels["self"])
+	}
+	if !strings.Contains(rels["next"], "_page=3") {
+		t.Errorf("next = %q, want _page=3", rels["next"])
+	}
+	if !strings.Contains(rels["previous"], "_page=1") {
+		t.Errorf("previous = %q, want _page=1", rels["previous"])
+	}
+}
+
+func TestInstanceHistory_IgnoresMalformedSince(t *testing.T) {
+	ms := &mockStore{}
+	var got store.HistoryParams
+	ms.getTypeHistoryFn = func(_ context.Context, p store.HistoryParams) (store.HistoryResult, error) {
+		got = p
+		return store.HistoryResult{}, nil
+	}
+
+	w := do(t, newRouter(ms), http.MethodGet, "/fhir/r4/Patient/p1/_history?_since=yesterday", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", w.Code)
+	}
+	if !got.Since.IsZero() || got.ResourceID != "p1" {
+		t.Fatalf("params = %+v, want p1 and a zero since", got)
+	}
+}
+
+func historyLinks(t *testing.T, bundle map[string]any) map[string]string {
+	t.Helper()
+	rels := map[string]string{}
+	links, _ := bundle["link"].([]any)
+	for _, l := range links {
+		lm, _ := l.(map[string]any)
+		rel, _ := lm["relation"].(string)
+		url, _ := lm["url"].(string)
+		rels[rel] = url
+	}
+	return rels
 }
 
 // ─── $everything ──────────────────────────────────────────────────────────────

@@ -838,22 +838,51 @@ func (s *Store) GetHistory(ctx context.Context, resourceType, resourceID string)
 	return scanHistoryRows(rows)
 }
 
-// HistoryParams controls pagination and filtering for type-level history.
+// HistoryParams controls pagination and filtering for history.
+// ResourceType empty is system history. ResourceID set is instance history
+// and is only meaningful together with ResourceType.
 type HistoryParams struct {
 	ResourceType string
+	ResourceID   string
 	Since        time.Time // zero ⇒ no lower bound
 	Page         int       // 1-based; 0 treated as 1
 	PageSize     int       // 0 treated as 20
 }
 
-// HistoryResult is the paged result of a type-level history query.
+// HistoryResult is the paged result of a history query.
 type HistoryResult struct {
 	Total   int
 	Entries []HistoryEntry
 }
 
-// GetTypeHistory returns paged history for a single resource type. When
-// p.ResourceType is empty it returns cross-type (system-level) history.
+// historyQuery builds the count and page queries shared by system, type, and
+// instance history. Page size and offset are the last two placeholders so the
+// count query can reuse args unchanged.
+func historyQuery(p HistoryParams) (countQ, fetchQ string, args []any) {
+	where := []string{histTenant}
+	if p.ResourceType != "" {
+		args = append(args, p.ResourceType)
+		where = append(where, fmt.Sprintf("resource_type = $%d", len(args)))
+	}
+	if p.ResourceID != "" {
+		args = append(args, p.ResourceID)
+		where = append(where, fmt.Sprintf("fhir_id = $%d", len(args)))
+	}
+	if !p.Since.IsZero() {
+		args = append(args, p.Since)
+		where = append(where, fmt.Sprintf("recorded_at > $%d", len(args)))
+	}
+	pred := strings.Join(where, " AND ")
+	countQ = `SELECT COUNT(*) FROM resource_history WHERE ` + pred
+	fetchQ = fmt.Sprintf(`SELECT version_id, operation, resource_json, recorded_at
+		           FROM resource_history WHERE %s
+		           ORDER BY recorded_at DESC, version_id DESC LIMIT $%d OFFSET $%d`,
+		pred, len(args)+1, len(args)+2)
+	return countQ, fetchQ, args
+}
+
+// GetTypeHistory returns paged history. An empty ResourceType is system
+// history; a ResourceID restricts the result to one resource (instance history).
 func (s *Store) GetTypeHistory(ctx context.Context, p HistoryParams) (HistoryResult, error) {
 	if p.PageSize <= 0 {
 		p.PageSize = 20
@@ -863,40 +892,8 @@ func (s *Store) GetTypeHistory(ctx context.Context, p HistoryParams) (HistoryRes
 	}
 	offset := (p.Page - 1) * p.PageSize
 
-	var (
-		total  int
-		countQ string
-		fetchQ string
-		args   []any
-	)
-
-	system := p.ResourceType == ""
-	switch {
-	case system && p.Since.IsZero():
-		countQ = `SELECT COUNT(*) FROM resource_history WHERE ` + histTenant
-		fetchQ = `SELECT version_id, operation, resource_json, recorded_at
-		           FROM resource_history WHERE ` + histTenant + `
-		           ORDER BY recorded_at DESC LIMIT $1 OFFSET $2`
-		args = []any{}
-	case system && !p.Since.IsZero():
-		countQ = `SELECT COUNT(*) FROM resource_history WHERE ` + histTenant + ` AND recorded_at > $1`
-		fetchQ = `SELECT version_id, operation, resource_json, recorded_at
-		           FROM resource_history WHERE ` + histTenant + ` AND recorded_at > $1
-		           ORDER BY recorded_at DESC LIMIT $2 OFFSET $3`
-		args = []any{p.Since}
-	case !system && p.Since.IsZero():
-		countQ = `SELECT COUNT(*) FROM resource_history WHERE ` + histTenant + ` AND resource_type = $1`
-		fetchQ = `SELECT version_id, operation, resource_json, recorded_at
-		           FROM resource_history WHERE ` + histTenant + ` AND resource_type = $1
-		           ORDER BY recorded_at DESC LIMIT $2 OFFSET $3`
-		args = []any{p.ResourceType}
-	default:
-		countQ = `SELECT COUNT(*) FROM resource_history WHERE ` + histTenant + ` AND resource_type = $1 AND recorded_at > $2`
-		fetchQ = `SELECT version_id, operation, resource_json, recorded_at
-		           FROM resource_history WHERE ` + histTenant + ` AND resource_type = $1 AND recorded_at > $2
-		           ORDER BY recorded_at DESC LIMIT $3 OFFSET $4`
-		args = []any{p.ResourceType, p.Since}
-	}
+	var total int
+	countQ, fetchQ, args := historyQuery(p)
 
 	c, err := s.tenantConn(ctx)
 	if err != nil {

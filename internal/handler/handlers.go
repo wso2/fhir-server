@@ -1152,43 +1152,21 @@ func (h *fhirHandler) conditionalDelete(w http.ResponseWriter, r *http.Request) 
 // ─── History ──────────────────────────────────────────────────────────────────
 
 func (h *fhirHandler) history(w http.ResponseWriter, r *http.Request) {
-	rt := chi.URLParam(r, "resourceType")
-	id := chi.URLParam(r, "id")
-
-	entries, err := h.store.GetHistory(r.Context(), rt, id)
-	if err != nil {
-		internalError(w, r, err)
-		return
-	}
-
-	bundleEntries := make([]any, 0, len(entries))
-	for _, e := range entries {
-		rid, _ := e.Resource["id"].(string)
-		bundleEntries = append(bundleEntries, map[string]any{
-			"fullUrl":  fmt.Sprintf("%s/%s/%s/_history/%d", h.tenantBaseURL(r.Context()), rt, rid, e.VersionID),
-			"resource": e.Resource,
-			"request":  map[string]any{"method": e.Operation, "url": fmt.Sprintf("%s/%s/%s", h.tenantBaseURL(r.Context()), rt, rid)},
-		})
-	}
-
-	writeFHIR(w, r, http.StatusOK, map[string]any{
-		"resourceType": "Bundle",
-		"type":         "history",
-		"total":        len(bundleEntries),
-		"entry":        bundleEntries,
-	})
+	h.serveHistory(w, r, chi.URLParam(r, "resourceType"), chi.URLParam(r, "id"))
 }
 
 // systemHistory serves GET /fhir/r4/_history — cross-type history.
 func (h *fhirHandler) systemHistory(w http.ResponseWriter, r *http.Request) {
-	h.serveHistory(w, r, "")
+	h.serveHistory(w, r, "", "")
 }
 
 func (h *fhirHandler) typeHistory(w http.ResponseWriter, r *http.Request) {
-	h.serveHistory(w, r, chi.URLParam(r, "resourceType"))
+	h.serveHistory(w, r, chi.URLParam(r, "resourceType"), "")
 }
 
-func (h *fhirHandler) serveHistory(w http.ResponseWriter, r *http.Request, rt string) {
+// serveHistory serves system, type, and instance history. rt empty is system
+// history; id set is instance history (GET /{type}/{id}/_history).
+func (h *fhirHandler) serveHistory(w http.ResponseWriter, r *http.Request, rt, id string) {
 	q := r.URL.Query()
 
 	page, _ := strconv.Atoi(q.Get("_page"))
@@ -1203,6 +1181,7 @@ func (h *fhirHandler) serveHistory(w http.ResponseWriter, r *http.Request, rt st
 
 	result, err := h.store.GetTypeHistory(r.Context(), store.HistoryParams{
 		ResourceType: rt, // empty string → system-level (cross-type) history
+		ResourceID:   id, // set → instance history
 		Since:        since,
 		Page:         page,
 		PageSize:     pageSize,
@@ -1242,10 +1221,13 @@ func (h *fhirHandler) serveHistory(w http.ResponseWriter, r *http.Request, rt st
 	}
 
 	var base string
-	if rt == "" {
-		base = h.tenantBaseURL(r.Context()) + "/_history"
-	} else {
+	switch {
+	case id != "":
+		base = fmt.Sprintf("%s/%s/%s/_history", h.tenantBaseURL(r.Context()), rt, id)
+	case rt != "":
 		base = fmt.Sprintf("%s/%s/_history", h.tenantBaseURL(r.Context()), rt)
+	default:
+		base = h.tenantBaseURL(r.Context()) + "/_history"
 	}
 	params := map[string][]string(q)
 	links := []any{
