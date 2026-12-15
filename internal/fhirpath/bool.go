@@ -45,6 +45,9 @@ func EvaluateBool(expr string, resource map[string]any) (bool, error) {
 	if expr == "" {
 		return true, nil
 	}
+	// Choice-type paths such as value.ofType(Quantity) are resolved by the
+	// evaluator, which looks up the concrete key (valueQuantity) when the field
+	// itself is absent, so an invariant sees the value it means.
 	return compileBool(expr).eval(resource)
 }
 
