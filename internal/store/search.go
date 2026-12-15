@@ -44,6 +44,11 @@ type SearchParams struct {
 	// CountOnly is set for _summary=count: compute the total but skip fetching
 	// and including the matching resources.
 	CountOnly bool
+	// StrictHandling is set when the client sent Prefer: handling=strict.
+	// Unknown parameter names then return UnsupportedParamError instead of
+	// being ignored. Unsupported modifiers on known parameters always fail
+	// closed, regardless of this flag (FHIR R4 §3.1.1.4.4).
+	StrictHandling bool
 }
 
 type SearchResult struct {
@@ -54,6 +59,10 @@ type SearchResult struct {
 	// PageSize is the page size the search ran with, after search.defaultPageSize
 	// and search.maxPageSize are applied. It can differ from the requested _count.
 	PageSize int
+	// Ignored lists unknown parameter names (with modifiers) that were skipped
+	// under Prefer: handling=lenient. The HTTP layer should omit them from the
+	// Bundle self link and may surface them as search.mode=outcome warnings.
+	Ignored []string
 }
 
 // UnsupportedParamError is returned when a search request names a registry-known
@@ -123,6 +132,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	}
 
 	b := s.newQueryBuilder(ctx, sp.ResourceType)
+	b.strictHandling = sp.StrictHandling
 	b.writeBase()
 
 	for rawKey, values := range sp.Params {
@@ -137,6 +147,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	if b.err != nil {
 		return SearchResult{}, b.err
 	}
+	ignored := append([]string(nil), b.ignored...)
 
 	// Acquire a tenant-scoped connection for the search query. _include /
 	// _revinclude below resolve on their own connection (resolveIncludes),
@@ -166,7 +177,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 			slog.Error("search count failed", "resourceType", sp.ResourceType, "err", err)
 			return SearchResult{}, err
 		}
-		return SearchResult{Total: n, PageSize: sp.PageSize}, nil
+		return SearchResult{Total: n, PageSize: sp.PageSize, Ignored: ignored}, nil
 	}
 
 	total := -1
@@ -195,7 +206,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 		slog.Debug("search completed", "resourceType", sp.ResourceType, "total", total, "returned", len(entries))
 	}
 
-	result := SearchResult{Total: total, Entries: entries, PageSize: sp.PageSize}
+	result := SearchResult{Total: total, Entries: entries, PageSize: sp.PageSize, Ignored: ignored}
 
 	// _include / _revinclude
 	if incl := sp.Params["_include"]; len(incl) > 0 {
@@ -381,6 +392,10 @@ type queryBuilder struct {
 	// so a directly-constructed builder in tests behaves as before.
 	probeCap      int
 	maxChainDepth int
+	// strictHandling mirrors SearchParams.StrictHandling for Prefer: handling.
+	strictHandling bool
+	// ignored accumulates unknown parameter keys skipped under lenient handling.
+	ignored []string
 }
 
 // densityProbe is a self-contained capped existence count for one comparator.
@@ -543,11 +558,26 @@ func (b *queryBuilder) applyParam(rawKey, value string) {
 }
 
 func (b *queryBuilder) applySearchParam(param, modifier, value string) {
+	rawKey := param
+	if modifier != "" {
+		rawKey = param + ":" + modifier
+	}
+
+	// Unknown parameter names honour Prefer: handling. Unsupported modifiers on
+	// known params always fail closed (below), independent of Prefer.
+	if !b.paramKnown(param) {
+		if b.strictHandling {
+			b.err = &UnsupportedParamError{Msg: fmt.Sprintf("unknown search parameter %q", rawKey)}
+			return
+		}
+		b.ignored = append(b.ignored, rawKey)
+		return
+	}
+
 	if modifier == "missing" {
 		// :missing must look in the table the param was actually indexed into,
 		// otherwise typed params (reference, token, date, quantity, uri) are all
-		// reported as missing. Fall back to sp_string for params the registry
-		// doesn't know.
+		// reported as missing.
 		table := "sp_string"
 		if pt, ok := universalParamType[param]; ok {
 			table = tableForType(pt)
@@ -574,12 +604,14 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 		return
 	}
 
+	if modifier != "" && !b.modifierSupported(param, modifier) {
+		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("modifier :%s is not supported for parameter %q on %s", modifier, param, b.rt)}
+		return
+	}
+
 	// FHIR R4 search: empty parameters are ignored, not an error.
 	if value == "" {
-		switch b.resolvedParamType(param) {
-		case "number", "quantity", "date":
-			return
-		}
+		return
 	}
 
 	// :not negates the match. :not-in is also negated (handled in buildTypedExists
@@ -621,6 +653,70 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 			b.usesSP = true
 		}
 	}
+}
+
+// paramKnown reports whether param is a universal meta param or present in the
+// registry for the current resource type.
+func (b *queryBuilder) paramKnown(param string) bool {
+	if _, ok := universalParamType[param]; ok {
+		return true
+	}
+	if b.reg != nil {
+		if _, ok := b.reg.Lookup(b.rt, param); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// modifierSupported reports whether modifier is valid for param's FHIR search
+// type. An empty modifier is always fine; :missing is handled before this check.
+func (b *queryBuilder) modifierSupported(param, modifier string) bool {
+	switch b.resolvedParamType(param) {
+	case "string":
+		return modifier == "exact" || modifier == "contains" || modifier == "not"
+	case "token":
+		switch modifier {
+		case "text", "not", "in", "not-in", "of-type", "above", "below":
+			return true
+		}
+		return false
+	case "reference":
+		if modifier == "identifier" || modifier == "not" {
+			return true
+		}
+		// Explicit target-type modifier, e.g. subject:Patient=123.
+		return isFHIRResourceTypeName(modifier)
+	case "uri":
+		return modifier == "above" || modifier == "below" || modifier == "not"
+	case "date", "dateTime", "instant", "Period", "number", "quantity":
+		// Comparators live in the value (eq/gt/…); :not negates the match.
+		return modifier == "not"
+	case "composite":
+		return false
+	default:
+		return false
+	}
+}
+
+// isFHIRResourceTypeName reports whether s looks like a FHIR resource type
+// (PascalCase Type name used as a reference search type modifier).
+func isFHIRResourceTypeName(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // applyHas implements _has reverse chaining.

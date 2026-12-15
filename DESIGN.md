@@ -238,12 +238,18 @@ The query builder (`internal/store/search.go`) consults the in-memory search-par
 `registry` (§6) to look up each parameter's type, then routes it to the right `sp_*`
 table.
 
-- **Unknown parameter → heuristic, not rejection.** If a parameter isn't in the registry
-  (e.g. a custom param that hasn't been loaded), the builder falls back to a best-effort
-  guess from the value's format (`buildHeuristicExists`). It does **not** reject the
-  request. The failure mode is therefore *imperfect typing*, not an error.
-- **Unsupported-but-known → fail closed.** A *registry-known* parameter whose type the
-  engine doesn't implement (composite, special like `Location.near` without support),
+- **Unknown parameter → Prefer handling.** If a parameter isn't in the registry, the
+  builder consults `Prefer: handling` (FHIR R4 §3.1.1.3). With `handling=strict` the
+  request fails with `UnsupportedParamError`. With `handling=lenient` (the default when
+  Prefer is absent) the parameter is ignored, omitted from the Bundle `self` link, and
+  reported as a `search.mode=outcome` warning entry. Heuristic typing of unknown names
+  is deliberately not used — a silent "match nothing" filter was worse than ignoring.
+- **Unsupported modifier → always fail closed.** A registry-known parameter with a
+  modifier the type does not support (e.g. `status:bogus`, `based-on:bogus`) returns
+  `UnsupportedParamError` regardless of Prefer (FHIR R4 §3.1.1.4.4). Reference type
+  modifiers such as `subject:Patient` remain valid.
+- **Unsupported-but-known type → fail closed.** A *registry-known* parameter whose type
+  the engine doesn't implement (composite, special like `Location.near` without support),
   an over-deep chain, or an unanswerable `:missing`, returns an `UnsupportedParamError`
   (surfaced as an `OperationOutcome`) rather than silently widening results.
 
@@ -714,7 +720,7 @@ Consolidated here so they're easy to find. Each is a conscious choice, not an ov
 | Reindex | Explicit tenant-scoped background jobs; no automatic trigger on definition changes | Operators control when to rebuild existing indexes and monitor completion |
 | Bulk export | Leased tasks per resource type; state at `transactionTime` via history, not a held snapshot | Exports run for minutes to hours; a long transaction would block vacuum and other exports |
 | Search params | Composite & special (e.g. `Location.near` without support) fail closed | Don't silently widen result sets |
-| Unknown param | Heuristic typing, not rejection | Graceful degradation for not-yet-loaded custom params |
+| Unknown param | Prefer `handling=strict\|lenient` (default lenient ignore) | Clients opt into hard errors; self link lists only applied params |
 | FHIRPath | Scoped subset (no arithmetic/string ops) | Engine exists for search extraction, not general evaluation |
 | Serialization | XML/Turtle best-effort; JSON first-class | JSON is the dominant FHIR wire format |
 | Conditional delete | Single match only | Per FHIR `single` conditional-delete capability |

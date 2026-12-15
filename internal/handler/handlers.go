@@ -380,12 +380,13 @@ func (h *fhirHandler) search(w http.ResponseWriter, r *http.Request) {
 		summary = "count"
 	}
 	result, err := h.store.Search(r.Context(), store.SearchParams{
-		ResourceType: rt,
-		Params:       params,
-		Page:         page,
-		PageSize:     pageSize,
-		Total:        totalMode(params),
-		CountOnly:    summary == "count",
+		ResourceType:   rt,
+		Params:         params,
+		Page:           page,
+		PageSize:       pageSize,
+		Total:          totalMode(params),
+		CountOnly:      summary == "count",
+		StrictHandling: preferHandlingStrict(r),
 	})
 	if err != nil {
 		if writeSearchParamError(w, err) {
@@ -425,12 +426,13 @@ func (h *fhirHandler) searchPost(w http.ResponseWriter, r *http.Request) {
 		summary = "count"
 	}
 	result, err := h.store.Search(r.Context(), store.SearchParams{
-		ResourceType: rt,
-		Params:       params,
-		Page:         page,
-		PageSize:     pageSize,
-		Total:        totalMode(params),
-		CountOnly:    summary == "count",
+		ResourceType:   rt,
+		Params:         params,
+		Page:           page,
+		PageSize:       pageSize,
+		Total:          totalMode(params),
+		CountOnly:      summary == "count",
+		StrictHandling: preferHandlingStrict(r),
 	})
 	if err != nil {
 		if writeSearchParamError(w, err) {
@@ -445,8 +447,12 @@ func (h *fhirHandler) searchPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *fhirHandler) buildBundle(baseURL, rt string, result store.SearchResult, params map[string][]string, page, pageSize int, summary string, elements []string) map[string]any {
+	// self/first/next must list only parameters that were actually applied
+	// (FHIR R4 §3.1.1.6). Drop anything Prefer: handling=lenient ignored.
+	linkParams := stripIgnoredParams(params, result.Ignored)
+
 	if summary == "count" {
-		self := fmt.Sprintf("%s/%s?%s", baseURL, rt, pageQuery(params, 1, pageSize))
+		self := fmt.Sprintf("%s/%s?%s", baseURL, rt, pageQuery(linkParams, 1, pageSize))
 		return map[string]any{
 			"resourceType": "Bundle",
 			"type":         "searchset",
@@ -465,7 +471,7 @@ func (h *fhirHandler) buildBundle(baseURL, rt string, result store.SearchResult,
 		page = 1
 	}
 
-	entries := make([]any, 0, len(result.Entries)+len(result.Included))
+	entries := make([]any, 0, len(result.Entries)+len(result.Included)+len(result.Ignored))
 	for _, res := range result.Entries {
 		id, _ := res["id"].(string)
 		entries = append(entries, map[string]any{
@@ -483,11 +489,24 @@ func (h *fhirHandler) buildBundle(baseURL, rt string, result store.SearchResult,
 			"search":   map[string]any{"mode": "include"},
 		})
 	}
+	for _, name := range result.Ignored {
+		entries = append(entries, map[string]any{
+			"resource": map[string]any{
+				"resourceType": "OperationOutcome",
+				"issue": []any{map[string]any{
+					"severity":    "warning",
+					"code":        "not-supported",
+					"diagnostics": fmt.Sprintf("unsupported search parameter %q ignored", name),
+				}},
+			},
+			"search": map[string]any{"mode": "outcome"},
+		})
+	}
 
 	base := fmt.Sprintf("%s/%s", baseURL, rt)
 	links := []any{
-		map[string]any{"relation": "self", "url": base + "?" + pageQuery(params, page, pageSize)},
-		map[string]any{"relation": "first", "url": base + "?" + pageQuery(params, 1, pageSize)},
+		map[string]any{"relation": "self", "url": base + "?" + pageQuery(linkParams, page, pageSize)},
+		map[string]any{"relation": "first", "url": base + "?" + pageQuery(linkParams, 1, pageSize)},
 	}
 	// result.Total < 0 means the count was skipped (the default _total=none):
 	// without a count we can't compute the last page or a count-based next link,
@@ -500,11 +519,11 @@ func (h *fhirHandler) buildBundle(baseURL, rt string, result store.SearchResult,
 		if lastPage < 1 {
 			lastPage = 1
 		}
-		links = append(links, map[string]any{"relation": "last", "url": base + "?" + pageQuery(params, lastPage, pageSize)})
+		links = append(links, map[string]any{"relation": "last", "url": base + "?" + pageQuery(linkParams, lastPage, pageSize)})
 		if page*pageSize < result.Total {
 			links = append(links, map[string]any{
 				"relation": "next",
-				"url":      base + "?" + pageQuery(params, page+1, pageSize),
+				"url":      base + "?" + pageQuery(linkParams, page+1, pageSize),
 			})
 		}
 	} else if len(result.Entries) == pageSize {
@@ -512,13 +531,13 @@ func (h *fhirHandler) buildBundle(baseURL, rt string, result store.SearchResult,
 		// offer "next". A subsequent short/empty page ends the chain (no "next").
 		links = append(links, map[string]any{
 			"relation": "next",
-			"url":      base + "?" + pageQuery(params, page+1, pageSize),
+			"url":      base + "?" + pageQuery(linkParams, page+1, pageSize),
 		})
 	}
 	if page > 1 {
 		links = append(links, map[string]any{
 			"relation": "previous",
-			"url":      base + "?" + pageQuery(params, page-1, pageSize),
+			"url":      base + "?" + pageQuery(linkParams, page-1, pageSize),
 		})
 	}
 
@@ -1945,10 +1964,11 @@ func (h *fhirHandler) compartmentSearch(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		result, err := h.store.Search(r.Context(), store.SearchParams{
-			ResourceType: targetRT,
-			Params:       searchP,
-			Page:         1,
-			PageSize:     1000, // fetch all for dedup; paginate after
+			ResourceType:   targetRT,
+			Params:         searchP,
+			Page:           1,
+			PageSize:       1000, // fetch all for dedup; paginate after
+			StrictHandling: preferHandlingStrict(r),
 		})
 		if err != nil {
 			if !writeSearchParamError(w, err) {
@@ -2130,4 +2150,40 @@ func preferReturn(r *http.Request) string {
 		}
 	}
 	return ""
+}
+
+// preferHandlingStrict reports Prefer: handling=strict for search (FHIR R4
+// §3.1.1.3). Absent or handling=lenient leaves unknown parameters ignored.
+func preferHandlingStrict(r *http.Request) bool {
+	for _, header := range r.Header.Values("Prefer") {
+		for _, pref := range strings.Split(header, ",") {
+			pref, _, _ = strings.Cut(pref, ";")
+			name, value, ok := strings.Cut(strings.TrimSpace(pref), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(name), "handling") &&
+				strings.EqualFold(strings.Trim(strings.TrimSpace(value), `"`), "strict") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stripIgnoredParams returns a copy of params without keys listed in ignored
+// (unknown search parameters skipped under Prefer: handling=lenient).
+func stripIgnoredParams(params map[string][]string, ignored []string) map[string][]string {
+	if len(ignored) == 0 {
+		return params
+	}
+	drop := make(map[string]struct{}, len(ignored))
+	for _, k := range ignored {
+		drop[k] = struct{}{}
+	}
+	out := make(map[string][]string, len(params))
+	for k, vs := range params {
+		if _, skip := drop[k]; skip {
+			continue
+		}
+		out[k] = vs
+	}
+	return out
 }
