@@ -18,6 +18,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/wso2/fhir-server/internal/searchparam"
@@ -97,6 +98,62 @@ func TestApplyParam_EmptyStringValueIgnored(t *testing.T) {
 	b2.applyParam("name:exact", "")
 	if b2.err != nil || len(b2.args) != 0 {
 		t.Fatalf("name:exact=: b.err = %v, args = %v, want no error and no filter", b2.err, b2.args)
+	}
+}
+
+func TestApplyParam_SpecialParamModifierRejected(t *testing.T) {
+	for _, key := range []string{"_id:bogus", "_lastUpdated:bogus", "_text:bogus", "_content:bogus", "_id:missing"} {
+		b := &queryBuilder{rt: "Patient", reg: searchparam.NewRegistry()}
+		b.applyParam(key, "1")
+		var unsup *UnsupportedParamError
+		if !errors.As(b.err, &unsup) {
+			t.Errorf("%s=1: b.err = %v, want *UnsupportedParamError", key, b.err)
+		}
+		if b.where.Len() != 0 || len(b.args) != 0 {
+			t.Errorf("%s=1: built a predicate despite the modifier (where=%q args=%v)", key, b.where.String(), b.args)
+		}
+	}
+}
+
+func TestApplyParam_EmptySpecialAndMissingDoNotConstrain(t *testing.T) {
+	reg := searchparam.NewRegistry()
+	reg.Upsert(searchparam.Definition{ResourceType: "Patient", ParamName: "name", ParamType: "string"})
+
+	for _, key := range []string{"_id", "_text", "_content", "name:missing"} {
+		b := &queryBuilder{rt: "Patient", reg: reg}
+		b.applyParam(key, "")
+		if b.err != nil || b.where.Len() != 0 || len(b.args) != 0 {
+			t.Errorf("%s=: err=%v where=%q args=%v, want no error and no predicate", key, b.err, b.where.String(), b.args)
+		}
+	}
+
+	// A real _id still constrains; a present :missing still builds a predicate.
+	id := &queryBuilder{rt: "Patient", reg: reg}
+	id.applyParam("_id", "abc")
+	if id.err != nil || id.where.Len() == 0 {
+		t.Fatalf("_id=abc: err=%v where=%q, want a predicate", id.err, id.where.String())
+	}
+	missing := &queryBuilder{rt: "Patient", reg: reg}
+	missing.applyParam("name:missing", "true")
+	if missing.err != nil || !strings.Contains(missing.where.String(), "NOT EXISTS") {
+		t.Fatalf("name:missing=true: err=%v where=%q, want NOT EXISTS", missing.err, missing.where.String())
+	}
+}
+
+func TestApplyParam_UnsupportedModifierEmptyValueStillRejected(t *testing.T) {
+	reg := searchparam.NewRegistry()
+	reg.Upsert(searchparam.Definition{ResourceType: "Patient", ParamName: "name", ParamType: "string"})
+
+	for _, key := range []string{"name:bogus", "_id:bogus"} {
+		b := &queryBuilder{rt: "Patient", reg: reg}
+		b.applyParam(key, "")
+		var unsup *UnsupportedParamError
+		if !errors.As(b.err, &unsup) {
+			t.Errorf("%s=: b.err = %v, want *UnsupportedParamError", key, b.err)
+		}
+		if b.where.Len() != 0 || len(b.args) != 0 {
+			t.Errorf("%s=: built a predicate (where=%q args=%v)", key, b.where.String(), b.args)
+		}
 	}
 }
 

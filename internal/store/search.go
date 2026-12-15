@@ -527,6 +527,9 @@ func (b *queryBuilder) applyParam(rawKey, value string) {
 
 	switch paramName {
 	case "_id":
+		if b.rejectSpecialModifier(paramName, modifier) || value == "" {
+			return
+		}
 		parts := strings.Split(value, ",")
 		if len(parts) == 1 {
 			p := b.next(strings.TrimSpace(value))
@@ -540,10 +543,14 @@ func (b *queryBuilder) applyParam(rawKey, value string) {
 			b.and("(" + strings.Join(ors, " OR ") + ")")
 		}
 	case "_lastUpdated":
-		if value != "" {
-			b.applyLastUpdated(value)
+		if b.rejectSpecialModifier(paramName, modifier) || value == "" {
+			return
 		}
+		b.applyLastUpdated(value)
 	case "_text", "_content":
+		if b.rejectSpecialModifier(paramName, modifier) || value == "" {
+			return
+		}
 		p := b.next(value)
 		b.and(fmt.Sprintf("r.search_text @@ plainto_tsquery('english', %s)", p))
 	case "_sort":
@@ -555,6 +562,19 @@ func (b *queryBuilder) applyParam(rawKey, value string) {
 	default:
 		b.applySearchParam(paramName, modifier, value)
 	}
+}
+
+// rejectSpecialModifier reports whether modifier is present on a parameter
+// applied directly to the resource row (_id, _lastUpdated, _text, _content).
+// Those branches do not implement modifier semantics, so any modifier is
+// not-supported. The check runs before the empty-value skip: _id:bogus= is
+// still an error.
+func (b *queryBuilder) rejectSpecialModifier(param, modifier string) bool {
+	if modifier == "" {
+		return false
+	}
+	b.err = &UnsupportedParamError{Msg: fmt.Sprintf("modifier :%s is not supported for parameter %q on %s", modifier, param, b.rt)}
+	return true
 }
 
 func (b *queryBuilder) applySearchParam(param, modifier, value string) {
@@ -571,6 +591,20 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 			return
 		}
 		b.ignored = append(b.ignored, rawKey)
+		return
+	}
+
+	// Unsupported modifiers fail before the empty-value skip, so name:bogus=
+	// is still not-supported rather than ignored. :missing is a real modifier
+	// and is applied only when the value is non-empty (below).
+	if modifier != "" && modifier != "missing" && !b.modifierSupported(param, modifier) {
+		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("modifier :%s is not supported for parameter %q on %s", modifier, param, b.rt)}
+		return
+	}
+
+	// FHIR R4 search: empty parameters are ignored, not an error. This has to
+	// run before :missing, or an empty value still builds an EXISTS predicate.
+	if value == "" {
 		return
 	}
 
@@ -601,16 +635,6 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 		} else {
 			b.and(fmt.Sprintf("EXISTS (%s)", exists))
 		}
-		return
-	}
-
-	if modifier != "" && !b.modifierSupported(param, modifier) {
-		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("modifier :%s is not supported for parameter %q on %s", modifier, param, b.rt)}
-		return
-	}
-
-	// FHIR R4 search: empty parameters are ignored, not an error.
-	if value == "" {
 		return
 	}
 
@@ -670,7 +694,7 @@ func (b *queryBuilder) paramKnown(param string) bool {
 }
 
 // modifierSupported reports whether modifier is valid for param's FHIR search
-// type. An empty modifier is always fine; :missing is handled before this check.
+// type. An empty modifier is always fine; :missing is handled separately.
 func (b *queryBuilder) modifierSupported(param, modifier string) bool {
 	switch b.resolvedParamType(param) {
 	case "string":

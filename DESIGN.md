@@ -244,10 +244,21 @@ table.
   Prefer is absent) the parameter is ignored, omitted from the Bundle `self` link, and
   reported as a `search.mode=outcome` warning entry. Heuristic typing of unknown names
   is deliberately not used — a silent "match nothing" filter was worse than ignoring.
+  Conditional create, update, and delete — including transaction and batch Bundle
+  entries — always search with strict handling. Those calls choose a resource to
+  write or delete; ignoring an unknown parameter would match every resource of that
+  type, or a wider set than the caller wrote. The resulting `UnsupportedParamError`
+  is HTTP 400 `not-supported`.
 - **Unsupported modifier → always fail closed.** A registry-known parameter with a
   modifier the type does not support (e.g. `status:bogus`, `based-on:bogus`) returns
   `UnsupportedParamError` regardless of Prefer (FHIR R4 §3.1.1.4.4). Reference type
-  modifiers such as `subject:Patient` remain valid.
+  modifiers such as `subject:Patient` remain valid. Modifiers on `_id`,
+  `_lastUpdated`, `_text`, and `_content` are rejected the same way: those parameters
+  are applied to the resource row and do not implement modifier semantics, so
+  `_id:bogus=1` is not-supported rather than a plain id search. Empty values
+  (`_id=`, `_text=`, `_content=`, and an empty `:missing`) are ignored before a
+  predicate is built; an unsupported modifier on an empty value (`name:bogus=`) is
+  still an error.
 - **Unsupported-but-known type → fail closed.** A *registry-known* parameter whose type
   the engine doesn't implement (composite, special like `Location.near` without support),
   an over-deep chain, or an unanswerable `:missing`, returns an `UnsupportedParamError`
