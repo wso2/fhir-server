@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/wso2/fhir-server/internal/tenant"
 )
 
 // ─── Bundle request / response types ──────────────────────────────────────────
@@ -115,6 +116,14 @@ type bundleOp struct {
 	skipStatus  string
 	skipResType string
 	skipID      string
+
+	// condQuery is set for a conditional create (If-None-Exist) or a conditional
+	// update (PUT with a search and no id). It is resolved under the write
+	// transaction's advisory lock, not while planning, so the match and the
+	// insert cannot land on different connections.
+	condQuery  string
+	condCreate bool // If-None-Exist; false with condQuery set means conditional update
+	fullURL    string
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
@@ -154,22 +163,12 @@ func (s *Store) ExecuteBundle(ctx context.Context, bundleType, baseURL string, e
 // ─── Transaction (atomic) ──────────────────────────────────────────────────────
 
 func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries []BundleEntryRequest) ([]BundleEntryResult, error) {
-	// Plan: assign ids, resolve conditionals, build the reference map.
+	// Plan: assign ids and record conditional queries. The match itself runs
+	// inside the write transaction, under the advisory lock.
 	ops, refMap, err := s.planOps(ctx, baseURL, entries)
 	if err != nil {
 		return nil, err
 	}
-
-	// Rewrite urn:uuid / absolute-URL references to "Type/id" form across every
-	// resource body so inter-entry references point at the assigned ids.
-	for i := range ops {
-		if ops[i].body != nil {
-			rewriteReferences(ops[i].body, refMap)
-		}
-	}
-
-	// Process in FHIR verb order, preserving original order within each verb.
-	order := verbOrder(ops)
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -180,6 +179,23 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 	if err := setTenantTx(ctx, tx); err != nil {
 		return nil, internalBundleError(-1, err)
 	}
+
+	if err := s.resolveConditionals(ctx, tx, ops, refMap); err != nil {
+		return nil, err
+	}
+
+	// Rewrite urn:uuid / absolute-URL references to "Type/id" form across every
+	// resource body so inter-entry references point at the assigned ids.
+	// Conditionals are already resolved, so a matched If-None-Exist rewrites
+	// to the existing id rather than the tentative one.
+	for i := range ops {
+		if ops[i].body != nil {
+			rewriteReferences(ops[i].body, refMap)
+		}
+	}
+
+	// Process in FHIR verb order, preserving original order within each verb.
+	order := verbOrder(ops)
 
 	// A resource created by a POST can have its resources row buffered for a
 	// batched COPY only if no later entry reads it back within this transaction
@@ -383,13 +399,11 @@ func (s *Store) execGetInTx(ctx context.Context, tx pgx.Tx, op bundleOp) (Bundle
 func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []BundleEntryRequest) []BundleEntryResult {
 	results := make([]BundleEntryResult, len(entries))
 	for i, e := range entries {
-		ops, _, err := s.planOps(ctx, baseURL, []BundleEntryRequest{e})
+		ops, refMap, err := s.planOps(ctx, baseURL, []BundleEntryRequest{e})
 		if err != nil {
 			results[i] = batchFailure(i, err)
 			continue
 		}
-		op := ops[0]
-		op.origIndex = 0
 
 		tx, txerr := s.pool.Begin(ctx)
 		if txerr != nil {
@@ -401,6 +415,13 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 			results[i] = batchFailure(i, internalBundleError(i, txerr))
 			continue
 		}
+		if rerr := s.resolveConditionals(ctx, tx, ops, refMap); rerr != nil {
+			tx.Rollback(ctx)
+			results[i] = batchFailure(i, rerr)
+			continue
+		}
+		op := ops[0]
+		op.origIndex = 0
 		// Each batch entry is its own transaction, so it uses its own writer and,
 		// like a single create, writes any resources row immediately.
 		w := s.newBundleWriter(ctx)
@@ -453,7 +474,7 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 			return nil, nil, &BundleError{HTTPStatus: 400, Code: "value", EntryIndex: i, Diagnostics: perr}
 		}
 
-		op := bundleOp{origIndex: i, method: method, resourceType: rt, id: id, versionID: vid, body: e.Resource, ifMatch: -1}
+		op := bundleOp{origIndex: i, method: method, resourceType: rt, id: id, versionID: vid, body: e.Resource, ifMatch: -1, fullURL: e.FullURL}
 
 		if e.IfMatch != "" {
 			if v, ok := parseETagVersion(e.IfMatch); ok {
@@ -471,43 +492,33 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 			if e.Resource == nil {
 				return nil, nil, &BundleError{HTTPStatus: 400, Code: "required", EntryIndex: i, Diagnostics: "POST entry.resource is required"}
 			}
-			// Conditional create (If-None-Exist): reuse an existing match if present.
+			// Conditional create (If-None-Exist). The match runs later, in the write
+			// transaction, after the advisory lock. A body resourceType check for
+			// that path is deferred too: a match returns the existing resource
+			// and never looks at the submitted type.
 			if e.IfNoneExist != "" {
 				query, qerr := IfNoneExistQuery(e.IfNoneExist)
 				if qerr != nil {
 					return nil, nil, &BundleError{HTTPStatus: 400, Code: "invalid", EntryIndex: i, Diagnostics: qerr.Error()}
 				}
-				existingID, count, serr := s.conditionalMatch(ctx, rt, query)
-				if serr != nil {
-					return nil, nil, internalBundleError(i, serr)
-				}
-				if count > 1 {
-					return nil, nil, &BundleError{HTTPStatus: 412, Code: "conflict", EntryIndex: i, Diagnostics: fmt.Sprintf("If-None-Exist matched %d resources", count)}
-				}
-				if count == 1 {
-					op.skip = true
-					op.skipStatus = "200 OK"
-					op.skipResType = rt
-					op.skipID = existingID
-					if e.FullURL != "" {
-						refMap[e.FullURL] = rt + "/" + existingID
-					}
-					ops[i] = op
-					continue
-				}
+				op.condQuery = query
+				op.condCreate = true
 			}
 			// Assign an id up front so other entries can reference this one.
+			// A later match replaces it in the reference map.
 			newID := assignedID(e.Resource)
 			op.id = newID
 			if op.body == nil {
 				op.body = map[string]any{}
 			}
-			if existingRT, ok := op.body["resourceType"].(string); ok && existingRT != "" && existingRT != rt {
-				return nil, nil, &BundleError{HTTPStatus: 422, Code: "invalid", EntryIndex: i,
-					Diagnostics: fmt.Sprintf("body resourceType %q does not match request.url resource type %q", existingRT, rt)}
+			if !op.condCreate {
+				if existingRT, ok := op.body["resourceType"].(string); ok && existingRT != "" && existingRT != rt {
+					return nil, nil, &BundleError{HTTPStatus: 422, Code: "invalid", EntryIndex: i,
+						Diagnostics: fmt.Sprintf("body resourceType %q does not match request.url resource type %q", existingRT, rt)}
+				}
+				op.body["resourceType"] = rt
+				op.body["id"] = newID
 			}
-			op.body["id"] = newID
-			op.body["resourceType"] = rt
 			if e.FullURL != "" {
 				refMap[e.FullURL] = rt + "/" + newID
 			}
@@ -519,20 +530,12 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 			if e.Resource == nil {
 				return nil, nil, &BundleError{HTTPStatus: 400, Code: "required", EntryIndex: i, Diagnostics: "PUT entry.resource is required"}
 			}
-			// Conditional update: url carries a query and no id.
+			// Conditional update: url carries a query and no id. The match runs in
+			// the write transaction under the same advisory lock as conditional
+			// create, so two update-as-creates cannot both insert.
 			if id == "" && len(query) > 0 {
-				existingID, count, serr := s.conditionalMatch(ctx, rt, query.Encode())
-				if serr != nil {
-					return nil, nil, internalBundleError(i, serr)
-				}
-				if count > 1 {
-					return nil, nil, &BundleError{HTTPStatus: 412, Code: "conflict", EntryIndex: i, Diagnostics: fmt.Sprintf("conditional update matched %d resources", count)}
-				}
-				if count == 1 {
-					op.id = existingID
-				} else {
-					op.id = assignedID(e.Resource) // create with a fresh (or body-supplied) id
-				}
+				op.condQuery = query.Encode()
+				op.id = assignedID(e.Resource) // tentative; replaced when a row matches
 			}
 			if op.id == "" {
 				return nil, nil, &BundleError{HTTPStatus: 400, Code: "value", EntryIndex: i, Diagnostics: "PUT entry.request.url must include an id or a conditional query"}
@@ -578,6 +581,91 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 	}
 
 	return ops, refMap, nil
+}
+
+// resolveConditionals matches conditional creates and conditional updates
+// inside the write transaction. Locks are taken in key order before any
+// search, and held until the transaction ends, so the insert that follows
+// cannot race another conditional write of the same query.
+func (s *Store) resolveConditionals(ctx context.Context, tx pgx.Tx, ops []bundleOp, refMap map[string]string) error {
+	type pending struct {
+		idx int
+		key string
+	}
+	var items []pending
+	seen := map[string]struct{}{}
+	var keys []string
+	for i := range ops {
+		if ops[i].condQuery == "" {
+			continue
+		}
+		key, err := conditionalLockKey(tenant.From(ctx), ops[i].resourceType, ops[i].condQuery)
+		if err != nil {
+			return &BundleError{HTTPStatus: 400, Code: "invalid", EntryIndex: ops[i].origIndex, Diagnostics: err.Error()}
+		}
+		items = append(items, pending{i, key})
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if err := lockConditional(ctx, tx, key); err != nil {
+			return internalBundleError(-1, err)
+		}
+	}
+	for _, item := range items {
+		op := &ops[item.idx]
+		id, count, err := s.conditionalMatchOn(ctx, tx, op.resourceType, op.condQuery)
+		if err != nil {
+			return internalBundleError(op.origIndex, err)
+		}
+		if count > 1 {
+			what := "conditional update"
+			if op.condCreate {
+				what = "If-None-Exist"
+			}
+			return &BundleError{
+				HTTPStatus:  412,
+				Code:        "conflict",
+				EntryIndex:  op.origIndex,
+				Diagnostics: fmt.Sprintf("%s matched %d resources", what, count),
+			}
+		}
+		if op.condCreate {
+			if count == 1 {
+				op.skip = true
+				op.skipStatus = "200 OK"
+				op.skipResType = op.resourceType
+				op.skipID = id
+				if op.fullURL != "" && refMap != nil {
+					refMap[op.fullURL] = op.resourceType + "/" + id
+				}
+				continue
+			}
+			if op.body != nil {
+				if existingRT, ok := op.body["resourceType"].(string); ok && existingRT != "" && existingRT != op.resourceType {
+					return &BundleError{HTTPStatus: 422, Code: "invalid", EntryIndex: op.origIndex,
+						Diagnostics: fmt.Sprintf("body resourceType %q does not match request.url resource type %q", existingRT, op.resourceType)}
+				}
+			}
+			if op.body == nil {
+				op.body = map[string]any{}
+			}
+			op.body["resourceType"] = op.resourceType
+			op.body["id"] = op.id
+			continue
+		}
+		if count == 1 {
+			op.id = id
+			if op.fullURL != "" && refMap != nil {
+				refMap[op.fullURL] = op.resourceType + "/" + id
+			}
+		}
+	}
+	return nil
 }
 
 // ConditionalMatch resolves a FHIR conditional query (e.g. "identifier=sys|val")
@@ -816,6 +904,8 @@ func storeErrToBundleErr(err error) *BundleError {
 	case GoneError:
 		return &BundleError{HTTPStatus: 410, Code: "deleted", Diagnostics: e.Error()}
 	case ConflictError:
+		return &BundleError{HTTPStatus: 412, Code: "conflict", Diagnostics: e.Error()}
+	case MultipleMatchesError:
 		return &BundleError{HTTPStatus: 412, Code: "conflict", Diagnostics: e.Error()}
 	case WriteLimitError:
 		return &BundleError{HTTPStatus: 413, Code: "too-costly", Diagnostics: e.Error()}
