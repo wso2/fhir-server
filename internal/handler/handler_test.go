@@ -51,6 +51,7 @@ type mockStore struct {
 	searchFn            func(ctx context.Context, sp store.SearchParams) (store.SearchResult, error)
 	lastNFn             func(ctx context.Context, params map[string][]string, maxN int) (store.SearchResult, error)
 	conditionalMatchFn  func(ctx context.Context, rt, rawQuery string) (string, int, error)
+	conditionalCreateFn func(ctx context.Context, rt, rawQuery string, body map[string]any, beforeCreate func() error) (map[string]any, bool, error)
 	fetchReferencesFn   func(ctx context.Context, rt, id string, reverse bool) ([]map[string]any, error)
 	syncSearchParamFn   func(ctx context.Context, body map[string]any) error
 	deleteSearchParamFn func(ctx context.Context, id string) error
@@ -149,6 +150,12 @@ func (m *mockStore) ConditionalMatch(ctx context.Context, rt, rawQuery string) (
 		return m.conditionalMatchFn(ctx, rt, rawQuery)
 	}
 	return "", 0, nil
+}
+func (m *mockStore) ConditionalCreate(ctx context.Context, rt, rawQuery string, body map[string]any, beforeCreate func() error) (map[string]any, bool, error) {
+	if m.conditionalCreateFn != nil {
+		return m.conditionalCreateFn(ctx, rt, rawQuery, body, beforeCreate)
+	}
+	return nil, false, nil
 }
 func (m *mockStore) FetchReferences(ctx context.Context, rt, id string, reverse bool) ([]map[string]any, error) {
 	return m.fetchReferencesFn(ctx, rt, id, reverse)
@@ -973,6 +980,9 @@ func TestConditional_BadCriteriaReturns400(t *testing.T) {
 		ms := &mockStore{}
 		ms.conditionalMatchFn = func(context.Context, string, string) (string, int, error) {
 			return "", 0, tc.err
+		}
+		ms.conditionalCreateFn = func(context.Context, string, string, map[string]any, func() error) (map[string]any, bool, error) {
+			return nil, false, tc.err
 		}
 		h := newRouter(ms)
 		for name, w := range map[string]*httptest.ResponseRecorder{
