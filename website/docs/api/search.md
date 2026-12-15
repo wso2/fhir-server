@@ -91,10 +91,14 @@ though `/metadata` advertises them. Use their component parameters instead — `
 `address-city`, `address-postalcode`, `address-country`, which all work as documented.
 :::
 
-:::warning
-Quantity searches match on the **coded unit as stored** — there is no UCUM conversion. A search for
-`5000|http://unitsofmeasure.org|mg` will not match a value recorded as `5|http://unitsofmeasure.org|g`.
-Search using the same unit the data was written with.
+:::note
+Quantity searches convert a small set of UCUM codes before comparing, so a gram
+dose matches a milligram query, hemoglobin in g/dL matches g/L, and a pressure in
+mm[Hg] matches the equivalent kPa. The prefix `ap` means approximately ±10% of the
+stated value. Codes this server cannot convert, and different dimensions such as
+`mmol/L` and `mg/dL`, still match only the exact unit code. Rows stored before
+canonical units were written need a [`$reindex`](./operations.md#reindex) before
+they take part in a cross-unit match; until then they still match an exact unit code.
 :::
 
 ## Modifier support
