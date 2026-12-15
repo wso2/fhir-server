@@ -43,23 +43,25 @@ const maxInsertParams = 60000
 // defaultMaxRowsPerStmt is the built-in rows-per-statement chunk used by the
 // standalone indexer and as the store's default (config key
 // write.maxRowsPerStatement). Kept well under maxInsertParams for the widest
-// (12-column) table so each statement's parse tree stays small.
+// (14-column) table so each statement's parse tree stays small.
 const defaultMaxRowsPerStmt = 1000
 
 // Column lists for every batched sp_* INSERT. Each MUST match the value order the
 // append* helpers build, and each begins with tenant_id, supplied explicitly and
 // validated by the RLS WITH CHECK policy. Columns omitted here (e.g. the BIGSERIAL
-// id, sp_date.value_precision, sp_quantity.canonical_*) intentionally fall back
-// to their table defaults, exactly as the previous per-row INSERTs did.
+// id, sp_date.value_precision) intentionally fall back to their table defaults,
+// exactly as the previous per-row INSERTs did. sp_quantity.canonical_* and the
+// composite equivalents are written when the unit converts; a nil value stores
+// NULL.
 var (
 	spStringCols    = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value_exact", "value_lower"}
 	spTokenCols     = []string{"tenant_id", "resource_id", "resource_type", "param_name", "system", "code", "display", "last_updated"}
 	spDateCols      = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value_low", "value_high", "last_updated"}
 	spNumberCols    = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value", "value_low", "value_high", "last_updated"}
-	spQuantityCols  = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value", "value_low", "value_high", "system", "code", "last_updated"}
+	spQuantityCols  = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value", "value_low", "value_high", "system", "code", "canonical_value", "canonical_units", "last_updated"}
 	spURICols       = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value"}
 	spReferenceCols = []string{"tenant_id", "resource_id", "resource_type", "param_name", "target_type", "target_id", "identifier_system", "identifier_value", "last_updated"}
-	spCompositeCols = []string{"tenant_id", "resource_id", "resource_type", "param_name", "system", "code", "value", "value_low", "value_high", "qty_system", "qty_code", "last_updated"}
+	spCompositeCols = []string{"tenant_id", "resource_id", "resource_type", "param_name", "system", "code", "value", "value_low", "value_high", "qty_system", "qty_code", "canonical_value", "canonical_units", "last_updated"}
 )
 
 // spDeleteTables is the set of sp_* tables re-indexed on update/patch/delete,
