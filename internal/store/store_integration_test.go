@@ -2203,6 +2203,93 @@ func TestSearch_IncludeAndRevIncludeAcrossEntries(t *testing.T) {
 	}
 }
 
+// TestSearch_IncludeHonoursParamValue checks that _include and _revinclude
+// follow only the reference the value names, not every reference of the
+// matched resources.
+func TestSearch_IncludeHonoursParamValue(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	mustCreate := func(rt string, body map[string]any) string {
+		t.Helper()
+		body["resourceType"] = rt
+		res, err := s.Create(ctx, rt, body)
+		if err != nil {
+			t.Fatalf("create %s: %v", rt, err)
+		}
+		return res["id"].(string)
+	}
+	ref := func(rt, id string) map[string]any { return map[string]any{"reference": rt + "/" + id} }
+
+	patID := mustCreate("Patient", map[string]any{})
+	pracID := mustCreate("Practitioner", map[string]any{})
+	obsID := mustCreate("Observation", map[string]any{
+		"status":    "final",
+		"code":      map[string]any{"text": "x"},
+		"subject":   ref("Patient", patID),
+		"performer": []any{ref("Practitioner", pracID)},
+	})
+	encID := mustCreate("Encounter", map[string]any{
+		"status":  "finished",
+		"class":   map[string]any{"code": "AMB"},
+		"subject": ref("Patient", patID),
+	})
+
+	search := func(rt, name string, values ...string) []string {
+		t.Helper()
+		res, err := s.Search(ctx, store.SearchParams{
+			ResourceType: rt,
+			Params:       map[string][]string{"_id": {map[string]string{"Observation": obsID, "Patient": patID}[rt]}, name: values},
+			Total:        "none",
+		})
+		if err != nil {
+			t.Fatalf("%s %s=%v: %v", rt, name, values, err)
+		}
+		var got []string
+		for _, inc := range res.Included {
+			got = append(got, inc["resourceType"].(string)+"/"+inc["id"].(string))
+		}
+		slices.Sort(got)
+		return got
+	}
+	check := func(got []string, want ...string) {
+		t.Helper()
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("included %v, want %v", got, want)
+		}
+	}
+
+	pat, prac, obs, enc := "Patient/"+patID, "Practitioner/"+pracID, "Observation/"+obsID, "Encounter/"+encID
+
+	check(search("Observation", "_include", "Observation:subject"), pat)
+	check(search("Observation", "_include", "Observation:performer"), prac)
+	check(search("Observation", "_include", "Observation:performer:Practitioner"), prac)
+	check(search("Observation", "_include", "Observation:performer:Organization"))
+	check(search("Observation", "_include", "Observation:subject", "Observation:performer"), pat, prac)
+	check(search("Observation", "_include", "Observation:*"), pat, prac)
+	check(search("Observation", "_include", "*"), pat, prac)
+	check(search("Observation", "_include", "Encounter:subject"))
+
+	check(search("Patient", "_revinclude", "Observation:subject"), obs)
+	check(search("Patient", "_revinclude", "Encounter:subject"), enc)
+	check(search("Patient", "_revinclude", "Encounter:*"), enc)
+	check(search("Patient", "_revinclude", "*"), obs, enc)
+	check(search("Patient", "_revinclude", "Observation:subject:Group"))
+
+	for _, bad := range []string{"Observation", "Observation:code", "Observation:nosuch"} {
+		_, err := s.Search(ctx, store.SearchParams{
+			ResourceType: "Observation",
+			Params:       map[string][]string{"_include": {bad}},
+			Total:        "none",
+		})
+		var invalid *store.InvalidParamError
+		if !errors.As(err, &invalid) {
+			t.Fatalf("_include=%s: want InvalidParamError, got %v", bad, err)
+		}
+	}
+}
+
 // ─── SearchParameter sync ─────────────────────────────────────────────────────
 
 func TestSyncSearchParameter_UpsertAndLookup(t *testing.T) {
