@@ -340,3 +340,39 @@ func TestFHIRPatch_DeleteNestedArrayElement(t *testing.T) {
 		t.Errorf("name[0].given: got %v, want [Beth]", given)
 	}
 }
+
+// RFC 6902: locating a nonexistent path is an error for test, copy and move.
+// A member that is present and JSON null is not the same as an absent member.
+func TestJSONPatch_MissingPathIsError(t *testing.T) {
+	d := map[string]any{"a": 1, "n": nil}
+
+	if _, err := jsonPatchGet(d, "/missing"); err == nil {
+		t.Fatal("get /missing should error")
+	}
+	if _, err := jsonPatchGet(d, "/n"); err != nil {
+		t.Fatalf("get /n (explicit null member) should succeed: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		op   map[string]any
+	}{
+		{"test missing", map[string]any{"op": "test", "path": "/missing", "value": nil}},
+		{"test nested missing", map[string]any{"op": "test", "path": "/a/missing", "value": nil}},
+		{"copy from missing", map[string]any{"op": "copy", "from": "/missing", "path": "/b"}},
+		{"move from missing", map[string]any{"op": "move", "from": "/missing", "path": "/b"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := ApplyJSONPatch(d, []map[string]any{tc.op}); err == nil {
+				t.Fatalf("%s should fail, got %#v", tc.name, out)
+			}
+		})
+	}
+
+	if _, err := ApplyJSONPatch(d, []map[string]any{
+		{"op": "test", "path": "/n", "value": nil},
+	}); err != nil {
+		t.Fatalf("test /n == null should pass: %v", err)
+	}
+}

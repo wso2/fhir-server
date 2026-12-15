@@ -274,7 +274,13 @@ func jsonPatchGet(doc map[string]any, ptr string) (any, error) {
 	for _, key := range parts {
 		switch v := cur.(type) {
 		case map[string]any:
-			cur = v[key]
+			next, ok := v[key]
+			if !ok {
+				// RFC 6902 §4.2: the target location must exist for test,
+				// copy and move. An absent member is not JSON null.
+				return nil, fmt.Errorf("member %q not found in %q", key, ptr)
+			}
+			cur = next
 		case []any:
 			idx, e := parseIndex(key, len(v))
 			if e != nil {
