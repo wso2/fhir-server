@@ -66,14 +66,17 @@ func TestApplyParam_EmptyNumericValueIgnored(t *testing.T) {
 }
 
 // TestApplyParam_UnknownParamNonFiniteValueNotRejected pins that an unknown
-// param with a value like "Nan" stays on the heuristic path instead of being
-// taken for a number and rejected.
+// param with a value like "Nan" is ignored under lenient Prefer handling
+// instead of being taken for a number and rejected.
 func TestApplyParam_UnknownParamNonFiniteValueNotRejected(t *testing.T) {
 	for _, value := range []string{"Nan", "inf", "Infinity"} {
 		b := &queryBuilder{rt: "Patient", reg: searchparam.NewRegistry()}
 		b.applyParam("nickname", value)
 		if b.err != nil {
 			t.Errorf("nickname=%s: b.err = %v, want nil", value, b.err)
+		}
+		if len(b.args) != 0 {
+			t.Errorf("nickname=%s: args = %v, want none (ignored)", value, b.args)
 		}
 	}
 }
