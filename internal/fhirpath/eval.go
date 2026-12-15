@@ -30,6 +30,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -77,6 +78,8 @@ const (
 type node struct {
 	kind     nodeKind
 	field    string // for kindPath
+	hasIndex bool   // for kindPath: an explicit [n] selector
+	index    int    // for kindPath: the selected element
 	typeName string // for kindOfType, kindWhereResolveIs
 	whereKey string // for kindWhere
 	whereVal string // for kindWhere
@@ -221,9 +224,22 @@ func parseToken(tok string) (node, error) {
 		return node{kind: kindExtension, extURL: url}, nil
 	}
 
-	// Plain field name (may include array index notation like [0] — ignore it)
-	field := strings.SplitN(tok, "[", 2)[0]
-	return node{kind: kindPath, field: field}, nil
+	// Plain field name, optionally with an array index selector such as
+	// Bundle.entry[0].resource. The index selects a single element; without it
+	// the field returns every element.
+	field := tok
+	n := node{kind: kindPath}
+	if i := strings.IndexByte(tok, '['); i >= 0 {
+		if j := strings.IndexByte(tok[i:], ']'); j > 0 {
+			if v, err := strconv.Atoi(tok[i+1 : i+j]); err == nil {
+				field = tok[:i]
+				n.hasIndex = true
+				n.index = v
+			}
+		}
+	}
+	n.field = field
+	return n, nil
 }
 
 func parseWhere(inner string) (node, error) {
@@ -284,7 +300,14 @@ func applyNode(n node, input any) ([]any, error) {
 	switch n.kind {
 
 	case kindPath:
-		return traverseField(input, n.field), nil
+		vals := traverseField(input, n.field)
+		if n.hasIndex {
+			if n.index < 0 || n.index >= len(vals) {
+				return nil, nil
+			}
+			return []any{vals[n.index]}, nil
+		}
+		return vals, nil
 
 	case kindOfType:
 		return filterByType(input, n.typeName), nil
