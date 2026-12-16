@@ -18,6 +18,7 @@ package handler
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -218,6 +219,75 @@ func requireFHIRContent(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// isFHIRMediaType reports whether a Content-Type carries a FHIR resource. An
+// absent Content-Type counts as FHIR JSON, which is the server's default.
+func isFHIRMediaType(ct string) bool {
+	switch ct {
+	case "", "application/fhir+json", "application/json",
+		"application/fhir+xml", "application/xml",
+		"application/fhir+turtle", "text/turtle":
+		return true
+	}
+	return false
+}
+
+// readNativeBinaryBody turns a non-FHIR request body into the Binary resource
+// that holds it: the bytes become `data` and their media type `contentType`.
+func (h *fhirHandler) readNativeBinaryBody(r *http.Request) (map[string]any, error) {
+	r.Body = http.MaxBytesReader(nil, r.Body, h.maxBodyBytes)
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"resourceType": "Binary",
+		"contentType":  contentBase(r),
+		"data":         base64.StdEncoding.EncodeToString(b),
+	}, nil
+}
+
+// writeNativeBinary writes a Binary's decoded content when the client's Accept
+// names the stored content type, per "Serving Binary Resources" in R4. It
+// reports whether it wrote the response; when it did not, the caller falls
+// back to the FHIR representation (#116).
+func writeNativeBinary(w http.ResponseWriter, r *http.Request, resource map[string]any) bool {
+	ct, _ := resource["contentType"].(string)
+	if ct == "" || !acceptsMediaType(r, ct) {
+		return false
+	}
+	encoded, _ := resource["data"].(string)
+	if encoded == "" {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	// A native read is still a read: it carries the same validators as the FHIR
+	// representation and honours a conditional request, so a cached copy is not
+	// re-sent just because the client asked for the stored type.
+	setVersionHeaders(w, resource)
+	if representationNotModified(r, resource) {
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+	return true
+}
+
+// acceptsMediaType reports whether the request's Accept header lists the given
+// media type, ignoring parameters and case.
+func acceptsMediaType(r *http.Request, mediaType string) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept"), ",") {
+		if strings.EqualFold(strings.TrimSpace(strings.SplitN(part, ";", 2)[0]), mediaType) {
+			return true
+		}
+	}
+	return false
+}
+
 // readFHIRBody parses a request body that may be JSON, XML, or Turtle.
 func (h *fhirHandler) readFHIRBody(r *http.Request) (map[string]any, error) {
 	r.Body = http.MaxBytesReader(nil, r.Body, h.maxBodyBytes)
@@ -336,6 +406,9 @@ func (h *fhirHandler) read(w http.ResponseWriter, r *http.Request) {
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
 		handleError(w, r, err)
+		return
+	}
+	if rt == "Binary" && writeNativeBinary(w, r, resource) {
 		return
 	}
 	writeRead(w, r, resource)
@@ -738,14 +811,25 @@ func (h *fhirHandler) everything(w http.ResponseWriter, r *http.Request) {
 func (h *fhirHandler) create(w http.ResponseWriter, r *http.Request) {
 	rt := chi.URLParam(r, "resourceType")
 
-	if !requireFHIRContent(w, r) {
-		return
-	}
-
-	body, err := h.readFHIRBody(r)
-	if err != nil {
-		writeBodyError(w, "invalid JSON: ", err)
-		return
+	var body map[string]any
+	var err error
+	if rt == "Binary" && !isFHIRMediaType(contentBase(r)) {
+		// Native Binary: a non-FHIR Content-Type carries the bytes themselves,
+		// which become the Binary content (#116).
+		body, err = h.readNativeBinaryBody(r)
+		if err != nil {
+			writeBodyError(w, "invalid binary body: ", err)
+			return
+		}
+	} else {
+		if !requireFHIRContent(w, r) {
+			return
+		}
+		body, err = h.readFHIRBody(r)
+		if err != nil {
+			writeBodyError(w, "invalid JSON: ", err)
+			return
+		}
 	}
 
 	if bodyRT, ok := body["resourceType"].(string); ok && bodyRT != "" && bodyRT != rt {
