@@ -96,9 +96,9 @@ Anything other than three parts returns `400`, and the message tells you the exp
 
 :::warning
 `_has` has three restrictions: the inner parameter takes **no modifiers**, `_has` cannot be
-**nested** inside another `_has`, and the inner parameter cannot itself be a chain. If the inner
-condition cannot be built, the whole `_has` is dropped rather than erroring — which *widens* the
-result set. Verify a `_has` query returns what you expect before relying on it.
+**nested** inside another `_has`, and the inner parameter cannot itself be a chain. A `_has` that
+uses any of these fails with `400`, as does one whose reference parameter is not a reference search
+parameter on the source type.
 :::
 
 ## Including related resources

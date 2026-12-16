@@ -744,6 +744,21 @@ func (b *queryBuilder) applyHas(modifier, value string) {
 	}
 	sourceType, refParam, valueParam := parts[0], parts[1], parts[2]
 
+	// Fail closed on forms the inner predicate cannot express. Without these
+	// checks a modifier or a nested _has ends up inside the param name
+	// (e.g. "code:not") and a misnamed refParam matches no sp_reference rows,
+	// so the search silently returns the wrong resources instead of an error.
+	if strings.Contains(valueParam, ":") || strings.Contains(valueParam, ".") {
+		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("_has inner parameter %q is not supported: modifiers, chains and nested _has are not allowed inside _has", valueParam)}
+		return
+	}
+	if b.reg != nil {
+		if def, ok := b.reg.Lookup(sourceType, refParam); !ok || def.ParamType != "reference" {
+			b.err = &InvalidParamError{Msg: fmt.Sprintf("_has: %q is not a reference search parameter on %s", refParam, sourceType)}
+			return
+		}
+	}
+
 	// Build the inner predicate for valueParam=value on sourceType, shadowing
 	// the outer 'r' alias with the source resource row. suppressDirectDrive so a
 	// numeric valueParam is not mistaken for a direct-drive candidate (this is a
