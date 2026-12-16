@@ -22,6 +22,25 @@ import (
 	"testing"
 )
 
+// TestApplyHasIgnoresEmptyValue checks that an empty _has value is ignored,
+// like any empty search parameter, even when the key would otherwise fail.
+func TestApplyHasIgnoresEmptyValue(t *testing.T) {
+	reg := paramSweepRegistry()
+	for _, key := range []string{
+		"_has:Observation:subject:code",
+		"_has:Observation:subject:code:not",
+		"_has:Observation:code:code",
+	} {
+		b := &queryBuilder{rt: "Patient", reg: reg}
+		b.writeBase()
+		before := b.where.String()
+		b.applyParam(key, "")
+		if b.err != nil || b.where.String() != before {
+			t.Errorf("%s with an empty value: err=%v, predicate added=%v", key, b.err, b.where.String() != before)
+		}
+	}
+}
+
 // TestApplyHasFailsClosed checks that _has forms the inner predicate cannot
 // express fail the search instead of building a predicate that silently
 // returns the wrong resources.

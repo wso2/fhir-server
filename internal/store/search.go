@@ -744,6 +744,11 @@ func (b *queryBuilder) applyHas(modifier, value string) {
 	}
 	sourceType, refParam, valueParam := parts[0], parts[1], parts[2]
 
+	// FHIR R4 search: an empty parameter is ignored, whatever its key.
+	if strings.TrimSpace(value) == "" {
+		return
+	}
+
 	// Fail closed on forms the inner predicate cannot express. Without these
 	// checks a modifier or a nested _has ends up inside the param name
 	// (e.g. "code:not") and a misnamed refParam matches no sp_reference rows,
