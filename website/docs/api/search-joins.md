@@ -121,13 +121,19 @@ curl -sS "http://localhost:9090/fhir/r4/Observation?code=http://loinc.org%7C8867
 Included resources appear after the matches with `search.mode = "include"`; matches carry
 `search.mode = "match"`.
 
-:::warning
-`_include` and `_revinclude` are currently **coarse**: the parameter *value* is not interpreted, so
-any value pulls in **every** forward reference (`_include`) or **every** reverse reference
-(`_revinclude`) of the matched resources, one hop deep. You cannot restrict an include to a single
-reference parameter or target type, and `_include=Observation:subject` behaves exactly like
-`_include=*`.
+Each value names the reference to follow, as `Source:param` or `Source:param:Target`:
 
+- `_include=Observation:subject` adds only the resources the matches point at through `subject`.
+  `_include=Observation:performer:Practitioner` also restricts the target type.
+- `_revinclude=Provenance:target` adds only the Provenance resources that point at the matches
+  through `target`.
+- `Source:*` follows every reference parameter of `Source`, and `*` follows every reference.
+
+A value whose `param` is not a reference search parameter on `Source`, or that is not in one of
+these forms, fails the search with `400`. An `_include` whose `Source` is not the type being
+searched, or a `_revinclude` whose `Target` is not that type, adds nothing.
+
+:::warning
 The `:iterate` and `:recurse` modifiers are not supported, and using them
 (`_include:iterate=…`) silently resolves **no includes at all**. Omit the modifier.
 :::
