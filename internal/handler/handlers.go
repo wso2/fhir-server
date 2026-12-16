@@ -338,8 +338,7 @@ func (h *fhirHandler) read(w http.ResponseWriter, r *http.Request) {
 		handleError(w, r, err)
 		return
 	}
-	setVersionHeaders(w, resource)
-	writeFHIR(w, r, http.StatusOK, resource)
+	writeRead(w, r, resource)
 }
 
 // ─── VRead ────────────────────────────────────────────────────────────────────
@@ -358,8 +357,7 @@ func (h *fhirHandler) vread(w http.ResponseWriter, r *http.Request) {
 		handleError(w, r, err)
 		return
 	}
-	setVersionHeaders(w, resource)
-	writeFHIR(w, r, http.StatusOK, resource)
+	writeRead(w, r, resource)
 }
 
 // ─── Search ───────────────────────────────────────────────────────────────────
@@ -1567,6 +1565,9 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			"conditionalCreate": true,
 			"conditionalUpdate": true,
 			"conditionalDelete": "single",
+			// full-support: read and vread honour both If-None-Match and
+			// If-Modified-Since (FHIR R4 conditionalRead).
+			"conditionalRead": "full-support",
 			// References may be stored as literal "Type/id" or as logical
 			// (identifier-based) references; both are indexed by sp_reference.
 			// "enforced" is advertised when the store verifies referential
@@ -2078,11 +2079,126 @@ func versionFromMeta(resource map[string]any) string {
 // setVersionHeaders sets ETag and, from meta.lastUpdated, Last-Modified.
 func setVersionHeaders(w http.ResponseWriter, resource map[string]any) {
 	w.Header().Set("ETag", fmt.Sprintf(`W/"%s"`, versionFromMeta(resource)))
+	if modified, ok := resourceModTime(resource); ok {
+		w.Header().Set("Last-Modified", modified.Format(http.TimeFormat))
+	}
+}
+
+// writeRead writes a read or vread. When If-None-Match or If-Modified-Since
+// selects the representation already cached by the client, the response is
+// 304 Not Modified with the same validators a 200 would have carried and no
+// body (FHIR R4 http.html#cread, RFC 9110 §13.1.2–13.1.3).
+func writeRead(w http.ResponseWriter, r *http.Request, resource map[string]any) {
+	setVersionHeaders(w, resource)
+	if representationNotModified(r, resource) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	writeFHIR(w, r, http.StatusOK, resource)
+}
+
+// representationNotModified reports whether a conditional GET/HEAD is
+// satisfied by resource. If-None-Match, when present, replaces
+// If-Modified-Since: a list of entity-tags is compared weakly to the
+// representation's version, and a lone "*" matches any current
+// representation. If-Modified-Since matches when Last-Modified is at or
+// before the given HTTP-date. An invalid date, or a resource with no
+// meta.lastUpdated, leaves the condition unevaluated.
+func representationNotModified(r *http.Request, resource map[string]any) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if header, ok := ifNoneMatchHeader(r); ok {
+		return ifNoneMatchNotModified(header, versionFromMeta(resource))
+	}
+	return modifiedSinceNotModified(r.Header.Get("If-Modified-Since"), resource)
+}
+
+func ifNoneMatchHeader(r *http.Request) (string, bool) {
+	vals := r.Header.Values("If-None-Match")
+	if len(vals) == 0 {
+		return "", false
+	}
+	joined := strings.TrimSpace(strings.Join(vals, ","))
+	if joined == "" {
+		return "", false
+	}
+	return joined, true
+}
+
+// ifNoneMatchNotModified reports whether header weakly matches versionID.
+// A "*" that is the only tag matches. "*" mixed with other tags is ignored
+// so a non-compliant list cannot suppress a newer representation.
+func ifNoneMatchNotModified(header, versionID string) bool {
+	sawTag := false
+	sawStar := false
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if part == "*" {
+			sawStar = true
+			continue
+		}
+		sawTag = true
+		if opaque, ok := entityTagOpaque(part); ok && opaque == versionID {
+			return true
+		}
+	}
+	return sawStar && !sawTag
+}
+
+// entityTagOpaque returns the version id inside an entity-tag. The weak
+// prefix is exactly "W/" (case-sensitive). Quoted tags (W/"1", "1") and the
+// unquoted forms accepted on If-Match (W/1, 1) are recognized.
+func entityTagOpaque(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "W/") {
+		s = strings.TrimSpace(s[len("W/"):])
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	if s == "" || strings.ContainsAny(s, "\" \t") {
+		return "", false
+	}
+	return s, true
+}
+
+// modifiedSinceNotModified reports whether meta.lastUpdated, at HTTP-date
+// resolution, is earlier than or equal to header. Invalid dates and missing
+// modification times do not match.
+func modifiedSinceNotModified(header string, resource map[string]any) bool {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return false
+	}
+	since, err := http.ParseTime(header)
+	if err != nil {
+		return false
+	}
+	modified, ok := resourceModTime(resource)
+	if !ok {
+		return false
+	}
+	return !modified.After(since)
+}
+
+// resourceModTime is meta.lastUpdated truncated to one second in UTC, which
+// is the resolution of the Last-Modified header. Truncating before compare
+// keeps If-Modified-Since aligned with the validator this server sends.
+func resourceModTime(resource map[string]any) (time.Time, bool) {
 	meta, _ := resource["meta"].(map[string]any)
 	lastUpdated, _ := meta["lastUpdated"].(string)
-	if t, err := time.Parse(time.RFC3339Nano, lastUpdated); err == nil {
-		w.Header().Set("Last-Modified", t.UTC().Format(http.TimeFormat))
+	if lastUpdated == "" {
+		return time.Time{}, false
 	}
+	t, err := time.Parse(time.RFC3339Nano, lastUpdated)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC().Truncate(time.Second), true
 }
 
 // setWriteHeaders sets ETag, Last-Modified and the versioned Location for a
