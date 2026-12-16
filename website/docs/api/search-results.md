@@ -232,10 +232,12 @@ An unsupported operator is rejected with `400`:
 :::warning
 `_filter` is partially implemented. Known gaps: the `pr` (present) operator does not work as
 specified; `ew` (ends with) is rejected; `re`, `in`, `ni`, `ap`, `sa`, and `eb` are not implemented;
-and `and`/`or` are combined left to right rather than with `and` binding tighter than `or`. Group
-conditions into separate parameters, or express them with ordinary search parameters, when precedence
-matters.
+and the `not` keyword is not supported.
 :::
+
+`and` binds tighter than `or`, and parentheses group conditions:
+`gender eq male or (gender eq female and active eq false)`. An expression that cannot be parsed in
+full, such as an unbalanced parenthesis or a dangling `and`, is rejected with `400`.
 
 ## Not currently functional
 

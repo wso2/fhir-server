@@ -16,22 +16,43 @@
 
 package store
 
+import (
+	"fmt"
+	"strings"
+)
+
 // applyFilter parses a FHIR _filter expression and applies the resulting
-// predicates to the query builder. The supported grammar subset is:
+// predicate to the query builder. The supported grammar subset is:
 //
-//	expr     = term (('and'|'or') term)*
-//	term     = param op value | param 'pr' | '(' expr ')'
-//	op       = 'eq'|'ne'|'co'|'sw'|'ew'|'gt'|'lt'|'ge'|'le'
+//	expr     = andExpr ('or' andExpr)*
+//	andExpr  = primary ('and' primary)*
+//	primary  = '(' expr ')' | term
+//	term     = param op value | param 'pr' ['true']
+//	op       = 'eq'|'ne'|'co'|'sw'|'gt'|'lt'|'ge'|'le'
 //
+// 'and' binds tighter than 'or', as the _filter grammar requires.
 // 'eq' maps to the default search; 'co' maps to the :contains modifier;
 // 'sw' maps to the default string prefix; 'ne' maps to :not; 'gt'/'lt'/
 // 'ge'/'le' are passed as FHIR date/number comparator prefixes.
-// 'pr' checks for :missing=false. 'or' is implemented as an OR join.
+// 'pr' checks for :missing=false.
 //
-// Unsupported constructs set b.err with an UnsupportedParamError.
+// Unsupported or malformed constructs set b.err with an UnsupportedParamError
+// rather than dropping part of the expression.
 func (b *queryBuilder) applyFilter(expr string) {
+	if strings.TrimSpace(expr) == "" {
+		return // an empty search parameter is ignored
+	}
 	p := &filterParser{input: expr, b: b}
-	p.parseExpr()
+	cond := p.parseExpr()
+	if b.err != nil {
+		return
+	}
+	p.skipWS()
+	if p.pos < len(p.input) {
+		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("_filter: unexpected %q", p.input[p.pos:])}
+		return
+	}
+	b.and(cond)
 }
 
 type filterParser struct {
@@ -58,62 +79,74 @@ func (p *filterParser) consume(n int) {
 	p.pos += n
 }
 
-// parseExpr handles the top-level and/or joining.
-func (p *filterParser) parseExpr() {
-	var ors []string
-
-	first := p.parseTerm()
-	if first != "" {
-		ors = append(ors, first)
+// keyword consumes kw ("and" / "or") when it is the next word.
+func (p *filterParser) keyword(kw string) bool {
+	rest := p.peek()
+	if !strings.HasPrefix(rest, kw) {
+		return false
 	}
-
-	for {
-		p.skipWS()
-		rest := p.peek()
-		if len(rest) >= 3 && rest[:3] == "and" && (len(rest) == 3 || rest[3] == ' ') {
-			p.consume(3)
-			term := p.parseTerm()
-			if term != "" {
-				// AND: add directly to the query builder
-				if len(ors) > 0 {
-					// commit accumulated OR first
-					p.commitOr(ors)
-					ors = ors[:0]
-				}
-				p.b.and(term)
-			}
-		} else if len(rest) >= 2 && rest[:2] == "or" && (len(rest) == 2 || rest[2] == ' ') {
-			p.consume(2)
-			term := p.parseTerm()
-			if term != "" {
-				ors = append(ors, term)
-			}
-		} else {
-			break
+	if len(rest) > len(kw) {
+		switch rest[len(kw)] {
+		case ' ', '\t', '(':
+		default:
+			return false
 		}
 	}
-	if len(ors) > 0 {
-		p.commitOr(ors)
-	}
+	p.consume(len(kw))
+	return true
 }
 
-func (p *filterParser) commitOr(conds []string) {
-	if len(conds) == 0 {
-		return
+// parseExpr parses an 'or' of andExprs and returns its SQL condition.
+func (p *filterParser) parseExpr() string {
+	parts := []string{p.parseAnd()}
+	for p.b.err == nil && p.keyword("or") {
+		parts = append(parts, p.parseAnd())
 	}
-	if len(conds) == 1 {
-		p.b.and(conds[0])
-		return
+	return joinConds(parts, " OR ")
+}
+
+// parseAnd parses an 'and' of primaries and returns its SQL condition.
+func (p *filterParser) parseAnd() string {
+	parts := []string{p.parsePrimary()}
+	for p.b.err == nil && p.keyword("and") {
+		parts = append(parts, p.parsePrimary())
 	}
-	joined := "("
-	for i, c := range conds {
-		if i > 0 {
-			joined += " OR "
+	return joinConds(parts, " AND ")
+}
+
+// parsePrimary parses a parenthesised expression or a single term. A term
+// that yields no condition fails the search instead of being dropped, which
+// would silently widen (under 'and') or change (under 'or') the result.
+func (p *filterParser) parsePrimary() string {
+	if p.b.err != nil {
+		return ""
+	}
+	if strings.HasPrefix(p.peek(), "(") {
+		p.consume(1)
+		cond := p.parseExpr()
+		if p.b.err != nil {
+			return ""
 		}
-		joined += c
+		if !strings.HasPrefix(p.peek(), ")") {
+			p.b.err = &UnsupportedParamError{Msg: "_filter: missing closing parenthesis"}
+			return ""
+		}
+		p.consume(1)
+		return cond
 	}
-	joined += ")"
-	p.b.and(joined)
+	cond := p.parseTerm()
+	if cond == "" && p.b.err == nil {
+		p.b.err = &UnsupportedParamError{Msg: fmt.Sprintf("_filter: cannot evaluate the expression near %q", p.peek())}
+	}
+	return cond
+}
+
+// joinConds joins conditions with sep, parenthesised when there is more than one.
+func joinConds(conds []string, sep string) string {
+	if len(conds) == 1 {
+		return conds[0]
+	}
+	return "(" + strings.Join(conds, sep) + ")"
 }
 
 // parseTerm handles a single predicate: param op value, param pr, or (expr).
@@ -149,6 +182,12 @@ func (p *filterParser) parseTerm() string {
 
 	// pr (present): maps to :missing=false.
 	if op == "pr" {
+		if rest := p.peek(); strings.HasPrefix(rest, "true") && (len(rest) == 4 || rest[4] == ' ' || rest[4] == ')') {
+			p.consume(4)
+		} else if strings.HasPrefix(rest, "false") {
+			p.b.err = &UnsupportedParamError{Msg: "_filter operator pr false is not supported"}
+			return ""
+		}
 		cond, ok := p.b.buildExistsForValue(param, "missing", "false")
 		if !ok {
 			return ""
@@ -195,11 +234,11 @@ func (p *filterParser) parseTerm() string {
 	return ""
 }
 
-// readToken reads a run of non-whitespace, non-operator chars.
+// readToken reads a run of characters up to whitespace or a closing parenthesis.
 func (p *filterParser) readToken() string {
 	p.skipWS()
 	start := p.pos
-	for p.pos < len(p.input) && p.input[p.pos] != ' ' && p.input[p.pos] != '\t' {
+	for p.pos < len(p.input) && p.input[p.pos] != ' ' && p.input[p.pos] != '\t' && p.input[p.pos] != ')' {
 		p.pos++
 	}
 	return p.input[start:p.pos]
