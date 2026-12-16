@@ -107,6 +107,10 @@ func run() error {
 			"(set FHIR_CREATE_TABLES=true or database.createTables to create them)")
 	}
 
+	// schema.sql cannot widen indexes that already exist on an upgraded
+	// database, so tell the operator when the numeric upgrade script is due.
+	db.WarnOutdatedNumericIndexes(ctx, pool)
+
 	// Seed standard FHIR R4 search parameters (idempotent — ON CONFLICT DO NOTHING)
 	if err := seed.SeedSearchParams(ctx, pool); err != nil {
 		slog.Warn("search param seed failed (non-fatal)", "err", err)
