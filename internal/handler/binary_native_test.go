@@ -180,3 +180,162 @@ func TestRead_BinaryNativeConditional(t *testing.T) {
 		t.Errorf("ETag on 304 = %q, want %q", got, etag)
 	}
 }
+
+// The parameters of a native Content-Type describe the bytes, so they are kept
+// on the resource rather than dropped with the base type.
+func TestCreate_NativeBinaryKeepsContentTypeParameters(t *testing.T) {
+	var stored map[string]any
+	ms := &mockStore{createFn: func(_ context.Context, _ string, body map[string]any) (map[string]any, error) {
+		stored = body
+		out := map[string]any{"id": "b1"}
+		for k, v := range body {
+			out[k] = v
+		}
+		return out, nil
+	}}
+
+	req := httptest.NewRequest(http.MethodPost, "/fhir/r4/Binary", strings.NewReader("caf\xe9"))
+	req.Header.Set("Content-Type", "text/plain; charset=iso-8859-1")
+	w := httptest.NewRecorder()
+	newRouter(ms).ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("want 201, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := stored["contentType"]; got != "text/plain; charset=iso-8859-1" {
+		t.Errorf("contentType = %v, want the full media type with its charset", got)
+	}
+}
+
+// A stored type with parameters still matches an Accept that names only the
+// base type, and the response carries the full stored type.
+func TestRead_BinaryNativeAcceptsBaseTypeOfParameterisedContentType(t *testing.T) {
+	ms := &mockStore{readFn: func(_ context.Context, _, _ string) (map[string]any, error) {
+		return map[string]any{
+			"resourceType": "Binary",
+			"id":           "b1",
+			"contentType":  "text/plain; charset=iso-8859-1",
+			"data":         base64.StdEncoding.EncodeToString([]byte("hello")),
+		}, nil
+	}}
+
+	req := httptest.NewRequest(http.MethodGet, "/fhir/r4/Binary/b1", nil)
+	req.Header.Set("Accept", "text/plain")
+	w := httptest.NewRecorder()
+	newRouter(ms).ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "text/plain; charset=iso-8859-1" {
+		t.Errorf("Content-Type = %q, want the stored media type with its charset", ct)
+	}
+	if got := w.Body.String(); got != "hello" {
+		t.Errorf("body = %q, want the decoded content", got)
+	}
+}
+
+// A Binary whose own content is FHIR is served as the Binary resource when the
+// client asks for a FHIR type, not as the bytes it holds.
+func TestRead_BinaryWithFHIRContentTypeStaysFHIR(t *testing.T) {
+	inner := []byte(`{"resourceType":"Patient","id":"p1"}`)
+	ms := &mockStore{readFn: func(_ context.Context, _, _ string) (map[string]any, error) {
+		return map[string]any{
+			"resourceType": "Binary",
+			"id":           "b1",
+			"contentType":  "application/fhir+json",
+			"data":         base64.StdEncoding.EncodeToString(inner),
+		}, nil
+	}}
+
+	req := httptest.NewRequest(http.MethodGet, "/fhir/r4/Binary/b1", nil)
+	req.Header.Set("Accept", "application/fhir+json")
+	w := httptest.NewRecorder()
+	newRouter(ms).ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeJSON(t, w)
+	if body["resourceType"] != "Binary" {
+		t.Errorf("want the Binary resource for a FHIR Accept, got %v", body["resourceType"])
+	}
+}
+
+// A request may carry Accept in several header fields, and the native type in
+// any of them selects the stored bytes.
+func TestRead_BinaryNativeAcrossSeparateAcceptFields(t *testing.T) {
+	ms := &mockStore{readFn: func(_ context.Context, _, _ string) (map[string]any, error) {
+		return map[string]any{
+			"resourceType": "Binary",
+			"id":           "b1",
+			"contentType":  "text/plain",
+			"data":         base64.StdEncoding.EncodeToString([]byte("hello")),
+		}, nil
+	}}
+
+	req := httptest.NewRequest(http.MethodGet, "/fhir/r4/Binary/b1", nil)
+	req.Header.Add("Accept", "application/fhir+json")
+	req.Header.Add("Accept", "text/plain")
+	w := httptest.NewRecorder()
+	newRouter(ms).ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := w.Body.String(); got != "hello" {
+		t.Errorf("body = %q, want the decoded content from the second Accept field", got)
+	}
+}
+
+// q=0 excludes a media type, so a native type sent that way falls back to the
+// FHIR representation.
+func TestRead_BinaryNativeZeroQualityFallsBackToFHIR(t *testing.T) {
+	ms := &mockStore{readFn: func(_ context.Context, _, _ string) (map[string]any, error) {
+		return map[string]any{
+			"resourceType": "Binary",
+			"id":           "b1",
+			"contentType":  "text/plain",
+			"data":         base64.StdEncoding.EncodeToString([]byte("hello")),
+		}, nil
+	}}
+
+	req := httptest.NewRequest(http.MethodGet, "/fhir/r4/Binary/b1", nil)
+	req.Header.Set("Accept", "application/fhir+json, text/plain;q=0")
+	w := httptest.NewRecorder()
+	newRouter(ms).ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeJSON(t, w)
+	if body["resourceType"] != "Binary" {
+		t.Errorf("want the Binary resource when the native type is excluded by q=0, got %v", body["resourceType"])
+	}
+}
+
+// An explicit _format names the representation the client wants and outranks
+// Accept, so it is honoured instead of the native content.
+func TestRead_BinaryFormatOverrideWinsOverNativeAccept(t *testing.T) {
+	ms := &mockStore{readFn: func(_ context.Context, _, _ string) (map[string]any, error) {
+		return map[string]any{
+			"resourceType": "Binary",
+			"id":           "b1",
+			"contentType":  "text/plain",
+			"data":         base64.StdEncoding.EncodeToString([]byte("hello")),
+		}, nil
+	}}
+
+	req := httptest.NewRequest(http.MethodGet, "/fhir/r4/Binary/b1?_format=json", nil)
+	req.Header.Set("Accept", "text/plain")
+	w := httptest.NewRecorder()
+	newRouter(ms).ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeJSON(t, w)
+	if body["resourceType"] != "Binary" {
+		t.Errorf("want the Binary resource for _format=json, got %v", body["resourceType"])
+	}
+}
