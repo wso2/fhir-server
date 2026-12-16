@@ -64,6 +64,9 @@ func TestConformance_CapabilityStatement(t *testing.T) {
 	if patient["conditionalCreate"] != true {
 		t.Errorf("Patient.conditionalCreate: got %v, want true", patient["conditionalCreate"])
 	}
+	if patient["conditionalRead"] != "full-support" {
+		t.Errorf("Patient.conditionalRead: got %v, want full-support", patient["conditionalRead"])
+	}
 	if sp, _ := patient["searchParam"].([]any); len(sp) == 0 {
 		t.Error("Patient.searchParam should be enumerated")
 	}

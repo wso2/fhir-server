@@ -414,11 +414,12 @@ Entries may also carry `request.ifNoneExist`, `request.ifMatch`, and conditional
 | Header | Behaviour |
 | --- | --- |
 | `Content-Type` | The negotiated FHIR media type |
-| `ETag` | Weak validator, `W/"{versionId}"`. Returned on read, create, update, patch, and conditional create/update — not on versioned read, search, or history |
+| `ETag` | Weak validator, `W/"{versionId}"`. Returned on read, vread, create, update, patch, and conditional create/update — not on search or history |
+| `Last-Modified` | `meta.lastUpdated` at HTTP-date resolution, on the same interactions as `ETag` when `meta.lastUpdated` is present |
 | `Location` | On create, the new resource's versioned URL |
 
-`Last-Modified` is not sent, and conditional reads (`If-None-Match`, `If-Modified-Since`) are not
-evaluated — every read returns a full body. Use `meta.lastUpdated` or the `_lastUpdated` search
-parameter to detect change.
+A read or vread that sends `If-None-Match` or `If-Modified-Since` returns `304 Not Modified` with
+those validators and no body when the cached representation is still current. See
+[Conditional read](./conditional.md#conditional-read).
 
 Errors are returned as an `OperationOutcome` whenever the response can be represented as FHIR.
