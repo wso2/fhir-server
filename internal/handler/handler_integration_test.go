@@ -834,6 +834,79 @@ func TestIntegration_TypeHistory_Pagination(t *testing.T) {
 	}
 }
 
+func TestIntegration_InstanceHistory_SinceCountPage(t *testing.T) {
+	srv := newRealServer(t)
+	id, _ := iCreate(t, srv, "Patient", map[string]any{"resourceType": "Patient", "active": true})
+	for i, active := range []bool{false, true} {
+		resp := iDo(t, srv, http.MethodPut, "/fhir/r4/Patient/"+id, map[string]any{
+			"resourceType": "Patient", "id": id, "active": active,
+		})
+		body := iJSON(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("update %d: want 200, got %d: %v", i, resp.StatusCode, body)
+		}
+	}
+	other, _ := iCreate(t, srv, "Patient", map[string]any{"resourceType": "Patient"})
+
+	resp := iDo(t, srv, http.MethodGet, "/fhir/r4/Patient/"+id+"/_history?_count=1&_page=1", nil)
+	bundle := iJSON(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("want 200, got %d: %v", resp.StatusCode, bundle)
+	}
+	if total, _ := bundle["total"].(float64); total != 3 {
+		t.Fatalf("total = %v, want 3 versions of %s", bundle["total"], id)
+	}
+	entries, _ := bundle["entry"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("page 1 entries = %d, want 1", len(entries))
+	}
+	if v := historyVersion(entries[0]); v != "3" {
+		t.Errorf("page 1 version = %q, want 3 (newest)", v)
+	}
+	rels := linkRels(bundle)
+	for _, rel := range []string{"self", "first", "last", "next"} {
+		if !strings.Contains(rels[rel], "/Patient/"+id+"/_history") {
+			t.Errorf("%s = %q, want this instance", rel, rels[rel])
+		}
+	}
+	if !strings.Contains(rels["next"], "_count=1") || !strings.Contains(rels["next"], "_page=2") {
+		t.Errorf("next = %q, want _count=1&_page=2", rels["next"])
+	}
+
+	resp = iDo(t, srv, http.MethodGet, "/fhir/r4/Patient/"+id+"/_history?_count=1&_page=2", nil)
+	page2 := iJSON(t, resp)
+	e2, _ := page2["entry"].([]any)
+	if len(e2) != 1 || historyVersion(e2[0]) != "2" {
+		t.Fatalf("page 2 = %v, want version 2", page2["entry"])
+	}
+
+	resp = iDo(t, srv, http.MethodGet, "/fhir/r4/Patient/"+other+"/_history", nil)
+	otherBundle := iJSON(t, resp)
+	if total, _ := otherBundle["total"].(float64); total != 1 {
+		t.Errorf("other patient history total = %v, want 1", otherBundle["total"])
+	}
+
+	future := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	resp = iDo(t, srv, http.MethodGet, "/fhir/r4/Patient/"+id+"/_history?_since="+future, nil)
+	sinceFuture := iJSON(t, resp)
+	if total, _ := sinceFuture["total"].(float64); total != 0 {
+		t.Errorf("_since future total = %v, want 0", sinceFuture["total"])
+	}
+	resp = iDo(t, srv, http.MethodGet, "/fhir/r4/Patient/"+id+"/_history?_since=2000-01-01T00:00:00Z", nil)
+	sincePast := iJSON(t, resp)
+	if total, _ := sincePast["total"].(float64); total != 3 {
+		t.Errorf("_since past total = %v, want 3", sincePast["total"])
+	}
+}
+
+func historyVersion(entry any) string {
+	em, _ := entry.(map[string]any)
+	res, _ := em["resource"].(map[string]any)
+	meta, _ := res["meta"].(map[string]any)
+	v, _ := meta["versionId"].(string)
+	return v
+}
+
 // ─── $everything ──────────────────────────────────────────────────────────────
 
 func TestIntegration_Everything(t *testing.T) {
