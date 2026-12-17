@@ -736,6 +736,10 @@ func (h *fhirHandler) everything(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// errWriteRejected tells ConditionalCreate that enforceWrite already wrote the
+// HTTP response. The handler must not write another.
+var errWriteRejected = errors.New("write rejected")
+
 // ─── Create ───────────────────────────────────────────────────────────────────
 
 func (h *fhirHandler) create(w http.ResponseWriter, r *http.Request) {
@@ -767,39 +771,54 @@ func (h *fhirHandler) create(w http.ResponseWriter, r *http.Request) {
 	// Conditional create (If-None-Exist): create only if no existing resource
 	// matches the query. One match → return it (200, no create); many → 412.
 	// A present but blank header gets a 400, not a plain create.
+	//
+	// The match and the insert share one transaction. Doing them as separate
+	// store calls checked out two pool connections, so two POSTs with the same
+	// If-None-Exist could both observe zero rows and both insert.
 	if ifne := r.Header.Values("If-None-Exist"); len(ifne) > 0 {
 		query, err := store.IfNoneExistQuery(ifne[0])
 		if err != nil {
 			operationOutcome(w, http.StatusBadRequest, "error", "invalid", err.Error())
 			return
 		}
-		existingID, count, err := h.store.ConditionalMatch(r.Context(), rt, query)
+		resource, created, err := h.store.ConditionalCreate(r.Context(), rt, query, body, func() error {
+			if h.enforceWrite(w, r, body) {
+				return errWriteRejected
+			}
+			return nil
+		})
 		if err != nil {
+			if errors.Is(err, errWriteRejected) {
+				return
+			}
 			if writeSearchParamError(w, err) {
 				return
 			}
-			slog.Error("conditional create match failed", "resourceType", rt, "err", err)
-			operationOutcome(w, http.StatusInternalServerError, "error", "exception", "conditional match failed")
-			return
-		}
-		switch {
-		case count > 1:
-			operationOutcome(w, http.StatusPreconditionFailed, "error", "conflict",
-				fmt.Sprintf("If-None-Exist matched %d resources", count))
-			return
-		case count == 1:
-			existing, err := h.store.Read(r.Context(), rt, existingID)
-			if err != nil {
-				handleError(w, r, err)
+			var multi store.MultipleMatchesError
+			if errors.As(err, &multi) {
+				operationOutcome(w, http.StatusPreconditionFailed, "error", "conflict", multi.Error())
 				return
 			}
-			slog.Debug("conditional create matched existing resource", "resourceType", rt, "id", existingID)
-			w.Header().Set("Location", fmt.Sprintf("%s/%s/%s", h.tenantBaseURL(r.Context()), rt, existingID))
-			setVersionHeaders(w, existing)
-			writeWriteResult(w, r, http.StatusOK, existing)
+			slog.Error("conditional create failed", "resourceType", rt, "err", err)
+			internalError(w, r, err)
 			return
 		}
-		// count == 0 → fall through to a normal create.
+		if !created {
+			existingID, _ := resource["id"].(string)
+			slog.Debug("conditional create matched existing resource", "resourceType", rt, "id", existingID)
+			w.Header().Set("Location", fmt.Sprintf("%s/%s/%s", h.tenantBaseURL(r.Context()), rt, existingID))
+			setVersionHeaders(w, resource)
+			writeWriteResult(w, r, http.StatusOK, resource)
+			return
+		}
+		if rt == "SearchParameter" {
+			if err := h.store.SyncSearchParameter(r.Context(), resource); err != nil {
+				_ = err
+			}
+		}
+		h.setWriteHeaders(w, r, rt, resource)
+		writeWriteResult(w, r, http.StatusCreated, resource)
+		return
 	}
 
 	if stop := h.enforceWrite(w, r, body); stop {

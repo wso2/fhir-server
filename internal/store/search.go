@@ -99,6 +99,23 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	if sp.Page > math.MaxInt/sp.PageSize {
 		return SearchResult{}, &InvalidParamError{Msg: fmt.Sprintf("_page %d is too large", sp.Page)}
 	}
+	return s.searchUsing(ctx, nil, sp)
+}
+
+// searchUsing runs a search on q. A nil q acquires a tenant-scoped connection.
+// A transaction (pgx.Tx) is used as-is so conditional create can match and
+// insert on the same connection that holds the advisory lock; that transaction
+// must already have the tenant set.
+func (s *Store) searchUsing(ctx context.Context, q querier, sp SearchParams) (SearchResult, error) {
+	if sp.Page <= 0 {
+		sp.Page = 1
+	}
+	if sp.PageSize <= 0 {
+		sp.PageSize = s.tuning.DefaultPageSize
+	}
+	if sp.Page > math.MaxInt/sp.PageSize {
+		return SearchResult{}, &InvalidParamError{Msg: fmt.Sprintf("_page %d is too large", sp.Page)}
+	}
 	offset := (sp.Page - 1) * sp.PageSize
 
 	// Parse _include / _revinclude up front so a malformed value fails the
@@ -125,7 +142,13 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	// _list=<id>: resolve the named List resource and inject its entry IDs as
 	// additional _id filters so only listed resources are returned.
 	if listIDs, ok := sp.Params["_list"]; ok && len(listIDs) > 0 {
-		ids, err := s.resolveListIDs(ctx, listIDs)
+		var ids []string
+		var err error
+		if tx, ok := q.(pgx.Tx); ok {
+			ids, err = s.resolveListIDsInTx(ctx, tx, listIDs)
+		} else {
+			ids, err = s.resolveListIDs(ctx, listIDs)
+		}
 		if err != nil {
 			return SearchResult{}, err
 		}
@@ -159,14 +182,17 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 		return SearchResult{}, b.err
 	}
 
-	// Acquire a tenant-scoped connection for the search query. _include /
-	// _revinclude below resolve on their own connection (resolveIncludes),
-	// so this one is released as soon as the primary result set is fetched.
-	c, err := s.tenantConn(ctx)
-	if err != nil {
-		return SearchResult{}, err
+	if q == nil {
+		// Acquire a tenant-scoped connection for the search query. _include /
+		// _revinclude below resolve on their own connection (resolveIncludes),
+		// so this one is released as soon as the primary result set is fetched.
+		c, err := s.tenantConn(ctx)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		defer c.Release()
+		q = c
 	}
-	defer c.Release()
 
 	// Density probe: for a lone half-bounded quantity/date comparator the planner's
 	// per-column estimate is unreliable in both directions, so measure the match
@@ -174,7 +200,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	// every other search shape, and skipped for _summary=count (no rows fetched, so
 	// the fetch plan the probe would pin is never built).
 	if !sp.CountOnly {
-		if err := b.decidePlan(ctx, c); err != nil {
+		if err := b.decidePlan(ctx, q); err != nil {
 			slog.Error("search density probe failed", "resourceType", sp.ResourceType, "err", err)
 			return SearchResult{}, err
 		}
@@ -182,7 +208,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 
 	// _summary=count: only the total is needed, no rows to fetch.
 	if sp.CountOnly {
-		n, err := b.count(ctx, c)
+		n, err := b.count(ctx, q)
 		if err != nil {
 			slog.Error("search count failed", "resourceType", sp.ResourceType, "err", err)
 			return SearchResult{}, err
@@ -197,7 +223,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 		// default for API search requests (see handler.totalMode); an accurate
 		// count is opt-in because it scans the whole match set.
 		var err error
-		entries, err = b.fetch(ctx, c, sp.PageSize, offset)
+		entries, err = b.fetch(ctx, q, sp.PageSize, offset)
 		if err != nil {
 			slog.Error("search failed", "resourceType", sp.ResourceType, "err", err)
 			return SearchResult{}, err
@@ -208,7 +234,7 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 		// compute the exact count. fetchWithCount runs a dedicated COUNT(*) plus
 		// an early-terminating page fetch.
 		var err error
-		total, entries, err = b.fetchWithCount(ctx, c, sp.PageSize, offset)
+		total, entries, err = b.fetchWithCount(ctx, q, sp.PageSize, offset)
 		if err != nil {
 			slog.Error("search failed", "resourceType", sp.ResourceType, "err", err)
 			return SearchResult{}, err
@@ -359,10 +385,24 @@ func dropDuplicateIncludes(matches, included []map[string]any) []map[string]any 
 // set of resource IDs they reference via entry[].item.reference. The returned
 // IDs are the bare resource IDs (e.g. "abc-123", not "Patient/abc-123").
 func (s *Store) resolveListIDs(ctx context.Context, listIDs []string) ([]string, error) {
+	return collectListIDs(listIDs, func(id string) (map[string]any, error) {
+		return s.Read(ctx, "List", id)
+	})
+}
+
+// resolveListIDsInTx is resolveListIDs on an open transaction, so a conditional
+// match does not take a second pool connection while it holds its lock.
+func (s *Store) resolveListIDsInTx(ctx context.Context, tx pgx.Tx, listIDs []string) ([]string, error) {
+	return collectListIDs(listIDs, func(id string) (map[string]any, error) {
+		return s.readInTx(ctx, tx, "List", id)
+	})
+}
+
+func collectListIDs(listIDs []string, read func(string) (map[string]any, error)) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
 	for _, listID := range listIDs {
-		list, err := s.Read(ctx, "List", listID)
+		list, err := read(listID)
 		if err != nil {
 			return nil, fmt.Errorf("_list: read List/%s: %w", listID, err)
 		}
