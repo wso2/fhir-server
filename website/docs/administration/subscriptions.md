@@ -6,8 +6,9 @@ description: How the server stores R4 Subscription criteria and publishes commit
 # Subscriptions
 
 Support for R4 `Subscription` resources with `channel.type` set to `rest-hook` is being added in
-stages. This page covers what the current version does. Changes are published to Kafka, but nothing
-consumes them and no notifications are sent yet.
+stages. This page covers what the current version does. Changes are published to Kafka and the
+matching logic is in place, but the workers that consume events are not started yet, so no
+notifications are sent.
 
 ## Criteria validation
 
@@ -44,6 +45,32 @@ one extra lookup and nothing else.
 - A write that commits but whose event cannot be published is logged and counted in
   `fhir_subscription_publish_failures_total`. The event is not retried, and the write still succeeds.
   Not writing an outbox in the resource transaction is what leaves this window open.
+
+## Matching
+
+A matching event is tested against the tree for its tenant and resource type.
+
+- Criteria use the same search parameters and modifiers the search API accepts.
+- Most predicates are decided in memory from the resource's index values.
+- Chains, `_has`, `_text`, `_content`, `_filter`, `_list` and terminology modifiers (`:in`,
+  `:not-in`, `:above`, `:below`) fall back to a bounded database query for the subscriptions the
+  tree has not already ruled out. The query only runs while the event's version is still the
+  current one. If a newer version or a delete has already been written, the query is skipped and
+  those subscriptions do not match the older version.
+- A subscription only matches a resource in its own tenant.
+
+Each pod keeps matching trees in an in-memory cache. Postgres `LISTEN`/`NOTIFY` invalidates the
+cache when a Subscription write changes a tree.
+
+Known limits:
+
+- An event processed before the cache invalidates sees the previous tree and can miss a
+  subscription that just started matching.
+- Opt-in delete notifications are not produced when the criteria need the database fallback. The
+  deleted version can no longer be searched. In-memory criteria match deletes normally.
+- If the terminology server permanently rejects a ValueSet or code system a fallback criterion uses,
+  matching that event fails and is retried until the lookup works again. No subscription matches
+  that event in the meantime, including ones decided in memory.
 
 ## Enable
 
