@@ -111,6 +111,12 @@ Start a [`$reindex` job](../api/operations.md#reindex) for each affected tenant 
 or IG search parameters. Jobs do not start on definition changes. Choose an optional resource type
 to restrict the pass and a batch size from 1 to 1000 resources (default 100).
 
+An upgrade can also start indexing a parameter that produced no rows before. `Location.near` is the
+first case: earlier releases indexed nothing for `Location.position`, so Locations written by them
+have no `sp_coords` rows and `near` matches none of them. After upgrading, start a `$reindex` job
+with `resourceType=Location` for each tenant that holds Locations and poll its status until it
+completes. Locations written or updated after the upgrade are indexed as they are written.
+
 Each replica runs one worker, and PostgreSQL locks coordinate work across replicas. A worker
 commits each batch's index replacement and progress together. Jobs resume from the last committed
 batch after a restart, including when another replica takes over. The server accepts one unfinished

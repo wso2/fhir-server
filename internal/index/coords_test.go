@@ -17,6 +17,7 @@
 package index
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -65,6 +66,10 @@ func TestExtractor_NoPositionNoSpCoords(t *testing.T) {
 		"absent":   {"resourceType": "Location", "id": "loc2", "name": "Nowhere"},
 		"latitude": {"resourceType": "Location", "id": "loc3", "position": map[string]any{"latitude": 6.9}},
 		"range":    {"resourceType": "Location", "id": "loc4", "position": map[string]any{"latitude": 120.0, "longitude": 79.8}},
+		// NaN passes every range comparison, so it needs its own check; it can
+		// reach the indexer as a JSON string when base validation is off.
+		"nan":        {"resourceType": "Location", "id": "loc5", "position": map[string]any{"latitude": math.NaN(), "longitude": 79.8}},
+		"nan string": {"resourceType": "Location", "id": "loc6", "position": map[string]any{"latitude": "NaN", "longitude": 79.8}},
 	} {
 		rs := NewRowSet("t1", 0)
 		e.Extract(rs, "Location", "loc", loc, time.Now())

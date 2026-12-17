@@ -1525,9 +1525,14 @@ var nearUnitsToMetres = map[string]float64{"m": 1, "km": 1000, "mi": 1609.344}
 // units, which R4 leaves to the server (Location.near documents 5 km).
 const defaultNearMetres = 5000.0
 
-// metresPerDegreeLatitude is the length of one degree of latitude, close enough
-// for the bounding box that narrows the exact distance test.
-const metresPerDegreeLatitude = 111320.0
+// earthRadiusMetres is the mean Earth radius, in metres. The bounding box and
+// the haversine distance term both use it, so the box can never exclude a point
+// the distance check accepts.
+const earthRadiusMetres = 6371000.0
+
+// earthRadiusSQL is earthRadiusMetres as the SQL literal the distance term
+// multiplies by, kept derived from the constant so the two cannot drift.
+var earthRadiusSQL = strconv.FormatFloat(earthRadiusMetres, 'f', -1, 64)
 
 // parseNear parses an R4 special search value for Location.near, which is
 // "[latitude]|[longitude]|[distance]|[units]" with the last two optional.
@@ -1542,10 +1547,12 @@ func parseNear(value string) (lat, lon, radius float64, err error) {
 	if lon, err = strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err != nil {
 		return 0, 0, 0, fmt.Errorf("invalid longitude %q in near value %q", parts[1], value)
 	}
-	if lat < -90 || lat > 90 {
+	// NaN survives every range comparison, so it is tested explicitly; an
+	// infinity fails the range test.
+	if math.IsNaN(lat) || lat < -90 || lat > 90 {
 		return 0, 0, 0, fmt.Errorf("latitude %v out of range in near value %q", lat, value)
 	}
-	if lon < -180 || lon > 180 {
+	if math.IsNaN(lon) || lon < -180 || lon > 180 {
 		return 0, 0, 0, fmt.Errorf("longitude %v out of range in near value %q", lon, value)
 	}
 	radius = defaultNearMetres
@@ -1564,8 +1571,10 @@ func parseNear(value string) (lat, lon, radius float64, err error) {
 		}
 		radius = d * mult
 	}
-	if radius <= 0 {
-		return 0, 0, 0, fmt.Errorf("distance in near value %q must be greater than zero", value)
+	// A unit conversion can overflow a large finite distance to +Inf, and NaN
+	// compares false against zero, so both are rejected here.
+	if math.IsNaN(radius) || math.IsInf(radius, 0) || radius <= 0 {
+		return 0, 0, 0, fmt.Errorf("distance in near value %q must be a positive, finite number", value)
 	}
 	return lat, lon, radius, nil
 }
@@ -1580,14 +1589,22 @@ func (b *queryBuilder) buildNearExists(param, value string) string {
 		b.err = &InvalidParamError{Msg: err.Error()}
 		return "FALSE"
 	}
-	dLat := radius / metresPerDegreeLatitude
-	cosLat := math.Cos(lat * math.Pi / 180)
-	if math.Abs(cosLat) < 1e-6 {
-		cosLat = 1e-6
-	}
-	dLon := dLat / math.Abs(cosLat)
-	if dLon > 180 {
-		dLon = 180
+	// Angular radius of the search circle, in radians, taken from the same Earth
+	// radius the distance term uses so the box contains the whole circle.
+	angular := radius / earthRadiusMetres
+	dLat := angular * 180 / math.Pi
+	// A circle that reaches a pole spans every longitude, so only the latitude
+	// band and the distance term apply. Otherwise the longitude extent is the
+	// spherical one, asin(sin(angular)/cos(lat)); a flat dLat/cos(lat) is far too
+	// wide near the poles and would drop points inside the circle.
+	lonBound := lat-dLat > -90 && lat+dLat < 90
+	var dLon float64
+	if lonBound {
+		if spread := math.Sin(angular) / math.Cos(lat*math.Pi/180); spread < 1 {
+			dLon = math.Asin(spread) * 180 / math.Pi
+		} else {
+			lonBound = false
+		}
 	}
 	rtP := b.next(b.rt)
 	pP := b.next(param)
@@ -1595,14 +1612,26 @@ func (b *queryBuilder) buildNearExists(param, value string) string {
 	lonP := b.next(lon)
 	latLow := b.next(lat - dLat)
 	latHigh := b.next(lat + dLat)
-	lonLow := b.next(lon - dLon)
-	lonHigh := b.next(lon + dLon)
+	lonCond := "TRUE"
+	if lonBound {
+		low, high := lon-dLon, lon+dLon
+		switch {
+		case low < -180:
+			// The circle crosses the antimeridian, so the wrapped half needs its
+			// own interval; a single BETWEEN would exclude it.
+			lonCond = fmt.Sprintf("(s.longitude BETWEEN %s AND 180 OR s.longitude BETWEEN -180 AND %s)", b.next(low+360), b.next(high))
+		case high > 180:
+			lonCond = fmt.Sprintf("(s.longitude BETWEEN %s AND 180 OR s.longitude BETWEEN -180 AND %s)", b.next(low), b.next(high-360))
+		default:
+			lonCond = fmt.Sprintf("s.longitude BETWEEN %s AND %s", b.next(low), b.next(high))
+		}
+	}
 	radiusP := b.next(radius)
 	return fmt.Sprintf("SELECT 1 FROM sp_coords s WHERE s.resource_id = r.fhir_id AND s.resource_type = %s AND s.param_name = %s"+
-		" AND s.latitude BETWEEN %s AND %s AND s.longitude BETWEEN %s AND %s"+
-		" AND 6371000 * 2 * asin(sqrt(power(sin(radians(s.latitude::float8 - %s) / 2), 2)"+
+		" AND s.latitude BETWEEN %s AND %s AND %s"+
+		" AND %s * 2 * asin(sqrt(power(sin(radians(s.latitude::float8 - %s) / 2), 2)"+
 		" + cos(radians(%s)) * cos(radians(s.latitude::float8)) * power(sin(radians(s.longitude::float8 - %s) / 2), 2))) <= %s",
-		rtP, pP, latLow, latHigh, lonLow, lonHigh, latP, latP, lonP, radiusP)
+		rtP, pP, latLow, latHigh, lonCond, earthRadiusSQL, latP, latP, lonP, radiusP)
 }
 
 func (b *queryBuilder) buildStringExists(param, modifier, value string) string {

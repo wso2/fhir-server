@@ -218,7 +218,10 @@ func appendCoord(rs *RowSet, rt, rid, param string, vals []any) {
 		}
 		lat, okLat := toFloat(m["latitude"])
 		lon, okLon := toFloat(m["longitude"])
-		if !okLat || !okLon || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+		// NaN survives the range comparisons below, because every comparison with
+		// it is false, so it is rejected explicitly; infinities fail the range
+		// checks. Base validation can be off, so "NaN" can reach here.
+		if !okLat || !okLon || math.IsNaN(lat) || math.IsNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
 			continue
 		}
 		rs.spCoords = append(rs.spCoords, []any{rs.tenant, rid, rt, param, lat, lon})

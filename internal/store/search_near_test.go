@@ -45,6 +45,13 @@ func TestParseNear(t *testing.T) {
 		{"91|79.8612|10|km", 0, 0, 0, false},
 		{"6.9271|181|10|km", 0, 0, 0, false},
 		{"north|79.8612|10|km", 0, 0, 0, false},
+		// Nonfinite values parse but are not coordinates: NaN compares false
+		// against every bound, and a unit conversion can overflow to +Inf.
+		{"NaN|79.8612|10|km", 0, 0, 0, false},
+		{"6.9271|NaN|10|km", 0, 0, 0, false},
+		{"6.9271|79.8612|NaN|km", 0, 0, 0, false},
+		{"6.9271|79.8612|Inf|km", 0, 0, 0, false},
+		{"6.9271|79.8612|1e308|km", 0, 0, 0, false},
 		{"6.9271|79.8612|10|km|extra", 0, 0, 0, false},
 	}
 	for _, c := range cases {
@@ -89,6 +96,60 @@ func TestBuildNearExists(t *testing.T) {
 	// twice by the haversine), its longitude, four box bounds and the radius.
 	if got := len(b.args); got != 9 {
 		t.Errorf("bind args = %d, want 9", got)
+	}
+}
+
+// The latitude band comes from the same Earth radius as the distance term, so a
+// point just inside the radius is not cut by the box.
+func TestBuildNearExists_BoxContainsDistanceCircle(t *testing.T) {
+	b := &queryBuilder{rt: "Location"}
+	sql := b.buildNearExists("near", "0|0|10|km")
+	if b.err != nil {
+		t.Fatalf("unexpected error: %v", b.err)
+	}
+	// A Location at latitude 0.0899 is 9,996.4 m from (0,0) and passes the
+	// distance check, so the band must reach past it.
+	latLow, latHigh := b.args[4].(float64), b.args[5].(float64)
+	if !(latLow < -0.0899 && latHigh > 0.0899) {
+		t.Errorf("latitude band [%v,%v] excludes a point inside the 10 km circle", latLow, latHigh)
+	}
+	if !strings.Contains(sql, "s.longitude BETWEEN $7 AND $8") {
+		t.Errorf("a circle away from a pole keeps a single longitude interval:\n%s", sql)
+	}
+}
+
+// A circle that reaches a pole spans every longitude, so the box must not
+// restrict longitude; a flat dLat/cos(lat) would drop points inside the circle.
+func TestBuildNearExists_PoleOmitsLongitudeBound(t *testing.T) {
+	b := &queryBuilder{rt: "Location"}
+	sql := b.buildNearExists("near", "89|0|200|km")
+	if b.err != nil {
+		t.Fatalf("unexpected error: %v", b.err)
+	}
+	if strings.Contains(sql, "s.longitude BETWEEN") {
+		t.Errorf("near=89|0|200|km reaches the pole, so longitude must not be bounded:\n%s", sql)
+	}
+	// The point (89,120) is 192.6 km away, inside the 200 km circle.
+	if low, high := b.args[4].(float64), b.args[5].(float64); !(low < 89 && high > 89) {
+		t.Errorf("latitude band [%v,%v] excludes the query latitude", low, high)
+	}
+}
+
+// A box that crosses the antimeridian needs two longitude intervals, or the
+// wrapped half of the circle is excluded.
+func TestBuildNearExists_AntimeridianWrap(t *testing.T) {
+	b := &queryBuilder{rt: "Location"}
+	sql := b.buildNearExists("near", "0|179.9|30|km")
+	if b.err != nil {
+		t.Fatalf("unexpected error: %v", b.err)
+	}
+	if !strings.Contains(sql, "s.longitude BETWEEN $7 AND 180 OR s.longitude BETWEEN -180 AND $8") {
+		t.Errorf("near=0|179.9|30|km must wrap the longitude interval:\n%s", sql)
+	}
+	// The wrapped interval must reach -179.9, which is 22.2 km away.
+	low, high := b.args[6].(float64), b.args[7].(float64)
+	if !(low < 179.9 && high > -179.9) {
+		t.Errorf("wrapped intervals [%v,180] and [-180,%v] exclude -179.9", low, high)
 	}
 }
 
