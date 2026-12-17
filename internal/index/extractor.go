@@ -190,6 +190,11 @@ func (e *Extractor) appendParam(rs *RowSet, defs []searchparam.Definition, resou
 		appendURI(rs, resourceType, resourceID, d.ParamName, vals)
 	case "reference":
 		appendReference(rs, resourceType, resourceID, d.ParamName, vals, lastUpdated)
+	case "special":
+		// The only special-typed R4 search param is Location.near, whose FHIRPath
+		// selects Location.position. Its rows go to sp_coords so the near query
+		// can bound them; any other special param indexes nothing.
+		appendCoord(rs, resourceType, resourceID, d.ParamName, vals)
 	case "composite":
 		// vals are the composite's element instances: the FHIRPath root expression
 		// (e.g. Observation, or Observation.component) evaluated against the
@@ -198,6 +203,29 @@ func (e *Extractor) appendParam(rs *RowSet, defs []searchparam.Definition, resou
 		// semantics). Only token+quantity composites are materialised here; other
 		// component-type pairs keep the legacy query-time EXISTS path.
 		e.appendComposite(rs, defs, resourceType, resourceID, d, vals, lastUpdated)
+	}
+}
+
+// ─── sp_coords ────────────────────────────────────────────────────────────────
+
+// appendCoord buffers sp_coords rows for a special search param over a FHIR
+// Position (Location.near today). A Position needs both latitude and longitude;
+// a partial one indexes nothing rather than defaulting either to zero.
+func appendCoord(rs *RowSet, rt, rid, param string, vals []any) {
+	for _, v := range vals {
+		m, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		lat, okLat := toFloat(m["latitude"])
+		lon, okLon := toFloat(m["longitude"])
+		// NaN survives the range comparisons below, because every comparison with
+		// it is false, so it is rejected explicitly; infinities fail the range
+		// checks. Base validation can be off, so "NaN" can reach here.
+		if !okLat || !okLon || math.IsNaN(lat) || math.IsNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+			continue
+		}
+		rs.spCoords = append(rs.spCoords, []any{rs.tenant, rid, rt, param, lat, lon})
 	}
 }
 

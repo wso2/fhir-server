@@ -1597,8 +1597,9 @@ func (h *fhirHandler) metadata(w http.ResponseWriter, r *http.Request) {
 			defs := h.registry.ForResource(rt)
 			var includes []string
 			for _, d := range defs {
-				// Special-type params (e.g. Location.near) fail closed in search, so don't advertise them.
-				if d.ParamType == "special" {
+				// A special-type param is advertised only where search implements it
+				// (Location.near today); any other fails closed, so don't advertise it.
+				if d.ParamType == "special" && !store.SupportsSpecialParam(rt, d.ParamName) {
 					slog.Debug("omitting unsupported search param from CapabilityStatement", "resourceType", rt, "param", d.ParamName, "paramType", d.ParamType)
 					continue
 				}

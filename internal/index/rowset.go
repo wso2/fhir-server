@@ -58,6 +58,7 @@ var (
 	spNumberCols    = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value", "value_low", "value_high", "last_updated"}
 	spQuantityCols  = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value", "value_low", "value_high", "system", "code", "last_updated"}
 	spURICols       = []string{"tenant_id", "resource_id", "resource_type", "param_name", "value"}
+	spCoordsCols    = []string{"tenant_id", "resource_id", "resource_type", "param_name", "latitude", "longitude"}
 	spReferenceCols = []string{"tenant_id", "resource_id", "resource_type", "param_name", "target_type", "target_id", "identifier_system", "identifier_value", "last_updated"}
 	spCompositeCols = []string{"tenant_id", "resource_id", "resource_type", "param_name", "system", "code", "value", "value_low", "value_high", "qty_system", "qty_code", "last_updated"}
 )
@@ -67,6 +68,7 @@ var (
 var spDeleteTables = []string{
 	"sp_string", "sp_token", "sp_date", "sp_number",
 	"sp_quantity", "sp_uri", "sp_reference", "sp_composite_token_quantity",
+	"sp_coords",
 }
 
 // noRecencyTables are the sp_* tables without a denormalised last_updated
@@ -113,6 +115,7 @@ type RowSet struct {
 	spURI       [][]any
 	spReference [][]any
 	spComposite [][]any
+	spCoords    [][]any
 
 	// deletes is the ordered, de-duplicated set of (table, resource) re-index
 	// DELETEs to run before insert; deleteSeen guards the dedup. Registration is
@@ -155,6 +158,8 @@ func (rs *RowSet) spSlice(table string) *[][]any {
 		return &rs.spReference
 	case "sp_composite_token_quantity":
 		return &rs.spComposite
+	case "sp_coords":
+		return &rs.spCoords
 	}
 	return nil
 }
@@ -162,7 +167,8 @@ func (rs *RowSet) spSlice(table string) *[][]any {
 // Count returns the total number of sp_* rows currently buffered across all tables.
 func (rs *RowSet) Count() int {
 	return len(rs.spString) + len(rs.spToken) + len(rs.spDate) + len(rs.spNumber) +
-		len(rs.spQuantity) + len(rs.spURI) + len(rs.spReference) + len(rs.spComposite)
+		len(rs.spQuantity) + len(rs.spURI) + len(rs.spReference) + len(rs.spComposite) +
+		len(rs.spCoords)
 }
 
 // atLimit reports whether the buffered row count has reached the configured cap.
@@ -185,6 +191,7 @@ func (rs *RowSet) TableCounts() map[string]int {
 		"sp_uri":                      len(rs.spURI),
 		"sp_reference":                len(rs.spReference),
 		"sp_composite_token_quantity": len(rs.spComposite),
+		"sp_coords":                   len(rs.spCoords),
 	}
 }
 
@@ -377,6 +384,7 @@ func (rs *RowSet) QueueFlush(qb *Batch, maxRowsPerStmt int) {
 		{"sp_uri", spURICols, rs.spURI},
 		{"sp_reference", spReferenceCols, rs.spReference},
 		{"sp_composite_token_quantity", spCompositeCols, rs.spComposite},
+		{"sp_coords", spCoordsCols, rs.spCoords},
 	}
 	for _, t := range tables {
 		QueueInsertBatched(qb, t.name, t.cols, t.rows, maxRowsPerStmt)
