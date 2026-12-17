@@ -1217,6 +1217,29 @@ func TestSearch_Has(t *testing.T) {
 	if !errors.As(err, &unsup) {
 		t.Errorf("malformed _has: expected UnsupportedParamError, got %v", err)
 	}
+
+	// Forms the inner predicate cannot express fail instead of returning the
+	// wrong patients. Before, a modifier or nested _has became part of the
+	// param name ("status:not") and the search returned 200 with no matches.
+	for _, key := range []string{
+		"_has:Encounter:subject:status:not",
+		"_has:Encounter:subject:_has:Observation:encounter:status",
+		"_has:Encounter:subject:subject.name",
+	} {
+		_, err = s.Search(ctx, store.SearchParams{ResourceType: "Patient", Params: map[string][]string{key: {"finished"}}})
+		if !errors.As(err, &unsup) {
+			t.Errorf("%s: expected UnsupportedParamError, got %v", key, err)
+		}
+	}
+	// A refParam that is not a reference param on the source type is rejected
+	// rather than matching nothing.
+	for _, key := range []string{"_has:Encounter:status:status", "_has:Encounter:nosuch:status"} {
+		_, err = s.Search(ctx, store.SearchParams{ResourceType: "Patient", Params: map[string][]string{key: {"finished"}}})
+		var invalid *store.InvalidParamError
+		if !errors.As(err, &invalid) {
+			t.Errorf("%s: expected InvalidParamError, got %v", key, err)
+		}
+	}
 }
 
 func TestSearch_MultiHopChain(t *testing.T) {
