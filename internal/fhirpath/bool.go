@@ -210,33 +210,48 @@ func (b *boolExpr) eval(res map[string]any) (bool, error) {
 
 // splitBinaryOp splits expr on the LAST occurrence of op that is not inside
 // parentheses or quotes. Returns (left, right, true) or ("", "", false).
+//
+// The scan starts at the last byte. Starting at len-len(op) hides a closer
+// that sits in that tail (`'history')` against " or ", `'instance'` against
+// "!="), and the opener is then read as an unmatched closer, so the operator
+// to its left is never considered. The for-loop decrement steps past an
+// opener after i is set to it; stopping on the opener would treat it as a
+// second closer. https://hl7.org/fhirpath/N1/#string
 func splitBinaryOp(expr, op string) (string, string, bool) {
+	if op == "" || len(expr) < len(op) {
+		return "", "", false
+	}
 	depth := 0
-	i := len(expr) - len(op)
-	for i >= 0 {
-		ch := expr[i]
-		switch ch {
+	for i := len(expr) - 1; i >= 0; i-- {
+		switch expr[i] {
 		case ')':
 			depth++
+			continue
 		case '(':
 			depth--
+			continue
 		case '"', '\'':
-			// skip quoted string backwards
+			quote := expr[i]
 			j := i - 1
-			for j >= 0 && expr[j] != ch {
+			for j >= 0 && expr[j] != quote {
 				j--
+			}
+			if j < 0 {
+				return "", "", false
 			}
 			i = j
 			continue
 		}
-		if depth == 0 && strings.EqualFold(expr[i:i+len(op)], op) {
+		if depth != 0 || i+len(op) > len(expr) {
+			continue
+		}
+		if strings.EqualFold(expr[i:i+len(op)], op) {
 			left := strings.TrimSpace(expr[:i])
 			right := strings.TrimSpace(expr[i+len(op):])
 			if left != "" && right != "" {
 				return left, right, true
 			}
 		}
-		i--
 	}
 	return "", "", false
 }
