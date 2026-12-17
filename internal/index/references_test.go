@@ -62,3 +62,26 @@ func sortRefs(refs []Reference) map[Reference]int {
 	}
 	return m
 }
+
+// Bundle composition and message are defined on the first entry only
+// (Bundle.entry[0].resource). The FHIRPath evaluator used to drop the index
+// and return every entry's resource, and an inline resource has no
+// "reference" member, so every entry produced an empty sp_reference row and
+// Bundle?composition=Composition/c1 could never match.
+func TestExtractor_BundleCompositionFirstEntry(t *testing.T) {
+	reg := searchparam.NewRegistry()
+	reg.Upsert(searchparam.Definition{
+		ResourceType: "Bundle", ParamName: "composition", ParamType: "reference",
+		FHIRPath: "Bundle.entry[0].resource", Targets: []string{"Composition"},
+	})
+	b := map[string]any{"resourceType": "Bundle", "id": "b1", "type": "document", "entry": []any{
+		map[string]any{"fullUrl": "urn:uuid:c1", "resource": map[string]any{"resourceType": "Composition", "id": "c1"}},
+		map[string]any{"fullUrl": "urn:uuid:p1", "resource": map[string]any{"resourceType": "Patient", "id": "p1"}},
+	}}
+
+	got := New(reg).References("Bundle", b, []string{"composition"})
+	want := []Reference{{Param: "composition", TargetType: "Composition", TargetID: "c1"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("composition references = %v, want %v", got, want)
+	}
+}
