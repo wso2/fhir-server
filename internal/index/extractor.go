@@ -30,6 +30,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/wso2/fhir-server/internal/fhirpath"
 	"github.com/wso2/fhir-server/internal/searchparam"
+	"github.com/wso2/fhir-server/internal/ucum"
 )
 
 // Extractor extracts and persists search index rows for a resource.
@@ -462,10 +463,22 @@ func appendQuantity(rs *RowSet, rt, rid, param string, vals []any, lastUpdated t
 		sys := asString(m["system"])
 		code := asString(m["code"])
 		low, high := precisionRange(f)
+		canon, units := canonicalColumns(f, code)
 		// last_updated mirrors resources.last_updated so the id-first fetch can
 		// sort candidates from idx_sp_qty_raw without a resources lookup.
-		rs.spQuantity = append(rs.spQuantity, []any{rs.tenant, rid, rt, param, f, low, high, sys, code, lastUpdated})
+		rs.spQuantity = append(rs.spQuantity, []any{rs.tenant, rid, rt, param, f, low, high, sys, code, canon, units, lastUpdated})
 	}
+}
+
+// canonicalColumns returns the UCUM-canonical value and dimension for a
+// quantity, or (nil, nil) when code is not convertible or the result does not
+// fit DECIMAL(20,6). NULL canonical keeps the row matchable on its exact code.
+func canonicalColumns(value float64, code string) (any, any) {
+	c, dim, ok := ucum.Convert(value, code)
+	if !ok || !ucum.Storable(c) {
+		return nil, nil
+	}
+	return ucum.Round6(c), dim
 }
 
 // precisionRange returns the implicit-precision [low, high] band around f
@@ -551,8 +564,9 @@ func (e *Extractor) appendComposite(rs *RowSet, defs []searchparam.Definition, r
 			low, high := precisionRange(f)
 			qSys := asString(qm["system"])
 			qCode := asString(qm["code"])
+			canon, units := canonicalColumns(f, qCode)
 			for _, tc := range codings {
-				rs.spComposite = append(rs.spComposite, []any{rs.tenant, rid, rt, d.ParamName, tc.system, tc.code, f, low, high, qSys, qCode, lastUpdated})
+				rs.spComposite = append(rs.spComposite, []any{rs.tenant, rid, rt, d.ParamName, tc.system, tc.code, f, low, high, qSys, qCode, canon, units, lastUpdated})
 			}
 		}
 	}

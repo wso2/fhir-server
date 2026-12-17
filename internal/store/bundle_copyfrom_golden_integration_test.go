@@ -274,7 +274,7 @@ func snapshotWritePath(t *testing.T, pool *pgxpool.Pool) string {
 		{"sp_quantity", `SELECT concat_ws('|', resource_id, resource_type, param_name, value::text, value_low::text, value_high::text, coalesce(system,''), coalesce(code,''), coalesce(canonical_value::text,''), coalesce(canonical_units,''), ` + tsExpr("last_updated") + `) FROM sp_quantity`},
 		{"sp_uri", `SELECT concat_ws('|', resource_id, resource_type, param_name, value) FROM sp_uri`},
 		{"sp_reference", `SELECT concat_ws('|', resource_id, resource_type, param_name, coalesce(target_type,''), coalesce(target_id,''), coalesce(target_version_id::text,''), coalesce(target_url,''), coalesce(identifier_system,''), coalesce(identifier_value,''), coalesce(display,''), ` + tsExpr("last_updated") + `) FROM sp_reference`},
-		{"sp_composite_token_quantity", `SELECT concat_ws('|', resource_id, resource_type, param_name, coalesce(system,''), code, value::text, value_low::text, value_high::text, coalesce(qty_system,''), coalesce(qty_code,''), ` + tsExpr("last_updated") + `) FROM sp_composite_token_quantity`},
+		{"sp_composite_token_quantity", `SELECT concat_ws('|', resource_id, resource_type, param_name, coalesce(system,''), code, value::text, value_low::text, value_high::text, coalesce(qty_system,''), coalesce(qty_code,''), coalesce(canonical_value::text,''), coalesce(canonical_units,''), ` + tsExpr("last_updated") + `) FROM sp_composite_token_quantity`},
 	}
 
 	var b strings.Builder

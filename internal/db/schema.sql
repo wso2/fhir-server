@@ -422,7 +422,10 @@ CREATE INDEX IF NOT EXISTS idx_sp_num_high   ON sp_number (tenant_id, resource_t
 -- FHIR quantity search parameters.
 -- value / value_low / value_high hold the raw value with its precision range.
 -- canonical_value / canonical_units hold the UCUM-normalised equivalent so
--- cross-unit comparisons work (searching "1g" matches "1000mg").
+-- cross-unit comparisons work (searching "1g" matches "1000mg"). They are
+-- NULL when the unit code is not convertible, and NULL on rows written before
+-- canonical indexing until $reindex rewrites them. Search still matches those
+-- rows on the exact unit code.
 -- last_updated mirrors sp_number's, for idx_sp_qty_recent.
 
 CREATE TABLE IF NOT EXISTS sp_quantity (
@@ -499,12 +502,18 @@ CREATE TABLE IF NOT EXISTS sp_composite_token_quantity (
     param_name    VARCHAR(191)  NOT NULL,
     system        VARCHAR(512),
     code          VARCHAR(191)  NOT NULL,
-    value         DECIMAL(20,6) NOT NULL,
-    value_low     DECIMAL(20,6) NOT NULL,
-    value_high    DECIMAL(20,6) NOT NULL,
-    qty_system    VARCHAR(255),
-    qty_code      VARCHAR(64),
-    last_updated  TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    value           DECIMAL(20,6) NOT NULL,
+    value_low       DECIMAL(20,6) NOT NULL,
+    value_high      DECIMAL(20,6) NOT NULL,
+    qty_system      VARCHAR(255),
+    qty_code        VARCHAR(64),
+    -- Same UCUM canonical pair as sp_quantity, so a chart search
+    -- code-value-quantity=...$1000|http://unitsofmeasure.org|mg matches a dose
+    -- stored in grams. NULL until the unit converts, including rows that
+    -- predate the columns (filled by $reindex).
+    canonical_value DECIMAL(20,6),
+    canonical_units VARCHAR(64),
+    last_updated    TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
     FOREIGN KEY (tenant_id, resource_id, resource_type)
         REFERENCES resources (tenant_id, fhir_id, resource_type) ON DELETE CASCADE
 );
@@ -545,6 +554,20 @@ CREATE INDEX IF NOT EXISTS idx_sp_comp_tokqty_range_gist ON sp_composite_token_q
 -- Per-resource source probe + reindex DELETE / FK cascade support.
 CREATE INDEX IF NOT EXISTS idx_sp_comp_tokqty_source ON sp_composite_token_quantity
     (tenant_id, resource_id, resource_type, param_name, code, value_low, value_high);
+
+-- Existing installs created the composite table before canonical columns.
+-- CREATE TABLE IF NOT EXISTS above is a no-op for them.
+ALTER TABLE sp_composite_token_quantity ADD COLUMN IF NOT EXISTS canonical_value DECIMAL(20,6);
+ALTER TABLE sp_composite_token_quantity ADD COLUMN IF NOT EXISTS canonical_units VARCHAR(64);
+
+-- Cross-unit composite search: token code, then canonical dimension, then the
+-- canonical value bound (buildCompositeTokenQuantityExists). Partial so rows
+-- with NULL canonical stay on the raw qty_code indexes and still match an
+-- exact unit code.
+CREATE INDEX IF NOT EXISTS idx_sp_comp_tokqty_canonical ON sp_composite_token_quantity
+    (tenant_id, resource_type, param_name, code, canonical_units, canonical_value)
+    INCLUDE (resource_id, system, qty_system, last_updated)
+    WHERE canonical_value IS NOT NULL;
 
 -- ─── sp_uri ──────────────────────────────────────────────────────────────────
 -- FHIR uri search parameters (url, profile, etc.).

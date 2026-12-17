@@ -30,6 +30,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/wso2/fhir-server/internal/searchparam"
 	"github.com/wso2/fhir-server/internal/terminology"
+	"github.com/wso2/fhir-server/internal/ucum"
 )
 
 // SearchParams are the parsed query parameters from the HTTP request.
@@ -1032,15 +1033,16 @@ func (b *queryBuilder) buildCompositeTokenQuantityExists(param, tokVal, qtyVal s
 }
 
 // compositeQtyCond builds the quantity-component predicate on the
-// sp_composite_token_quantity value columns. It mirrors buildQuantityExists
-// byte-for-byte: doubly bounded eq/ne/ap emit the numrange overlap so the stored
-// "numrange(s.value_low, s.value_high, '[]')" matches idx_sp_comp_tokqty_range_gist
-// exactly, while the half-bounded prefixes collapse to a scalar on one bound column
-// (ge/gt/eb on value_high → idx_sp_comp_tokqty_code_high; le/lt/sa on value_low →
-// idx_sp_comp_tokqty_code_value). Keep the two functions in lockstep or bounded
-// composite searches would disagree with plain quantity searches at the edges. A
-// unit-scoped search ("…|system|unit") adds qty_system / qty_code equality,
-// resolved from the index INCLUDE columns without a heap fetch.
+// sp_composite_token_quantity value columns. It shares quantityCond with
+// buildQuantityExists: doubly bounded eq/ne/ap emit the numrange overlap so the
+// stored "numrange(s.value_low, s.value_high, '[]')" matches
+// idx_sp_comp_tokqty_range_gist exactly, while the half-bounded prefixes
+// collapse to a scalar on one bound column (ge/gt/eb on value_high →
+// idx_sp_comp_tokqty_code_high; le/lt/sa on value_low →
+// idx_sp_comp_tokqty_code_value). A convertible unit compares canonical_value
+// in the shared dimension instead of requiring qty_code equality, and ap
+// widens that canonical value by 10%. Rows with NULL canonical still match
+// the exact qty_code.
 func (b *queryBuilder) compositeQtyCond(value string) string {
 	numPart := value
 	var qsys, qcode string
@@ -1060,43 +1062,10 @@ func (b *queryBuilder) compositeQtyCond(value string) string {
 		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("composite quantity component %q must be a finite number", value)}
 		return ""
 	}
-	eps := math.Abs(f) * 1e-7
-	if eps == 0 {
-		eps = 1e-7
-	}
-	low, high := quantizeBand(f-eps), quantizeBand(f+eps)
-
-	const stored = "numrange(s.value_low, s.value_high, '[]')"
-	var cond string
-	switch prefix {
-	case "ge":
-		cond = fmt.Sprintf("s.value_high >= %s", b.next(low))
-	case "gt":
-		cond = fmt.Sprintf("s.value_high > %s", b.next(high))
-	case "eb":
-		cond = fmt.Sprintf("s.value_high < %s", b.next(low))
-	case "le":
-		cond = fmt.Sprintf("s.value_low <= %s", b.next(high))
-	case "lt":
-		cond = fmt.Sprintf("s.value_low < %s", b.next(low))
-	case "sa":
-		cond = fmt.Sprintf("s.value_low > %s", b.next(high))
-	case "ne":
-		lP := b.next(low)
-		hP := b.next(high)
-		cond = fmt.Sprintf("NOT (%s && numrange(%s, %s, '[]'))", stored, lP, hP)
-	default: // eq, ap — doubly bounded overlap, byte-identical to the GiST index expr
-		lP := b.next(low)
-		hP := b.next(high)
-		cond = fmt.Sprintf("%s && numrange(%s, %s, '[]')", stored, lP, hP)
-	}
-	if qsys != "" {
-		cond += fmt.Sprintf(" AND s.qty_system = %s", b.next(qsys))
-	}
-	if qcode != "" {
-		cond += fmt.Sprintf(" AND s.qty_code = %s", b.next(qcode))
-	}
-	return cond
+	low, high := quantitySearchBand(prefix, f)
+	return b.quantityCond(prefix, f, low, high, qsys, qcode,
+		"s.value_low", "s.value_high", "s.qty_system", "s.qty_code",
+		"s.canonical_value", "s.canonical_units")
 }
 
 // compositeDrive holds a composite search decomposed into a candidate driver
@@ -2034,8 +2003,17 @@ func (b *queryBuilder) buildReferenceExists(param, modifier, value string) strin
 }
 
 // buildQuantityExists matches a quantity param against sp_quantity. The value is
-// "[prefix]number|system|code"; system and code are optional. The third token is
-// matched against the coded (UCUM) unit stored in sp_quantity.code.
+// "[prefix]number|system|code"; system and code are optional.
+//
+// A search with no unit compares the raw value only, in any unit. A unit this
+// server cannot convert keeps the exact system+code comparison. A convertible
+// UCUM code compares canonical_value against the search band in that dimension
+// (1 g matches 1000 mg) and does not also require the raw code to be equal.
+// Rows whose canonical columns are still NULL match the exact code, so data
+// written before canonical indexing does not disappear; $reindex fills them.
+// ap widens the search value by 10% before the precision band is built; when
+// the unit converts, that widen happens after conversion. eq keeps the
+// existing ±1e-7 precision band.
 func (b *queryBuilder) buildQuantityExists(param, value string) string {
 	numPart := value
 	var system, code string
@@ -2052,68 +2030,12 @@ func (b *queryBuilder) buildQuantityExists(param, value string) string {
 		b.err = &InvalidParamError{Msg: fmt.Sprintf("invalid quantity value %q for param %q", numStr, param)}
 		return "FALSE"
 	}
-	eps := math.Abs(f) * 1e-7
-	if eps == 0 {
-		eps = 1e-7
-	}
-	low, high := quantizeBand(f-eps), quantizeBand(f+eps)
+	low, high := quantitySearchBand(prefix, f)
 	rtP := b.next(b.rt)
 	pP := b.next(param)
-
-	// Compare the indexed range against the search range endpoints (mirrors
-	// buildDateExists) so boundary values are not matched incorrectly — e.g. an
-	// indexed 5 must not satisfy gt5.
-	//
-	// eq/ne/ap are doubly bounded: the stored [value_low, value_high] band and the
-	// search band match iff value_low <= searchHigh AND value_high >= searchLow.
-	// Emitting that as a numrange && numrange (overlaps) lets the planner reach
-	// idx_sp_qty_range_gist instead of only the btree value indexes — the scalar
-	// two-bound form cannot touch the GiST expression index. The stored numrange
-	// bracket must match the index expression exactly (numrange(value_low,
-	// value_high, '[]')) or the planner won't recognise it. This emission stays
-	// untouched so windowed queries keep riding the GiST path.
-	//
-	// The half-bounded prefixes each have one infinite search bound, so the overlap
-	// collapses to a single scalar comparison on one bound column (design "Fast
-	// Half-Bounded Quantity Searches", §2.1). Two families:
-	//   value_high-driven: ge (value_high >= searchLow), gt (value_high > searchHigh),
-	//                      eb (value_high < searchLow)          — served by idx_sp_qty_high
-	//   value_low-driven:  le (value_low <= searchHigh), lt (value_low < searchLow),
-	//                      sa (value_low > searchHigh)          — served by idx_sp_qty_raw
-	// Both seek the bound directly after the (tenant, type, param) equality prefix
-	// instead of scanning the whole partition and post-filtering (the old ge/le
-	// numrange && half-open probe overlapped nearly every GiST leaf; the old gt/lt
-	// scalar rode the wrong bound column). The comparator is the ONLY branch point,
-	// and the collapsed forms are algebraically the overlap forms with one infinite
-	// bound, so emitting the scalar on the *correct* column preserves straddling
-	// correctness: [50, 100050] matches ge99999 via value_high and lt100 via
-	// value_low. gt/lt stay against the search band edge (searchHigh / searchLow),
-	// not the bare value, so they remain exclusive against a stored value's own
-	// precision band — an indexed 5 still fails gt5 and lt5.
-	const stored = "numrange(s.value_low, s.value_high, '[]')"
-	var cond string
-	switch prefix {
-	case "ge":
-		cond = fmt.Sprintf("s.value_high >= %s", b.next(low))
-	case "gt":
-		cond = fmt.Sprintf("s.value_high > %s", b.next(high))
-	case "eb":
-		cond = fmt.Sprintf("s.value_high < %s", b.next(low))
-	case "le":
-		cond = fmt.Sprintf("s.value_low <= %s", b.next(high))
-	case "lt":
-		cond = fmt.Sprintf("s.value_low < %s", b.next(low))
-	case "sa":
-		cond = fmt.Sprintf("s.value_low > %s", b.next(high))
-	case "ne":
-		lP := b.next(low)
-		hP := b.next(high)
-		cond = fmt.Sprintf("NOT (%s && numrange(%s, %s, '[]'))", stored, lP, hP)
-	default: // eq, ap — doubly bounded overlap, byte-identical to the GiST index expr
-		lP := b.next(low)
-		hP := b.next(high)
-		cond = fmt.Sprintf("%s && numrange(%s, %s, '[]')", stored, lP, hP)
-	}
+	cond := b.quantityCond(prefix, f, low, high, system, code,
+		"s.value_low", "s.value_high", "s.system", "s.code",
+		"s.canonical_value", "s.canonical_units")
 
 	// Density probe for a lone half-bounded bound (design-addendum §3.2). Only
 	// when unit-unscoped, so the capped count matches the emitted predicate — the
@@ -2127,12 +2049,6 @@ func (b *queryBuilder) buildQuantityExists(param, value string) string {
 	}
 
 	body := fmt.Sprintf("s.resource_type = %s AND s.param_name = %s AND %s", rtP, pP, cond)
-	if system != "" {
-		body += fmt.Sprintf(" AND s.system = %s", b.next(system))
-	}
-	if code != "" {
-		body += fmt.Sprintf(" AND s.code = %s", b.next(code))
-	}
 	// Capture the correlation-free body so a lone quantity predicate can drive the
 	// id-first CTE straight off sp_quantity (see fetchSQL). The same $N args are
 	// shared with the EXISTS form below. Skipped inside a nested context (composite
@@ -2142,6 +2058,129 @@ func (b *queryBuilder) buildQuantityExists(param, value string) string {
 		b.numericBodies = append(b.numericBodies, body)
 	}
 	return "SELECT 1 FROM sp_quantity s WHERE s.resource_id = r.fhir_id AND " + body
+}
+
+// quantitySearchBand is the raw-unit search interval. Prefixes other than ap
+// keep the implicit ±1e-7 precision band. ap widens the stated value by 10%
+// and then builds that band around the widened edges. Number search does not
+// use this; its ap prefix stays on the precision band.
+func quantitySearchBand(prefix string, f float64) (low, high float64) {
+	if prefix == "ap" {
+		return ucum.SearchBand("ap", f)
+	}
+	eps := math.Abs(f) * 1e-7
+	if eps == 0 {
+		eps = 1e-7
+	}
+	return quantizeBand(f - eps), quantizeBand(f + eps)
+}
+
+// quantityCond is the shared quantity predicate for sp_quantity and
+// sp_composite_token_quantity. low/high are the raw search band from
+// quantitySearchBand. Column names differ (code vs qty_code).
+//
+// The raw predicate compares the indexed range against the search range
+// endpoints so boundary values are not matched incorrectly — an indexed 5 must
+// not satisfy gt5.
+//
+// eq/ne/ap are doubly bounded: the stored [value_low, value_high] band and the
+// search band match iff value_low <= searchHigh AND value_high >= searchLow.
+// Emitting that as a numrange && numrange (overlaps) lets the planner reach
+// idx_sp_qty_range_gist instead of only the btree value indexes. The stored
+// numrange bracket must match the index expression exactly
+// (numrange(value_low, value_high, '[]')) or the planner won't recognise it.
+//
+// The half-bounded prefixes collapse to a scalar on one bound column:
+//
+//	value_high-driven: ge (value_high >= searchLow), gt (value_high > searchHigh),
+//	                   eb (value_high < searchLow)
+//	value_low-driven:  le (value_low <= searchHigh), lt (value_low < searchLow),
+//	                   sa (value_low > searchHigh)
+//
+// gt/lt stay against the search band edge, so they remain exclusive against a
+// stored value's own precision band — an indexed 5 still fails gt5 and lt5.
+//
+// When code converts, the same comparators run on canonical_value (a point in
+// the canonical dimension) and canonical_units, OR the raw predicate when
+// canonical_value IS NULL. Raw code equality is only on that NULL branch.
+func (b *queryBuilder) quantityCond(prefix string, f, low, high float64, system, code, lowCol, highCol, sysCol, codeCol, canonCol, unitsCol string) string {
+	raw := b.rawQuantityCond(prefix, low, high, lowCol, highCol)
+	if code == "" {
+		if system != "" {
+			raw += fmt.Sprintf(" AND %s = %s", sysCol, b.next(system))
+		}
+		return raw
+	}
+	cLow, cHigh, dim, ok := ucum.CanonicalBand(prefix, f, code)
+	if !ok {
+		if system != "" {
+			raw += fmt.Sprintf(" AND %s = %s", sysCol, b.next(system))
+		}
+		return raw + fmt.Sprintf(" AND %s = %s", codeCol, b.next(code))
+	}
+	canon := b.canonicalPointCond(prefix, cLow, cHigh, canonCol)
+	canon += fmt.Sprintf(" AND %s = %s", unitsCol, b.next(dim))
+	legacy := fmt.Sprintf("%s IS NULL AND %s AND %s = %s", canonCol, raw, codeCol, b.next(code))
+	cond := fmt.Sprintf("((%s) OR (%s))", canon, legacy)
+	if system != "" {
+		cond += fmt.Sprintf(" AND %s = %s", sysCol, b.next(system))
+	}
+	return cond
+}
+
+// rawQuantityCond emits the value_low/value_high predicate. The stored numrange
+// must stay byte-identical to idx_sp_qty_range_gist / idx_sp_comp_tokqty_range_gist.
+func (b *queryBuilder) rawQuantityCond(prefix string, low, high float64, lowCol, highCol string) string {
+	stored := fmt.Sprintf("numrange(%s, %s, '[]')", lowCol, highCol)
+	switch prefix {
+	case "ge":
+		return fmt.Sprintf("%s >= %s", highCol, b.next(low))
+	case "gt":
+		return fmt.Sprintf("%s > %s", highCol, b.next(high))
+	case "eb":
+		return fmt.Sprintf("%s < %s", highCol, b.next(low))
+	case "le":
+		return fmt.Sprintf("%s <= %s", lowCol, b.next(high))
+	case "lt":
+		return fmt.Sprintf("%s < %s", lowCol, b.next(low))
+	case "sa":
+		return fmt.Sprintf("%s > %s", lowCol, b.next(high))
+	case "ne":
+		lP := b.next(low)
+		hP := b.next(high)
+		return fmt.Sprintf("NOT (%s && numrange(%s, %s, '[]'))", stored, lP, hP)
+	default: // eq, ap — doubly bounded overlap, byte-identical to the GiST index expr
+		lP := b.next(low)
+		hP := b.next(high)
+		return fmt.Sprintf("%s && numrange(%s, %s, '[]')", stored, lP, hP)
+	}
+}
+
+// canonicalPointCond runs the same comparators against a stored canonical
+// point. low/high are already in the canonical dimension.
+func (b *queryBuilder) canonicalPointCond(prefix string, low, high float64, col string) string {
+	switch prefix {
+	case "ge":
+		return fmt.Sprintf("%s >= %s", col, b.next(low))
+	case "gt":
+		return fmt.Sprintf("%s > %s", col, b.next(high))
+	case "eb":
+		return fmt.Sprintf("%s < %s", col, b.next(low))
+	case "le":
+		return fmt.Sprintf("%s <= %s", col, b.next(high))
+	case "lt":
+		return fmt.Sprintf("%s < %s", col, b.next(low))
+	case "sa":
+		return fmt.Sprintf("%s > %s", col, b.next(high))
+	case "ne":
+		lP := b.next(low)
+		hP := b.next(high)
+		return fmt.Sprintf("NOT (%s >= %s AND %s <= %s)", col, lP, col, hP)
+	default: // eq, ap
+		lP := b.next(low)
+		hP := b.next(high)
+		return fmt.Sprintf("%s >= %s AND %s <= %s", col, lP, col, hP)
+	}
 }
 
 // buildURIExists matches a uri param against sp_uri. Default is an exact match.
