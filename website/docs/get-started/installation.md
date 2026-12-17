@@ -26,6 +26,19 @@ go build -o fhir-server ./cmd/server
 docker build -t fhir-server:latest .
 ```
 
+## Use a published image
+
+Instead of building, you can pull an image from
+[`ghcr.io/wso2/fhir-server`](https://github.com/wso2/fhir-server/pkgs/container/fhir-server):
+
+| Tag | What it is |
+| --- | --- |
+| `latest`, `v<version>` (e.g. `v2.3.0`) | A release. Use these in production. |
+| `0.0.0-dev-YYYYMMDD` | The nightly build of `main`, published only when all tests pass. Only the newest nightly is kept. |
+| `0.0.0-snapshot-YYYYMMDD-<commit>` | A dev build of a branch or commit, made on request to try a fix before it is released. |
+
+Nightly and dev builds are not releases: use them for testing only.
+
 ## Prepare PostgreSQL
 
 The server supports PostgreSQL 14 through 18. The commands below set up a **local development** database; the `fhir`/`fhir` credentials and `sslmode=disable` must not be reused outside a local environment. Production deployments need unique credentials injected from a secret manager and TLS on the database connection.

@@ -1,0 +1,119 @@
+name: Dev Build
+
+run-name: Dev Build (${{ inputs.ref }})
+
+# Builds a branch, tag or commit on request and publishes the container image
+# ghcr.io/<owner>/fhir-server:0.0.0-snapshot-YYYYMMDD-<sha>, with the git tag
+# v0.0.0-snapshot-YYYYMMDD-<sha> on the built commit. Use it to hand someone a
+# specific fix before the next release.
+#
+# Unlike the nightly, dev builds are kept: the nightly cleanup deletes only
+# 0.0.0-dev-* images. A dev build creates no GitHub Release and never moves the
+# latest or v<version> image tags. It runs the unit tests only; the nightly
+# runs the full suite.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to build"
+        type: string
+        default: main
+
+concurrency:
+  group: dev-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute the version
+        id: version
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          version="0.0.0-snapshot-$(date -u +%Y%m%d)-${sha:0:7}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building $version from $sha"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Unit tests
+        run: go test -count=1 ./...
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Container image metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: type=raw,value=${{ steps.version.outputs.version }}
+          labels: org.opencontainers.image.revision=${{ steps.version.outputs.sha }}
+      - name: Build and push the image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Tag the built commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.version.outputs.sha }}
+          VERSION: ${{ steps.version.outputs.version }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tag="v${VERSION}"
+          # The version holds the commit, so an existing tag is a same-day rebuild of it.
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "Tag $tag already exists; keeping it."
+          else
+            git tag -a "$tag" -m "Dev build ${VERSION} from ${REF} at ${SHA:0:7}" "$SHA"
+            git push origin "refs/tags/$tag"
+          fi
+          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "## Dev build \`${VERSION}\`"
+            echo
+            echo "Built from \`${REF}\` at \`${SHA:0:7}\`."
+            echo
+            echo '```'
+            echo "docker pull ${repo}:${VERSION}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
