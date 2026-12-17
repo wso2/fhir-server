@@ -37,7 +37,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // EvaluateBool evaluates expr as a boolean FHIRPath expression against resource.
@@ -79,14 +78,14 @@ type boolExpr struct {
 	re          *regexp.Regexp
 }
 
-var boolCache sync.Map // map[string]*boolExpr
+var boolCache = newExprCache[*boolExpr](maxCachedExpressions)
 
 func compileBool(expr string) *boolExpr {
-	if cached, ok := boolCache.Load(expr); ok {
-		return cached.(*boolExpr)
+	if cached, ok := boolCache.load(expr); ok {
+		return cached
 	}
 	b := parseBool(expr)
-	boolCache.Store(expr, b)
+	boolCache.store(expr, b)
 	return b
 }
 
