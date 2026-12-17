@@ -112,6 +112,27 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	}
 	offset := (sp.Page - 1) * sp.PageSize
 
+	// Parse _include / _revinclude up front so a malformed value fails the
+	// request before the search runs.
+	includeSpecs, err := s.parseIncludes(sp.Params["_include"], sp.ResourceType, false)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	revIncludeSpecs, err := s.parseIncludes(sp.Params["_revinclude"], sp.ResourceType, true)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	// :iterate values apply to included resources of any type, so they are not
+	// restricted to the searched type. :recurse is the STU3 name for :iterate.
+	iterIncludeSpecs, err := s.parseIncludes(iterateValues(sp.Params, "_include"), "", false)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	iterRevIncludeSpecs, err := s.parseIncludes(iterateValues(sp.Params, "_revinclude"), "", true)
+	if err != nil {
+		return SearchResult{}, err
+	}
+
 	// _list=<id>: resolve the named List resource and inject its entry IDs as
 	// additional _id filters so only listed resources are returned.
 	if listIDs, ok := sp.Params["_list"]; ok && len(listIDs) > 0 {
@@ -209,22 +230,140 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	result := SearchResult{Total: total, Entries: entries, PageSize: sp.PageSize}
 
 	// _include / _revinclude
-	if incl := sp.Params["_include"]; len(incl) > 0 {
-		included, err := s.resolveIncludes(ctx, entries, sp.ResourceType, false)
+	if len(includeSpecs) > 0 {
+		included, err := s.resolveIncludes(ctx, entries, sp.ResourceType, false, includeSpecs)
 		if err != nil {
 			return result, err
 		}
 		result.Included = append(result.Included, included...)
 	}
-	if rIncl := sp.Params["_revinclude"]; len(rIncl) > 0 {
-		included, err := s.resolveIncludes(ctx, entries, sp.ResourceType, true)
+	if len(revIncludeSpecs) > 0 {
+		included, err := s.resolveIncludes(ctx, entries, sp.ResourceType, true, revIncludeSpecs)
 		if err != nil {
 			return result, err
 		}
 		result.Included = append(result.Included, included...)
 	}
+	if len(iterIncludeSpecs) > 0 || len(iterRevIncludeSpecs) > 0 {
+		result.Included, err = s.iterateIncludes(ctx, entries, result.Included, iterIncludeSpecs, iterRevIncludeSpecs)
+		if err != nil {
+			return result, err
+		}
+	}
+	result.Included = dropDuplicateIncludes(entries, result.Included)
 
 	return result, nil
+}
+
+// maxIncludeIterations bounds how many times the :iterate includes are
+// repeated. Each round follows the references of the resources the previous
+// round added.
+const maxIncludeIterations = 10
+
+// iterateValues returns the values of name:iterate and name:recurse.
+func iterateValues(params map[string][]string, name string) []string {
+	var out []string
+	for _, mod := range []string{"iterate", "recurse"} {
+		out = append(out, params[name+":"+mod]...)
+	}
+	return out
+}
+
+// resourceKey returns "Type/id" for a resource.
+func resourceKey(r map[string]any) string {
+	rt, _ := r["resourceType"].(string)
+	id, _ := r["id"].(string)
+	return rt + "/" + id
+}
+
+// iterateIncludes applies the :iterate includes to the matches and to the
+// included resources, then again to whatever that adds, until a round adds
+// nothing new or maxIncludeIterations rounds have run. It returns included
+// followed by the resources it added.
+func (s *Store) iterateIncludes(ctx context.Context, matches, included []map[string]any, fwd, rev []includeSpec) ([]map[string]any, error) {
+	seen := make(map[string]bool, len(matches)+len(included))
+	frontier := make([]map[string]any, 0, len(matches)+len(included))
+	for _, r := range slices.Concat(matches, included) {
+		if k := resourceKey(r); !seen[k] {
+			seen[k] = true
+			frontier = append(frontier, r)
+		}
+	}
+	for round := 0; round < maxIncludeIterations && len(frontier) > 0; round++ {
+		// Group by type, keeping the order in which each type first appears.
+		var types []string
+		byType := map[string][]map[string]any{}
+		for _, r := range frontier {
+			rt, _ := r["resourceType"].(string)
+			if _, ok := byType[rt]; !ok {
+				types = append(types, rt)
+			}
+			byType[rt] = append(byType[rt], r)
+		}
+		var added []map[string]any
+		for _, rt := range types {
+			for _, reverse := range []bool{false, true} {
+				specs := fwd
+				if reverse {
+					specs = rev
+				}
+				specs = specsForType(specs, rt, reverse)
+				if len(specs) == 0 {
+					continue
+				}
+				found, err := s.resolveIncludes(ctx, byType[rt], rt, reverse, specs)
+				if err != nil {
+					return included, err
+				}
+				for _, r := range found {
+					if k := resourceKey(r); !seen[k] {
+						seen[k] = true
+						added = append(added, r)
+					}
+				}
+			}
+		}
+		included = append(included, added...)
+		frontier = added
+	}
+	return included, nil
+}
+
+// specsForType returns the specs that can start from a resource of type rt:
+// for _include those whose Source is rt, for _revinclude those whose Target is
+// rt or not given. The "*" spec matches every type.
+func specsForType(specs []includeSpec, rt string, reverse bool) []includeSpec {
+	var out []includeSpec
+	for _, sp := range specs {
+		switch {
+		case reverse && (sp.target == "" || sp.target == rt):
+			out = append(out, sp)
+		case !reverse && (sp.source == "" || sp.source == rt):
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// dropDuplicateIncludes removes from included the resources that are already
+// matches, and repeats of a resource, so each resource appears once in the
+// result.
+func dropDuplicateIncludes(matches, included []map[string]any) []map[string]any {
+	if len(included) == 0 {
+		return included
+	}
+	seen := make(map[string]bool, len(matches)+len(included))
+	for _, r := range matches {
+		seen[resourceKey(r)] = true
+	}
+	out := included[:0:0]
+	for _, r := range included {
+		if k := resourceKey(r); !seen[k] {
+			seen[k] = true
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // resolveListIDs fetches the List resources named by listIDs and returns the
@@ -265,8 +404,100 @@ func (s *Store) resolveListIDs(ctx context.Context, listIDs []string) ([]string,
 	return out, nil
 }
 
-// resolveIncludes fetches include/revinclude resources for all matched entries in one query.
-func (s *Store) resolveIncludes(ctx context.Context, entries []map[string]any, resourceType string, reverse bool) ([]map[string]any, error) {
+// includeSpec is one parsed _include or _revinclude value, Source:param[:Target].
+// An empty param stands for every reference param of Source ("*" or "Source:*");
+// an empty target places no restriction on the target type.
+type includeSpec struct {
+	source, param, target string
+}
+
+// parseIncludes parses the _include (reverse false) or _revinclude (reverse
+// true) values of a search on resourceType. A value that is not "*" or
+// Source:param[:Target], or that names a param that is not a reference param on
+// Source, is an InvalidParamError. A well-formed value that cannot match this
+// search is dropped: an _include whose Source is not resourceType, or a
+// _revinclude whose Target is not resourceType. An empty resourceType keeps
+// every value (for :iterate, which also applies to included resources). A "*"
+// value returns a single wildcard spec, since it already covers every other
+// value.
+func (s *Store) parseIncludes(values []string, resourceType string, reverse bool) ([]includeSpec, error) {
+	name := "_include"
+	if reverse {
+		name = "_revinclude"
+	}
+	var specs []includeSpec
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "*" {
+			return []includeSpec{{}}, nil
+		}
+		parts := strings.Split(v, ":")
+		if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" {
+			return nil, &InvalidParamError{Msg: fmt.Sprintf("%s value %q must be Source:param or Source:param:Target", name, v)}
+		}
+		spec := includeSpec{source: parts[0], param: parts[1]}
+		if len(parts) == 3 {
+			if parts[2] == "" {
+				return nil, &InvalidParamError{Msg: fmt.Sprintf("%s value %q has an empty target type", name, v)}
+			}
+			spec.target = parts[2]
+		}
+		if spec.param == "*" {
+			spec.param = ""
+		} else if s.registry != nil {
+			def, ok := s.registry.Lookup(spec.source, spec.param)
+			if !ok || def.ParamType != "reference" {
+				return nil, &InvalidParamError{Msg: fmt.Sprintf("%s value %q: %q is not a reference search parameter on %s", name, v, spec.param, spec.source)}
+			}
+		}
+		if resourceType != "" && !reverse && spec.source != resourceType {
+			continue
+		}
+		if resourceType != "" && reverse && spec.target != "" && spec.target != resourceType {
+			continue
+		}
+		specs = append(specs, spec)
+	}
+	if specs == nil && len(values) > 0 {
+		// Every value was dropped: return an empty, non-nil slice so the caller
+		// still knows includes were asked for but none can match.
+		return []includeSpec{}, nil
+	}
+	return specs, nil
+}
+
+// includeFilter returns the SQL predicate restricting sp_reference rows (alias
+// sr) to the given specs, binding its values as $firstArg onward, and those
+// values. It returns "" when a spec matches every row.
+func includeFilter(specs []includeSpec, reverse bool, firstArg int) (string, []any) {
+	var ors []string
+	var args []any
+	bind := func(col, val string) string {
+		args = append(args, val)
+		return fmt.Sprintf("sr.%s = $%d", col, firstArg+len(args)-1)
+	}
+	for _, sp := range specs {
+		var conds []string
+		if reverse && sp.source != "" {
+			// The matched resource is the target; the spec names the referrer.
+			conds = append(conds, bind("resource_type", sp.source))
+		} else if !reverse && sp.target != "" {
+			conds = append(conds, bind("target_type", sp.target))
+		}
+		if sp.param != "" {
+			conds = append(conds, bind("param_name", sp.param))
+		}
+		if len(conds) == 0 {
+			return "", nil
+		}
+		ors = append(ors, "("+strings.Join(conds, " AND ")+")")
+	}
+	return "(" + strings.Join(ors, " OR ") + ")", args
+}
+
+// resolveIncludes fetches include/revinclude resources for all matched entries
+// in one query, following only the references the specs name.
+func (s *Store) resolveIncludes(ctx context.Context, entries []map[string]any, resourceType string, reverse bool, specs []includeSpec) ([]map[string]any, error) {
 	ids := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if id, _ := entry["id"].(string); id != "" {
@@ -275,6 +506,13 @@ func (s *Store) resolveIncludes(ctx context.Context, entries []map[string]any, r
 	}
 	if len(ids) == 0 {
 		return nil, nil
+	}
+
+	args := []any{ids, resourceType}
+	filterSQL := ""
+	if f, fargs := includeFilter(specs, reverse, len(args)+1); f != "" {
+		filterSQL = "\n\t\t\t  AND " + f
+		args = append(args, fargs...)
 	}
 
 	// from* are the sp_reference columns on the matched side, to* on the included side.
@@ -288,12 +526,12 @@ func (s *Store) resolveIncludes(ctx context.Context, entries []map[string]any, r
 			FROM unnest($1::text[]) WITH ORDINALITY AS u(id, pos)
 			JOIN sp_reference sr ON sr.%[1]s = u.id
 			WHERE sr.tenant_id = current_setting('app.current_tenant', true)
-			  AND sr.%[2]s = $2
+			  AND sr.%[2]s = $2%[5]s
 			GROUP BY sr.%[3]s, sr.%[4]s
 		) t
 		JOIN resources r ON r.fhir_id = t.ref_id AND r.resource_type = t.ref_type
 		WHERE r.is_deleted = FALSE AND r.tenant_id = current_setting('app.current_tenant', true)
-		ORDER BY t.pos`, fromID, fromType, toID, toType)
+		ORDER BY t.pos`, fromID, fromType, toID, toType, filterSQL)
 
 	// As before, a failed lookup drops the includes rather than failing the search.
 	c, err := s.tenantConn(ctx)
@@ -301,7 +539,7 @@ func (s *Store) resolveIncludes(ctx context.Context, entries []map[string]any, r
 		return nil, nil
 	}
 	defer c.Release()
-	rows, err := c.Query(ctx, q, ids, resourceType)
+	rows, err := c.Query(ctx, q, args...)
 	if err != nil {
 		return nil, nil
 	}

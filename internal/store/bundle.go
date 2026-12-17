@@ -224,7 +224,7 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 	}
 
 	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
-		return nil, &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: -1, Diagnostics: err.Error()}
+		return nil, internalBundleError(-1, err)
 	}
 
 	slog.Debug("processed transaction bundle", "entries", len(entries))
@@ -376,7 +376,7 @@ func (s *Store) execGetInTx(ctx context.Context, tx pgx.Tx, op bundleOp) (Bundle
 	// Bundles that mix writes and reads against the same data.
 	result, err := s.Search(ctx, SearchParams{ResourceType: op.resourceType, Params: valuesToMap(op.query)})
 	if err != nil {
-		return BundleEntryResult{}, internalBundleError(0, err)
+		return BundleEntryResult{}, storeErrToBundleErr(err)
 	}
 	return BundleEntryResult{Status: "200 OK", Resource: searchsetBundle(result)}, nil
 }
@@ -826,6 +826,10 @@ func storeErrToBundleErr(err error) *BundleError {
 		return &BundleError{HTTPStatus: 422, Code: "processing", Diagnostics: e.Error()}
 	case ReferencedByError:
 		return &BundleError{HTTPStatus: 409, Code: "conflict", Diagnostics: e.Error()}
+	case *InvalidParamError:
+		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
+	case *UnsupportedParamError:
+		return &BundleError{HTTPStatus: 400, Code: "not-supported", Diagnostics: e.Error()}
 	case SubscriptionCriteriaError:
 		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	default:

@@ -27,9 +27,10 @@
 package fhirpath
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
-	"sync"
 )
 
 // Evaluate evaluates a FHIRPath expression against a FHIR resource (as
@@ -84,7 +85,8 @@ type node struct {
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
-// parseCache memoises the compiled AST for every distinct FHIRPath expression.
+// parseCache memoises the compiled AST of each FHIRPath expression (bounded,
+// see exprCache).
 // Search-parameter expressions are a small fixed set re-evaluated against every
 // indexed resource, so without this each resource re-tokenises and re-parses
 // ~20–40 expressions from scratch — pure wasted CPU on the ingest hot path.
@@ -92,7 +94,7 @@ type node struct {
 // The cached *parseResult is treated as immutable: evalNode only reads the node
 // tree, never mutates it, so a single compiled AST is safe to share across
 // concurrent evaluations.
-var parseCache sync.Map // map[string]*parseResult
+var parseCache = newExprCache[*parseResult](maxCachedExpressions)
 
 type parseResult struct {
 	chains [][]node
@@ -103,12 +105,11 @@ type parseResult struct {
 // Each chain is evaluated sequentially; results across chains are unioned.
 // Results (including parse errors) are memoised per expression string.
 func parse(expr string) ([][]node, error) {
-	if cached, ok := parseCache.Load(expr); ok {
-		pr := cached.(*parseResult)
+	if pr, ok := parseCache.load(expr); ok {
 		return pr.chains, pr.err
 	}
 	chains, err := parseUncached(expr)
-	parseCache.Store(expr, &parseResult{chains: chains, err: err})
+	parseCache.store(expr, &parseResult{chains: chains, err: err})
 	return chains, err
 }
 
@@ -338,12 +339,44 @@ var fhirChoiceTypeSuffixes = [...]string{
 	"TriggerDefinition", "UsageContext", "Dosage", "Meta",
 }
 
+var choiceSuffixOrder = func() map[string]int {
+	m := make(map[string]int, len(fhirChoiceTypeSuffixes))
+	for i, s := range fhirChoiceTypeSuffixes {
+		m[s] = i
+	}
+	return m
+}()
+
+// traverseChoiceField scans the object's keys rather than building a key per suffix,
+// unless the object has more keys than there are suffixes.
 func traverseChoiceField(resource map[string]any, field string) []any {
-	var results []any
-	for _, suffix := range fhirChoiceTypeSuffixes {
-		if val, ok := resource[field+suffix]; ok {
-			results = append(results, flatten(val)...)
+	if len(resource) > len(fhirChoiceTypeSuffixes) {
+		var results []any
+		for _, suffix := range fhirChoiceTypeSuffixes {
+			if val, ok := resource[field+suffix]; ok {
+				results = append(results, flatten(val)...)
+			}
 		}
+		return results
+	}
+	type match struct {
+		order int
+		val   any
+	}
+	var matches []match
+	for k, v := range resource {
+		if suffix, ok := strings.CutPrefix(k, field); ok {
+			if i, ok := choiceSuffixOrder[suffix]; ok {
+				matches = append(matches, match{i, v})
+			}
+		}
+	}
+	if len(matches) > 1 {
+		slices.SortFunc(matches, func(a, b match) int { return cmp.Compare(a.order, b.order) })
+	}
+	var results []any
+	for _, m := range matches {
+		results = append(results, flatten(m.val)...)
 	}
 	return results
 }

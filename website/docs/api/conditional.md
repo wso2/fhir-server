@@ -1,20 +1,23 @@
 ---
 title: Conditional operations
-description: Address resources by search criteria, and guard writes with version preconditions.
+description: Address resources by search criteria, guard writes with version preconditions, and revalidate reads.
 ---
 
 # Conditional operations
 
-A conditional request tells the server to act only if some condition holds. Two kinds are
-supported, and this page covers both:
+A conditional request tells the server to act only if some condition holds. Three kinds are
+supported:
 
 - **Conditional on search criteria** — address a resource by a business identifier instead of a
   server-assigned id, with `If-None-Exist` on create and a query on update or delete.
 - **Conditional on version** — guard a write with `If-Match`, so a stale update fails instead of
   silently overwriting a concurrent one.
+- **Conditional read** — revalidate a cached read or versioned read with `If-None-Match` or
+  `If-Modified-Since`, and receive `304 Not Modified` when that copy is still current.
 
-All four conditional forms are available at the REST layer and inside
-[transaction and batch Bundles](./interactions.md#transaction-and-batch-bundles).
+Conditional create, update, delete, and `If-Match` are available at the REST layer and inside
+[transaction and batch Bundles](./interactions.md#transaction-and-batch-bundles). Conditional read
+applies to REST read and vread.
 
 ## Conditional create
 
@@ -191,17 +194,47 @@ overwrite into an explicit `412`.
 `DELETE`, and conditional update.
 :::
 
+## Conditional read
+
+`GET /{type}/{id}` and `GET /{type}/{id}/_history/{vid}` honour
+[conditional read](https://hl7.org/fhir/R4/http.html#cread). The validator is the representation
+that would have been returned: the current version on read, that historical version on vread.
+
+`If-None-Match` is evaluated first. When it is present, `If-Modified-Since` is ignored (RFC 9110).
+Comparison is weak, so `W/"2"` and `"2"` name the same version. A comma-separated list matches
+when any tag matches. A lone `*` matches the selected representation. The unquoted forms accepted
+on `If-Match` (`2`, `W/2`) are accepted here. The `W/` prefix is case-sensitive. A `*` combined
+with other tags does not match every version.
+
+`If-Modified-Since` is an HTTP-date. It matches when `meta.lastUpdated`, truncated to one second
+the way `Last-Modified` is, is earlier than or equal to that date. An invalid date, or a resource
+with no `meta.lastUpdated`, is ignored and the read proceeds.
+
+| Request | Result |
+| --- | --- |
+| `If-None-Match` matches the representation's `ETag` | `304 Not Modified`, empty body, `ETag` and `Last-Modified` |
+| `If-None-Match` does not match | `200 OK` and the representation |
+| `If-Modified-Since` is at or after `Last-Modified`, and `If-None-Match` is absent | `304 Not Modified` |
+| `If-Modified-Since` is before `Last-Modified` | `200 OK` and the representation |
+| Resource is missing or deleted | `404` or `410`, even when the validator is `*` |
+
+`304` carries no `Content-Type` and no body. Search and history ignore these headers.
+
+```bash title="Request"
+curl -i "http://localhost:9090/fhir/r4/Patient/123" \
+  -H 'If-None-Match: W/"1"'
+```
+
 ## ETag and version semantics
 
 Every write increments `meta.versionId`, starting at 1. Deletes increment it too, so the delete
 itself is a retrievable version.
 
 - ETags are always **weak**: `W/"{versionId}"`.
-- `ETag` is returned on read, create, update, all patch formats, and conditional create/update.
-- `ETag` is **not** returned on versioned read, search Bundles, history Bundles, or operation
-  responses.
-- `Last-Modified` is not sent, and `If-None-Match` / `If-Modified-Since` are not evaluated — there
-  is no `304 Not Modified` path. Use `meta.lastUpdated` or `_lastUpdated` search instead.
+- `ETag` and, when `meta.lastUpdated` is present, `Last-Modified` are returned on read, vread,
+  create, update, all patch formats, and conditional create/update.
+- `ETag` is **not** returned on search Bundles, history Bundles, or operation responses.
+- Conditional reads use those validators. See [Conditional read](#conditional-read).
 
 ## Inside Bundles
 
@@ -238,5 +271,5 @@ earlier entries of the same Bundle.
 ```bash title="Request"
 curl -sS http://localhost:9090/fhir/r4/metadata \
   | jq '.rest[0].resource[] | select(.type=="Patient") |
-        {conditionalCreate, conditionalUpdate, conditionalDelete, updateCreate, versioning}'
+        {conditionalCreate, conditionalUpdate, conditionalDelete, conditionalRead, updateCreate, versioning}'
 ```

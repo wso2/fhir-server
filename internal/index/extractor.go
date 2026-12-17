@@ -77,9 +77,10 @@ type Reference struct {
 // of a version from resource_history with it).
 func (e *Extractor) References(resourceType string, resource map[string]any, params []string) []Reference {
 	rs := NewRowSet("", 0)
-	for _, d := range e.registry.ForResource(resourceType) {
+	defs := e.registry.ForResource(resourceType)
+	for _, d := range defs {
 		if d.ParamType == "reference" && slices.Contains(params, d.ParamName) {
-			e.appendParam(rs, resourceType, "", resource, d, time.Time{})
+			e.appendParam(rs, defs, resourceType, "", resource, d, time.Time{})
 		}
 	}
 	refs := make([]Reference, 0, len(rs.spReference))
@@ -106,7 +107,7 @@ func (e *Extractor) Extract(rs *RowSet, resourceType, resourceID string, resourc
 			rs.LimitHit = true
 			return
 		}
-		e.appendParam(rs, resourceType, resourceID, resource, d, lastUpdated)
+		e.appendParam(rs, defs, resourceType, resourceID, resource, d, lastUpdated)
 	}
 	if rs.atLimit() {
 		rs.LimitHit = true
@@ -174,7 +175,7 @@ func Delete(ctx context.Context, tx pgx.Tx, resourceType, resourceID string) err
 	return br.Close()
 }
 
-func (e *Extractor) appendParam(rs *RowSet, resourceType, resourceID string, resource map[string]any, d searchparam.Definition, lastUpdated time.Time) {
+func (e *Extractor) appendParam(rs *RowSet, defs []searchparam.Definition, resourceType, resourceID string, resource map[string]any, d searchparam.Definition, lastUpdated time.Time) {
 	vals, err := fhirpath.EvaluatePolymorphic(d.FHIRPath, resource)
 	if err != nil || len(vals) == 0 {
 		return
@@ -202,7 +203,7 @@ func (e *Extractor) appendParam(rs *RowSet, resourceType, resourceID string, res
 		// element so multi-component resources don't cross-match (FHIR composite
 		// semantics). Only token+quantity composites are materialised here; other
 		// component-type pairs keep the legacy query-time EXISTS path.
-		e.appendComposite(rs, resourceType, resourceID, d, vals, lastUpdated)
+		e.appendComposite(rs, defs, resourceType, resourceID, d, vals, lastUpdated)
 	}
 }
 
@@ -500,7 +501,7 @@ type compositeCoding struct {
 // semantics (a multi-component Observation must not cross-match component A's code
 // with component B's value). Only token+quantity composites are handled; other
 // component-type pairs return without writing and keep the legacy query path.
-func (e *Extractor) appendComposite(rs *RowSet, rt, rid string, d searchparam.Definition, elements []any, lastUpdated time.Time) {
+func (e *Extractor) appendComposite(rs *RowSet, defs []searchparam.Definition, rt, rid string, d searchparam.Definition, elements []any, lastUpdated time.Time) {
 	if len(d.Components) < 2 {
 		return
 	}
