@@ -27,7 +27,9 @@
 package fhirpath
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -338,12 +340,44 @@ var fhirChoiceTypeSuffixes = [...]string{
 	"TriggerDefinition", "UsageContext", "Dosage", "Meta",
 }
 
+var choiceSuffixOrder = func() map[string]int {
+	m := make(map[string]int, len(fhirChoiceTypeSuffixes))
+	for i, s := range fhirChoiceTypeSuffixes {
+		m[s] = i
+	}
+	return m
+}()
+
+// traverseChoiceField scans the object's keys rather than building a key per suffix,
+// unless the object has more keys than there are suffixes.
 func traverseChoiceField(resource map[string]any, field string) []any {
-	var results []any
-	for _, suffix := range fhirChoiceTypeSuffixes {
-		if val, ok := resource[field+suffix]; ok {
-			results = append(results, flatten(val)...)
+	if len(resource) > len(fhirChoiceTypeSuffixes) {
+		var results []any
+		for _, suffix := range fhirChoiceTypeSuffixes {
+			if val, ok := resource[field+suffix]; ok {
+				results = append(results, flatten(val)...)
+			}
 		}
+		return results
+	}
+	type match struct {
+		order int
+		val   any
+	}
+	var matches []match
+	for k, v := range resource {
+		if suffix, ok := strings.CutPrefix(k, field); ok {
+			if i, ok := choiceSuffixOrder[suffix]; ok {
+				matches = append(matches, match{i, v})
+			}
+		}
+	}
+	if len(matches) > 1 {
+		slices.SortFunc(matches, func(a, b match) int { return cmp.Compare(a.order, b.order) })
+	}
+	var results []any
+	for _, m := range matches {
+		results = append(results, flatten(m.val)...)
 	}
 	return results
 }
