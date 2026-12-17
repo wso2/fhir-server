@@ -49,9 +49,18 @@ type Definition struct {
 
 type Registry struct {
 	mu      sync.RWMutex
+	gen     uint64
 	byRes   map[string][]Definition // resource_type → []Definition
 	byKey   map[string]Definition   // "ResourceType.paramName" → Definition
 	revIncl map[string][]string     // targetType → []"SourceType:paramName" for _revinclude
+}
+
+// Generation returns a monotonically increasing counter bumped whenever the
+// registry contents change (Load, Upsert, Remove).
+func (r *Registry) Generation() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.gen
 }
 
 func NewRegistry() *Registry {
@@ -158,6 +167,7 @@ func (r *Registry) load(ctx context.Context, pool Querier) (loadStats, error) {
 	}
 
 	r.mu.Lock()
+	r.gen++
 	r.byRes = byRes
 	r.byKey = byKey
 	r.revIncl = revIncl
@@ -212,6 +222,7 @@ func (r *Registry) Lookup(resourceType, paramName string) (Definition, bool) {
 func (r *Registry) Upsert(d Definition) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.gen++
 	key := d.ResourceType + "." + d.ParamName
 	existing := r.byRes[d.ResourceType]
 	for i, e := range existing {
@@ -259,6 +270,7 @@ func (r *Registry) removeRevIncl(d Definition) {
 func (r *Registry) Remove(resourceType, paramName string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.gen++
 	key := resourceType + "." + paramName
 	delete(r.byKey, key)
 	existing := r.byRes[resourceType]

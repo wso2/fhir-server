@@ -230,6 +230,10 @@ type bundleWriter struct {
 	refs    map[string][]pendingRef // outgoing local refs of each written resource
 	deletes map[string][2]string    // (resourceType, id) soft-deleted in this transaction
 
+	// subTrees are the Subscription matching trees this transaction has locked,
+	// by resource type; flushAndVerify writes back the changed ones.
+	subTrees map[string]*subTree
+
 	maxRowsPerStmt   int
 	maxRowsPerBundle int
 }
@@ -327,6 +331,9 @@ func (w *bundleWriter) flush(ctx context.Context, tx pgx.Tx) error {
 // write path (single CRUD and Bundle processing) funnels through this so no
 // path can skip enforcement.
 func (s *Store) flushAndVerify(ctx context.Context, tx pgx.Tx, w *bundleWriter) error {
+	if err := saveSubscriptionTrees(ctx, tx, w); err != nil {
+		return err
+	}
 	if err := w.flush(ctx, tx); err != nil {
 		return err
 	}
@@ -390,6 +397,12 @@ func (s *Store) createInTx(ctx context.Context, tx pgx.Tx, resourceType string, 
 
 	now := time.Now().UTC()
 	body = setMeta(body, 1, now)
+
+	if resourceType == subscriptionType {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, nil, body); err != nil {
+			return nil, err
+		}
+	}
 
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -545,6 +558,16 @@ func (s *Store) updateInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 	newVersion := currentVersion + 1
 	lastUpdated := time.Now().UTC()
 
+	if resourceType == subscriptionType {
+		var oldBody map[string]any
+		if !wasDeleted {
+			_ = json.Unmarshal(oldRaw, &oldBody)
+		}
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldBody, body); err != nil {
+			return nil, err
+		}
+	}
+
 	body = setMeta(body, newVersion, lastUpdated)
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -665,6 +688,7 @@ func (s *Store) patchInTx(ctx context.Context, tx pgx.Tx, resourceType, resource
 	// pre-patch rows.
 	oldRS := index.NewRowSet(w.tenant, 0)
 	s.extractor.Extract(oldRS, resourceType, resourceID, existing, time.Time{})
+	oldSub := map[string]any{"status": existing["status"], "criteria": existing["criteria"]}
 	merged := mergePatch(existing, patch)
 	merged["id"] = resourceID
 	merged["resourceType"] = resourceType
@@ -672,6 +696,11 @@ func (s *Store) patchInTx(ctx context.Context, tx pgx.Tx, resourceType, resource
 	newVersion := versionID + 1
 	now := time.Now().UTC()
 	merged = setMeta(merged, newVersion, now)
+	if resourceType == subscriptionType {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldSub, merged); err != nil {
+			return nil, 0, err
+		}
+	}
 	mergedRaw, err := json.Marshal(merged)
 	if err != nil {
 		return nil, 0, err
@@ -792,6 +821,11 @@ func (s *Store) deleteInTx(ctx context.Context, tx pgx.Tx, resourceType, resourc
 		oldRS := index.NewRowSet(w.tenant, 0)
 		s.extractor.Extract(oldRS, resourceType, resourceID, oldBody, time.Time{})
 		w.rs.MergeReindex(oldRS, index.NewRowSet(w.tenant, 0), resourceType, resourceID)
+	}
+	if resourceType == subscriptionType && oldBody != nil {
+		if err := s.syncSubscriptionTree(ctx, tx, w, resourceID, oldBody, nil); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE resources SET is_deleted = TRUE, version_id = $1, last_updated = $2
