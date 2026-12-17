@@ -133,17 +133,27 @@ A value whose `param` is not a reference search parameter on `Source`, or that i
 these forms, fails the search with `400`. An `_include` whose `Source` is not the type being
 searched, or a `_revinclude` whose `Target` is not that type, adds nothing.
 
-:::warning
-The `:iterate` and `:recurse` modifiers are not supported, and using them
-(`_include:iterate=…`) silently resolves **no includes at all**. Omit the modifier.
-:::
+### `:iterate`
+
+Without a modifier, `_include` and `_revinclude` apply to the matches only. With `:iterate`
+they also apply to the resources that other includes added, and the server repeats them until a
+round adds nothing new, so a chain of references can be fetched in one search:
+
+```bash title="Tasks, their focus ServiceRequests, and the Consents about those"
+curl -sS "http://localhost:9090/fhir/r4/Task?code=urn:example|order-group\
+&_revinclude=Task:part-of\
+&_include:iterate=Task:focus\
+&_revinclude:iterate=Consent:data:ServiceRequest" | jq
+```
+
+- An `:iterate` value applies to every resource whose type fits it, so its `Source` (or, for
+  `_revinclude`, its `Target`) does not have to be the type being searched.
+- `:recurse`, the STU3 name, works the same way.
+- The repetition stops after 10 rounds.
 
 Other behaviour to expect:
 
-- Includes are one hop only; there is no transitive expansion. For a resource graph use
-  [`$everything`](./operations.md#everything) or [`$document`](./operations.md#document).
-- Included resources are de-duplicated among themselves, but a resource can appear both as a match
-  and as an include.
+- Each resource appears once: a resource that is a match is not repeated as an include.
 - Includes are **not** counted in `Bundle.total`, which reflects matches only.
 - `_summary` and `_elements` projections apply to included resources too.
 
