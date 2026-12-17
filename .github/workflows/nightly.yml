@@ -1,0 +1,224 @@
+name: Nightly Build
+
+# Builds main every night and publishes the container image
+# ghcr.io/<owner>/fhir-server:0.0.0-dev-YYYYMMDD, but only when the unit,
+# integration and conformance tests pass. It then moves the git tag
+# v0.0.0-dev-YYYYMMDD to the built commit and deletes the earlier nightly tags
+# and images, so only the newest nightly exists.
+#
+# A nightly is not a release: it creates no GitHub Release and never moves the
+# latest or v<version> image tags, which only release.yml sets. 0.0.0-dev sorts
+# below every real version, so no tool takes a nightly for a newer release.
+#
+# The run is skipped when the newest nightly tag already points at the tip of
+# main. A manual run is a dry run by default: it runs the tests and builds the
+# image without pushing anything.
+
+on:
+  schedule:
+    - cron: '30 21 * * *' # 21:30 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test and build without publishing the image or the tag"
+        type: boolean
+        default: true
+      force:
+        description: "Build even if the newest nightly is already at the tip of main"
+        type: boolean
+        default: false
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.prepare.outputs.sha }}
+      version: ${{ steps.prepare.outputs.version }}
+      skip: ${{ steps.prepare.outputs.skip }}
+      publish: ${{ steps.prepare.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pin the commit and compute the version
+        id: prepare
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          set -euo pipefail
+          # Every job builds this commit, even if main moves during the run.
+          sha="$(git rev-parse HEAD)"
+          version="0.0.0-dev-$(date -u +%Y%m%d)"
+          skip=false
+          last="$(git tag --list 'v0.0.0-dev-*' --points-at "$sha" | head -n1)"
+          if [[ -n "$last" && "$FORCE" != "true" ]]; then
+            echo "Nightly $last is already at ${sha:0:7}; nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+            skip=true
+          fi
+          publish=true
+          [[ "$DRY_RUN" == "true" ]] && publish=false
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "skip=$skip"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "Nightly $version from ${sha:0:7} (publish: $publish)"
+
+  unit:
+    name: Unit tests
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Unit tests (race detector)
+        run: go test -race -count=1 ./...
+
+  integration:
+    name: Integration and conformance tests
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # testcontainers-go starts PostgreSQL in the runner's Docker.
+      - name: Integration tests
+        run: go test -tags integration -timeout 600s ./...
+      - name: Conformance tests
+        run: go test -tags conformance -timeout 300s ./internal/conformance/...
+
+  image:
+    name: Build and publish the image
+    needs: [prepare, unit, integration]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.publish == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Container image metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: type=raw,value=${{ needs.prepare.outputs.version }}
+          labels: org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+      - name: Build and push the image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.publish == 'true' }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+  publish-tag:
+    name: Move the nightly git tag
+    needs: [prepare, image]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag the built commit and delete the earlier nightly tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tag="v${VERSION}"
+          # A second run on the same day replaces that day's tag.
+          git tag -f -a "$tag" -m "Nightly build ${VERSION} from main at ${SHA:0:7}" "$SHA"
+          git push -f origin "refs/tags/$tag"
+          git ls-remote --tags origin 'refs/tags/v0.0.0-dev-*' \
+            | awk '{print $2}' | grep -v '\^{}$' | sed 's|refs/tags/||' \
+            | grep -vx "$tag" \
+            | while read -r old; do
+                echo "Deleting tag $old"
+                git push origin --delete "refs/tags/$old" || echo "::warning::Could not delete tag $old"
+              done
+          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "## Nightly \`${VERSION}\`"
+            echo
+            echo "Built from main at \`${SHA:0:7}\`."
+            echo
+            echo '```'
+            echo "docker pull ${repo}:${VERSION}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup-images:
+    name: Delete the earlier nightly images
+    needs: [prepare, publish-tag]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    # A failed cleanup leaves old images behind; the nightly is still good.
+    continue-on-error: true
+    permissions:
+      packages: write
+    steps:
+      # Only 0.0.0-dev-* tags are deleted; releases and 0.0.0-snapshot-* dev
+      # builds are kept. Today's image is always kept.
+      - name: Delete earlier nightly tags
+        uses: dataaxiom/ghcr-cleanup-action@d52806a0dc70b430571a37da1fde39733ffd640f # v1.2.2
+        with:
+          token: ${{ github.token }}
+          owner: ${{ github.repository_owner }}
+          package: fhir-server
+          delete-tags: 0.0.0-dev-*
+          exclude-tags: ${{ needs.prepare.outputs.version }}
+          delete-untagged: false
