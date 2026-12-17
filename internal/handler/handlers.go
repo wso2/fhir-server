@@ -1915,17 +1915,14 @@ func (h *fhirHandler) compartmentSearch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Build search params: OR across all compartment reference params, each pointing
-	// at the owner. Use comma-OR: "patient=Patient/123,performer=Patient/123" won't
-	// work as comma-OR is per-param. Instead, run the first param and accept that
-	// the OR across multiple params requires multiple searches merged client-side, OR
-	// run the first param only (common case: most resource types have a single param).
-	// For completeness, run one search per param and merge deduplicated.
+	// One search: OR the compartment reference parameters, AND the caller's
+	// other parameters. LIMIT/OFFSET and the total are applied to that
+	// disjunction, so a chart longer than a single page is not truncated and
+	// a resource that matches more than one parameter is returned once.
 	ownerRef := ownerType + "/" + ownerID
-	// Collect extra user-supplied params from the query string.
-	extraParams := map[string][]string{}
+	query := map[string][]string{}
 	for k, vs := range r.URL.Query() {
-		extraParams[k] = vs
+		query[k] = vs
 	}
 
 	page, _ := strconv.Atoi(r.URL.Query().Get("_page"))
@@ -1937,52 +1934,23 @@ func (h *fhirHandler) compartmentSearch(w http.ResponseWriter, r *http.Request) 
 		page = 1
 	}
 
-	// Run separate searches per compartment param, deduplicate by id.
-	seen := map[string]bool{}
-	var allEntries []map[string]any
-
-	for _, param := range validParams {
-		searchP := map[string][]string{param: {ownerRef}}
-		for k, vs := range extraParams {
-			if k != "_page" && k != "_count" {
-				searchP[k] = vs
-			}
+	result, err := h.store.Search(r.Context(), store.SearchParams{
+		ResourceType:    targetRT,
+		Params:          query,
+		Page:            page,
+		PageSize:        pageSize,
+		ReferenceAny:    validParams,
+		ReferenceTarget: ownerRef,
+	})
+	if err != nil {
+		if !writeSearchParamError(w, err) {
+			internalError(w, r, err)
 		}
-		result, err := h.store.Search(r.Context(), store.SearchParams{
-			ResourceType: targetRT,
-			Params:       searchP,
-			Page:         1,
-			PageSize:     1000, // fetch all for dedup; paginate after
-		})
-		if err != nil {
-			if !writeSearchParamError(w, err) {
-				internalError(w, r, err)
-			}
-			return
-		}
-		for _, entry := range result.Entries {
-			id, _ := entry["id"].(string)
-			if id != "" && !seen[id] {
-				seen[id] = true
-				allEntries = append(allEntries, entry)
-			}
-		}
+		return
 	}
 
-	// Apply pagination manually.
-	total := len(allEntries)
-	start := (page - 1) * pageSize
-	end := start + pageSize
-	if start > total {
-		start = total
-	}
-	if end > total {
-		end = total
-	}
-	page_entries := allEntries[start:end]
-
-	bundleEntries := make([]any, 0, len(page_entries))
-	for _, res := range page_entries {
+	bundleEntries := make([]any, 0, len(result.Entries))
+	for _, res := range result.Entries {
 		id, _ := res["id"].(string)
 		bundleEntries = append(bundleEntries, map[string]any{
 			"fullUrl":  fmt.Sprintf("%s/%s/%s", h.tenantBaseURL(r.Context()), targetRT, id),
@@ -1993,7 +1961,7 @@ func (h *fhirHandler) compartmentSearch(w http.ResponseWriter, r *http.Request) 
 	writeFHIR(w, r, http.StatusOK, map[string]any{
 		"resourceType": "Bundle",
 		"type":         "searchset",
-		"total":        total,
+		"total":        result.Total,
 		"entry":        bundleEntries,
 	})
 }

@@ -44,6 +44,15 @@ type SearchParams struct {
 	// CountOnly is set for _summary=count: compute the total but skip fetching
 	// and including the matching resources.
 	CountOnly bool
+	// ReferenceAny, with ReferenceTarget, is one additional predicate ANDed
+	// with Params: the resource matches if any named reference parameter
+	// points at ReferenceTarget ("Type/id", a bare id, or an absolute URL).
+	// A resource that matches more than one name is still one row. Empty
+	// ReferenceAny leaves the search unchanged. Compartment search uses this
+	// so subject OR performer is a single query with the caller's page and a
+	// true total, instead of a capped merge in memory.
+	ReferenceAny    []string
+	ReferenceTarget string
 }
 
 type SearchResult struct {
@@ -153,6 +162,9 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 		for _, v := range values {
 			b.applyParam(rawKey, v)
 		}
+	}
+	if len(sp.ReferenceAny) > 0 {
+		b.orReferenceParams(sp.ReferenceAny, sp.ReferenceTarget)
 	}
 
 	if b.err != nil {
@@ -2031,6 +2043,60 @@ func (b *queryBuilder) buildReferenceExists(param, modifier, value string) strin
 	// it matches identifier_system/value on a different index.
 	b.captureEqualityDrive("sp_reference", param, body)
 	return "SELECT 1 FROM sp_reference s WHERE s.tenant_id = current_setting('app.current_tenant', true) AND s.resource_id = r.fhir_id AND " + body
+}
+
+// orReferenceParams ANDs one disjunction of reference predicates: a resource
+// matches if any named parameter references target. The disjunction is a
+// single predicate, so LIMIT/OFFSET and COUNT(*) apply to the union of the
+// parameters and a resource that matches two of them counts once.
+//
+// Each disjunct is built by buildReferenceExists. When every disjunct is a
+// plain reference equality, the captured bodies drive the same sp-first walk
+// ordinary multi-value reference search uses (equalityUnionSQL dedupes by
+// resource id, then applies the page). If any disjunct was not captured — the
+// registry does not know it is a reference — those bodies are discarded.
+// Leaving a partial capture in place would page only the captured parameters
+// while the count still included the rest, which drops chart rows.
+func (b *queryBuilder) orReferenceParams(params []string, target string) {
+	names := make([]string, 0, len(params))
+	for _, p := range params {
+		if p != "" {
+			names = append(names, p)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	if strings.TrimSpace(target) == "" {
+		b.err = &InvalidParamError{Msg: "reference target is empty"}
+		return
+	}
+
+	bodiesBefore := len(b.numericBodies)
+	tableBefore := b.numericTable
+	usesBefore := b.usesSP
+
+	ors := make([]string, 0, len(names))
+	for _, param := range names {
+		sub := b.buildReferenceExists(param, "", target)
+		if sub == "" {
+			continue
+		}
+		ors = append(ors, "EXISTS ("+sub+")")
+	}
+	if len(b.numericBodies)-bodiesBefore != len(ors) {
+		b.numericBodies = b.numericBodies[:bodiesBefore]
+		b.numericTable = tableBefore
+		b.usesSP = usesBefore
+	}
+	switch len(ors) {
+	case 0:
+		return
+	case 1:
+		b.and(ors[0])
+	default:
+		b.and("(" + strings.Join(ors, " OR ") + ")")
+	}
 }
 
 // buildQuantityExists matches a quantity param against sp_quantity. The value is
