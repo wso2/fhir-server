@@ -1397,6 +1397,17 @@ func (b *queryBuilder) buildTypedExists(def searchparam.Definition, param, modif
 		return b.buildURIExists(param, modifier, value), true
 	case "reference":
 		return b.buildReferenceExists(param, modifier, value), true
+	case "special":
+		// Location.near is the only special-typed R4 search param, and the only
+		// one with an index behind it (sp_coords). Everything else of this type
+		// still fails closed.
+		if SupportsSpecialParam(b.rt, param) {
+			return b.buildNearExists(param, value), true
+		}
+		b.err = &UnsupportedParamError{Msg: fmt.Sprintf("param %q on %s has type %q which is not yet supported", param, b.rt, paramType)}
+		slog.Warn("unsupported search param type; failing request",
+			"resourceType", b.rt, "param", param, "paramType", paramType)
+		return "", false
 	default:
 		// special (e.g. Location.near) — not supported. Fail closed rather
 		// than silently dropping the predicate (which would broaden results).
@@ -1498,6 +1509,100 @@ func (b *queryBuilder) buildHeuristicExists(param, modifier, value string) (stri
 		tokQ := b.buildTokenExists(param, modifier, value)
 		return strQ + " UNION ALL " + tokQ, true
 	}
+}
+
+// SupportsSpecialParam reports whether a special-typed search param is
+// implemented. Location.near is the only one: it is indexed into sp_coords and
+// served by buildNearExists. Every other special param fails closed in search.
+func SupportsSpecialParam(resourceType, param string) bool {
+	return resourceType == "Location" && param == "near"
+}
+
+// nearUnitsToMetres maps the UCUM units R4 allows for Location.near to metres.
+var nearUnitsToMetres = map[string]float64{"m": 1, "km": 1000, "mi": 1609.344}
+
+// defaultNearMetres is the radius used when the search value omits distance and
+// units, which R4 leaves to the server (Location.near documents 5 km).
+const defaultNearMetres = 5000.0
+
+// metresPerDegreeLatitude is the length of one degree of latitude, close enough
+// for the bounding box that narrows the exact distance test.
+const metresPerDegreeLatitude = 111320.0
+
+// parseNear parses an R4 special search value for Location.near, which is
+// "[latitude]|[longitude]|[distance]|[units]" with the last two optional.
+func parseNear(value string) (lat, lon, radius float64, err error) {
+	parts := strings.Split(value, "|")
+	if len(parts) < 2 || len(parts) > 4 {
+		return 0, 0, 0, fmt.Errorf("near expects \"[latitude]|[longitude]|[distance]|[units]\", got %q", value)
+	}
+	if lat, err = strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err != nil {
+		return 0, 0, 0, fmt.Errorf("invalid latitude %q in near value %q", parts[0], value)
+	}
+	if lon, err = strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err != nil {
+		return 0, 0, 0, fmt.Errorf("invalid longitude %q in near value %q", parts[1], value)
+	}
+	if lat < -90 || lat > 90 {
+		return 0, 0, 0, fmt.Errorf("latitude %v out of range in near value %q", lat, value)
+	}
+	if lon < -180 || lon > 180 {
+		return 0, 0, 0, fmt.Errorf("longitude %v out of range in near value %q", lon, value)
+	}
+	radius = defaultNearMetres
+	if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+		d, derr := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
+		if derr != nil {
+			return 0, 0, 0, fmt.Errorf("invalid distance %q in near value %q", parts[2], value)
+		}
+		units := "km"
+		if len(parts) == 4 && strings.TrimSpace(parts[3]) != "" {
+			units = strings.ToLower(strings.TrimSpace(parts[3]))
+		}
+		mult, ok := nearUnitsToMetres[units]
+		if !ok {
+			return 0, 0, 0, fmt.Errorf("invalid units %q in near value %q, want m, km or mi", parts[3], value)
+		}
+		radius = d * mult
+	}
+	if radius <= 0 {
+		return 0, 0, 0, fmt.Errorf("distance in near value %q must be greater than zero", value)
+	}
+	return lat, lon, radius, nil
+}
+
+// buildNearExists builds the Location.near predicate. The bounding box on
+// latitude/longitude uses idx_sp_coords and rules out almost everything; the
+// haversine term then measures the true great-circle distance, so a box corner
+// beyond the radius is not returned.
+func (b *queryBuilder) buildNearExists(param, value string) string {
+	lat, lon, radius, err := parseNear(value)
+	if err != nil {
+		b.err = &InvalidParamError{Msg: err.Error()}
+		return "FALSE"
+	}
+	dLat := radius / metresPerDegreeLatitude
+	cosLat := math.Cos(lat * math.Pi / 180)
+	if math.Abs(cosLat) < 1e-6 {
+		cosLat = 1e-6
+	}
+	dLon := dLat / math.Abs(cosLat)
+	if dLon > 180 {
+		dLon = 180
+	}
+	rtP := b.next(b.rt)
+	pP := b.next(param)
+	latP := b.next(lat)
+	lonP := b.next(lon)
+	latLow := b.next(lat - dLat)
+	latHigh := b.next(lat + dLat)
+	lonLow := b.next(lon - dLon)
+	lonHigh := b.next(lon + dLon)
+	radiusP := b.next(radius)
+	return fmt.Sprintf("SELECT 1 FROM sp_coords s WHERE s.resource_id = r.fhir_id AND s.resource_type = %s AND s.param_name = %s"+
+		" AND s.latitude BETWEEN %s AND %s AND s.longitude BETWEEN %s AND %s"+
+		" AND 6371000 * 2 * asin(sqrt(power(sin(radians(s.latitude::float8 - %s) / 2), 2)"+
+		" + cos(radians(%s)) * cos(radians(s.latitude::float8)) * power(sin(radians(s.longitude::float8 - %s) / 2), 2))) <= %s",
+		rtP, pP, latLow, latHigh, lonLow, lonHigh, latP, latP, lonP, radiusP)
 }
 
 func (b *queryBuilder) buildStringExists(param, modifier, value string) string {
