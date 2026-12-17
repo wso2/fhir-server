@@ -59,15 +59,13 @@ Likewise, a version with `$export` adds `export_jobs`, `export_files`, `export_q
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE export_jobs, export_files, export_queue, export_tasks TO fhir_app;
 ```
 
-Enabling subscriptions adds `subscription_trees`. Grant the runtime role access before turning
-subscriptions on, otherwise `commitAndPublishMatches` fails and rolls back ordinary FHIR writes:
+A version with subscriptions adds `subscription_trees`. `Subscription` writes update it, so
+grant the runtime role access before upgrading, otherwise those writes fail. With subscriptions
+enabled, every write reads it before commit, so a missing grant fails all writes:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE subscription_trees TO fhir_app;
 ```
-
-Subscriptions stored before this feature do not have a tree yet. Re-save each active Subscription
-after enabling so its tree row is created.
 
 ## Network and identity boundary
 

@@ -53,7 +53,9 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# The IG package cache and subscription audit log use writable volumes.
+# Container-level security context. readOnlyRootFilesystem is safe because
+# everything the process writes to disk (the IG package cache, export files and
+# the subscription audit log) is volume-mounted.
 containerSecurityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true

@@ -29,14 +29,42 @@ Not supported:
 ## How a notification flows
 
 1. The store publishes one matching event after a write commits, so a rolled-back write never
-   notifies.
+   notifies. Only resource types that have a matching tree publish.
 2. The matching worker reads the subscription tree for the event's tenant and resource type and
    tests each subscription's `criteria`. It publishes one delivery job per match, keyed by
-   `tenant|resourceType` so delivery order per tenant and type is preserved.
+   `tenant/resourceType` so delivery order per tenant and type is preserved.
 3. The delivery worker reloads the `Subscription` before every attempt. A subscription that was
    deleted, is no longer `active`, or has passed `end` stops receiving notifications immediately.
 4. The worker sends the request. Permanent failures and exhausted retries are appended to the audit
    file, and the event is acknowledged.
+
+## Matching
+
+A matching event is tested against the tree for its tenant and resource type.
+
+- Criteria use the same search parameters and modifiers the search API accepts.
+- Most predicates are decided in memory from the resource's index values.
+- Chains, `_has`, `_text`, `_content`, `_filter`, `_list` and terminology modifiers (`:in`,
+  `:not-in`, `:above`, `:below`) fall back to a bounded database query for the subscriptions the
+  tree has not already ruled out. The query only runs while the event's version is still the
+  current one. If a newer version or a delete has already been written, the query is skipped and
+  those subscriptions do not match the older version.
+- A subscription only matches a resource in its own tenant.
+
+Each pod keeps matching trees in an in-memory cache. Postgres `LISTEN`/`NOTIFY` invalidates the
+cache when a Subscription write changes a tree.
+
+Matching limits:
+
+- An event processed before the cache invalidates sees the previous tree and can miss a
+  subscription that just started matching.
+- Opt-in delete notifications are not produced when the criteria need the database fallback. The
+  deleted version can no longer be searched. In-memory criteria match deletes normally.
+- If the terminology server permanently rejects a ValueSet or code system a fallback criterion uses,
+  matching that event fails and is retried until the lookup works again. No subscription matches
+  that event in the meantime, including ones decided in memory.
+
+## Delivery guarantee
 
 Delivery is at least once after a matching event reaches the broker. A crash after the subscriber
 accepts a request but before the offset commits repeats that notification. Subscribers must be
@@ -68,9 +96,14 @@ consumer partitions; delivery order per partition is still one at a time.
 Subscription settings are validated at startup even when `enabled` is false. A malformed proxy URL,
 retry value or allowlist fails startup; disabling subscriptions does not bypass validation.
 
-Existing deployments may already hold stored `Subscription` resources from before this feature. A
-matching tree is created when a Subscription for that resource type is written, so re-save each
-active Subscription after enabling, or notifications for that type will not start.
+Existing deployments may already hold `Subscription` resources from before this feature. A resource
+type's tree is built from every stored Subscription for it the first time any Subscription for that
+type is written. Until then, writes to that type publish nothing. Re-save one active Subscription
+per resource type after upgrading. The runtime role also needs access to `subscription_trees`; see
+[Deployment](./deployment.md).
+
+Locally, `SUBSCRIPTIONS_ENABLED=true docker compose --profile subscriptions up` starts Kafka and
+creates both topics.
 
 ## Notification request
 
@@ -114,16 +147,8 @@ Known limits:
 - URL userinfo, the query string and the fragment are removed from the endpoint before it is logged
   or audited, but tokens in the path stay visible. Prefer Basic auth or a header.
 - Delivery ignores `HTTP_PROXY` and `HTTPS_PROXY`. Only `delivery.proxy` enables a proxy.
-- Opt-in delete notifications are not delivered when the matching criteria need the database
-  fallback (chains, `_has`, terminology). In-memory criteria still match deletes normally.
 - A committed write whose matching event cannot be published is not retried. See the delivery
   guarantee above.
-- A Subscription change reaches matching through the Postgres listener. An event processed before
-  the cache invalidates sees the previous tree and can miss a subscriber that just started matching.
-- If the terminology server permanently rejects a ValueSet or code system used by a fallback
-  criterion, matching for that event fails and is retried until the lookup is restored. No
-  notification is sent for that event in the meantime, including for subscriptions that matched in
-  memory.
 - Concurrent writers can publish a later version of a resource before an earlier one. Subscribers
   should apply notifications by `versionId` and ignore an older version that arrives late.
 
@@ -153,7 +178,7 @@ delivery guarantee.
 
 Each record contains the tenant, subscription id, resource type and id, version, operation, sanitized
 endpoint, attempts, last status, last error, and the full delivery job. Replay is manual: publish the
-`job` value to the delivery topic with the `tenant|resourceType` key.
+`job` value to the delivery topic with the `tenant/resourceType` key.
 
 The `job.resource` field is redacted for Subscription payload deliveries. Those records can be
 replayed as notifications, but not as an exact resource replay. Fetch the original version from
@@ -181,6 +206,7 @@ Additional metrics:
 | `fhir_subscription_matching_duration_seconds` | histogram | Matching latency, including publishing delivery jobs |
 | `fhir_subscription_matching_fallback_calls_total` | counter | Matches that needed a database fallback query |
 | `fhir_subscription_matching_skipped_total` | counter | Events acknowledged without matching, by reason |
+| `fhir_subscription_publish_failures_total` | counter | Committed writes whose matching event was not published |
 | `fhir_subscription_delivery_delivered_total` | counter | Successful webhook deliveries |
 | `fhir_subscription_delivery_retries_total` | counter | Retried delivery attempts |
 | `fhir_subscription_delivery_discarded_total` | counter | Delivery jobs dropped, by reason |
