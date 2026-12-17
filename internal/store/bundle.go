@@ -82,6 +82,22 @@ func internalBundleError(entryIndex int, err error) *BundleError {
 	return &BundleError{HTTPStatus: 500, Code: "exception", EntryIndex: entryIndex, Diagnostics: internalErrorDiagnostics, cause: err}
 }
 
+// conditionalMatchBundleError maps a conditional-match failure. An unknown
+// parameter or unsupported modifier is HTTP 400 not-supported. Any other
+// error stays a 500.
+func conditionalMatchBundleError(entryIndex int, err error) *BundleError {
+	var unsup *UnsupportedParamError
+	if errors.As(err, &unsup) {
+		return &BundleError{
+			HTTPStatus:  400,
+			Code:        "not-supported",
+			EntryIndex:  entryIndex,
+			Diagnostics: unsup.Msg,
+		}
+	}
+	return internalBundleError(entryIndex, err)
+}
+
 // logCause logs the error behind an internal BundleError, if there is one.
 func (e *BundleError) logCause(entryIndex int) {
 	if e.cause != nil {
@@ -479,7 +495,7 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 				}
 				existingID, count, serr := s.conditionalMatch(ctx, rt, query)
 				if serr != nil {
-					return nil, nil, internalBundleError(i, serr)
+					return nil, nil, conditionalMatchBundleError(i, serr)
 				}
 				if count > 1 {
 					return nil, nil, &BundleError{HTTPStatus: 412, Code: "conflict", EntryIndex: i, Diagnostics: fmt.Sprintf("If-None-Exist matched %d resources", count)}
@@ -523,7 +539,7 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 			if id == "" && len(query) > 0 {
 				existingID, count, serr := s.conditionalMatch(ctx, rt, query.Encode())
 				if serr != nil {
-					return nil, nil, internalBundleError(i, serr)
+					return nil, nil, conditionalMatchBundleError(i, serr)
 				}
 				if count > 1 {
 					return nil, nil, &BundleError{HTTPStatus: 412, Code: "conflict", EntryIndex: i, Diagnostics: fmt.Sprintf("conditional update matched %d resources", count)}
@@ -549,7 +565,7 @@ func (s *Store) planOps(ctx context.Context, baseURL string, entries []BundleEnt
 			if id == "" && len(query) > 0 {
 				existingID, count, serr := s.conditionalMatch(ctx, rt, query.Encode())
 				if serr != nil {
-					return nil, nil, internalBundleError(i, serr)
+					return nil, nil, conditionalMatchBundleError(i, serr)
 				}
 				if count == 0 {
 					op.skip = true
@@ -595,12 +611,25 @@ func (s *Store) ConditionalMatch(ctx context.Context, resourceType, rawQuery str
 // skipping the exact COUNT(*) that would otherwise scan the entire match set.
 // The returned count is therefore 0, 1, or 2 (2 meaning "more than one"), which
 // the callers already branch on (>1 → 412, ==1 → reuse/target, ==0 → create).
+//
+// Handling is always strict. Lenient search drops an unknown parameter, and a
+// conditional update whose only criterion is misspelled (identifer=MRN-1) would
+// then match every resource of that type. A real criterion plus an unknown one
+// would match a wider set than the caller wrote. The same applies to an
+// unsupported modifier. Callers map UnsupportedParamError to HTTP 400
+// not-supported.
 func (s *Store) conditionalMatch(ctx context.Context, resourceType, rawQuery string) (id string, count int, err error) {
 	q, perr := url.ParseQuery(rawQuery)
 	if perr != nil {
 		return "", 0, perr
 	}
-	result, serr := s.Search(ctx, SearchParams{ResourceType: resourceType, Params: valuesToMap(q), PageSize: 2, Total: "none"})
+	result, serr := s.Search(ctx, SearchParams{
+		ResourceType:   resourceType,
+		Params:         valuesToMap(q),
+		PageSize:       2,
+		Total:          "none",
+		StrictHandling: true,
+	})
 	if serr != nil {
 		return "", 0, serr
 	}
