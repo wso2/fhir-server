@@ -170,7 +170,25 @@ func Delete(ctx context.Context, tx pgx.Tx, resourceType, resourceID string) err
 
 func (e *Extractor) appendParam(rs *RowSet, resourceType, resourceID string, resource map[string]any, d searchparam.Definition, lastUpdated time.Time) {
 	vals, err := fhirpath.EvaluatePolymorphic(d.FHIRPath, resource)
-	if err != nil || len(vals) == 0 {
+	if err != nil {
+		return
+	}
+	// A token ending in exists() is boolean-valued (the seed's
+	// "Patient.deceased.exists" is short for R4's "Patient.deceased.exists()
+	// and Patient.deceased != false"), but the evaluator passes exists() input
+	// through. Index one true/false row so a deceasedDateTime counts as true
+	// and an absent element as false.
+	if d.ParamType == "token" && (strings.HasSuffix(d.FHIRPath, ".exists") || strings.HasSuffix(d.FHIRPath, ".exists()")) {
+		present := false
+		for _, v := range vals {
+			if b, ok := v.(bool); !ok || b {
+				present = true
+				break
+			}
+		}
+		vals = []any{present}
+	}
+	if len(vals) == 0 {
 		return
 	}
 
