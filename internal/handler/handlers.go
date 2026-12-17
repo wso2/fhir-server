@@ -18,6 +18,7 @@ package handler
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -136,18 +137,27 @@ func (h *fhirHandler) readBody(r *http.Request) (map[string]any, error) {
 	return body, nil
 }
 
+// formatFromParam returns the representation a recognised _format query param
+// names. An explicit _format outranks the Accept header, so callers that would
+// answer with something other than the FHIR representation ask this first.
+func formatFromParam(r *http.Request) (string, bool) {
+	f := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("_format")))
+	switch {
+	case f == "xml" || strings.Contains(f, "+xml") || f == "application/xml":
+		return "xml", true
+	case f == "ttl" || f == "turtle" || strings.Contains(f, "turtle"):
+		return "turtle", true
+	case f == "json" || strings.Contains(f, "json"):
+		return "json", true
+	}
+	return "", false
+}
+
 // negotiatedFormat returns "xml", "turtle", or "json" based on the request's
 // _format query param (highest priority) or Accept header.
 func negotiatedFormat(r *http.Request) string {
-	if f := strings.ToLower(r.URL.Query().Get("_format")); f != "" {
-		switch {
-		case f == "xml" || strings.Contains(f, "+xml") || f == "application/xml":
-			return "xml"
-		case f == "ttl" || f == "turtle" || strings.Contains(f, "turtle"):
-			return "turtle"
-		case f == "json" || strings.Contains(f, "json"):
-			return "json"
-		}
+	if f, ok := formatFromParam(r); ok {
+		return f
 	}
 	accept := strings.ToLower(r.Header.Get("Accept"))
 	switch {
@@ -196,7 +206,29 @@ func writeSerErr(w http.ResponseWriter, r *http.Request, format string, err erro
 // client or proxy that changes the case must not be refused or read as another
 // type (#92).
 func contentBase(r *http.Request) string {
-	return strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+	return baseMediaType(r.Header.Get("Content-Type"))
+}
+
+// baseMediaType is a media type without its parameters, in lower case.
+func baseMediaType(v string) string {
+	return strings.ToLower(strings.TrimSpace(strings.SplitN(v, ";", 2)[0]))
+}
+
+// contentTypeHeader is the request's Content-Type with the media type folded to
+// lower case and its parameters kept as sent. A charset or multipart boundary
+// is part of what the stored bytes mean, so it is preserved on the resource;
+// dispatch and matching compare the base type only.
+func contentTypeHeader(r *http.Request) string {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return ""
+	}
+	parts := strings.SplitN(ct, ";", 2)
+	base := strings.ToLower(strings.TrimSpace(parts[0]))
+	if len(parts) == 1 {
+		return base
+	}
+	return base + ";" + parts[1]
 }
 
 // requireFHIRContent returns false (and writes 415) only when Content-Type is
@@ -216,6 +248,113 @@ func requireFHIRContent(w http.ResponseWriter, r *http.Request) bool {
 	operationOutcome(w, http.StatusUnsupportedMediaType, "error", "not-supported",
 		"Content-Type must be application/fhir+json, application/fhir+xml, or application/fhir+turtle")
 	return false
+}
+
+// isFHIRMediaType reports whether a Content-Type carries a FHIR resource. An
+// absent Content-Type counts as FHIR JSON, which is the server's default.
+func isFHIRMediaType(ct string) bool {
+	switch ct {
+	case "", "application/fhir+json", "application/json",
+		"application/fhir+xml", "application/xml",
+		"application/fhir+turtle", "text/turtle":
+		return true
+	}
+	return false
+}
+
+// readNativeBinaryBody turns a non-FHIR request body into the Binary resource
+// that holds it: the bytes become `data` and their media type `contentType`.
+func (h *fhirHandler) readNativeBinaryBody(r *http.Request) (map[string]any, error) {
+	r.Body = http.MaxBytesReader(nil, r.Body, h.maxBodyBytes)
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"resourceType": "Binary",
+		"contentType":  contentTypeHeader(r),
+		"data":         base64.StdEncoding.EncodeToString(b),
+	}, nil
+}
+
+// writeNativeBinary writes a Binary's decoded content when the client's Accept
+// names the stored content type, per "Serving Binary Resources" in R4. It
+// reports whether it wrote the response; when it did not, the caller falls
+// back to the FHIR representation (#116).
+func writeNativeBinary(w http.ResponseWriter, r *http.Request, resource map[string]any) bool {
+	ct, _ := resource["contentType"].(string)
+	// A Binary holding FHIR content is served as the Binary resource when the
+	// client asks for a FHIR type: only a non-FHIR Accept selects the stored
+	// bytes (R4, Serving Binary Resources using the RESTful API).
+	if ct == "" || isFHIRMediaType(baseMediaType(ct)) {
+		return false
+	}
+	// An explicit _format names the representation the client wants, and it
+	// outranks Accept, so it must be honoured before this interception.
+	if _, ok := formatFromParam(r); ok {
+		return false
+	}
+	if !acceptsMediaType(r, ct) {
+		return false
+	}
+	encoded, _ := resource["data"].(string)
+	if encoded == "" {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	// A native read is still a read: it carries the same validators as the FHIR
+	// representation and honours a conditional request, so a cached copy is not
+	// re-sent just because the client asked for the stored type.
+	setVersionHeaders(w, resource)
+	if representationNotModified(r, resource) {
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+	return true
+}
+
+// acceptsMediaType reports whether the request's Accept fields list the media
+// type of ct with a quality above zero. Every Accept field is read, since a
+// request may carry several, and the comparison ignores case and parameters on
+// both sides. A q=0 entry excludes the type rather than selecting it.
+func acceptsMediaType(r *http.Request, ct string) bool {
+	target := baseMediaType(ct)
+	for _, field := range r.Header.Values("Accept") {
+		for _, entry := range strings.Split(field, ",") {
+			parts := strings.Split(entry, ";")
+			if baseMediaType(parts[0]) != target {
+				continue
+			}
+			if entryQuality(parts[1:]) == 0 {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// entryQuality returns the q-value of an Accept entry's parameters, defaulting
+// to 1 when it carries none or the value cannot be read.
+func entryQuality(params []string) float64 {
+	for _, p := range params {
+		kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
+		if len(kv) != 2 || !strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+			continue
+		}
+		q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
+		if err != nil {
+			return 1
+		}
+		return q
+	}
+	return 1
 }
 
 // readFHIRBody parses a request body that may be JSON, XML, or Turtle.
@@ -336,6 +475,9 @@ func (h *fhirHandler) read(w http.ResponseWriter, r *http.Request) {
 	resource, err := h.store.Read(r.Context(), rt, id)
 	if err != nil {
 		handleError(w, r, err)
+		return
+	}
+	if rt == "Binary" && writeNativeBinary(w, r, resource) {
 		return
 	}
 	writeRead(w, r, resource)
@@ -741,14 +883,25 @@ func (h *fhirHandler) everything(w http.ResponseWriter, r *http.Request) {
 func (h *fhirHandler) create(w http.ResponseWriter, r *http.Request) {
 	rt := chi.URLParam(r, "resourceType")
 
-	if !requireFHIRContent(w, r) {
-		return
-	}
-
-	body, err := h.readFHIRBody(r)
-	if err != nil {
-		writeBodyError(w, "invalid JSON: ", err)
-		return
+	var body map[string]any
+	var err error
+	if rt == "Binary" && !isFHIRMediaType(contentBase(r)) {
+		// Native Binary: a non-FHIR Content-Type carries the bytes themselves,
+		// which become the Binary content (#116).
+		body, err = h.readNativeBinaryBody(r)
+		if err != nil {
+			writeBodyError(w, "invalid binary body: ", err)
+			return
+		}
+	} else {
+		if !requireFHIRContent(w, r) {
+			return
+		}
+		body, err = h.readFHIRBody(r)
+		if err != nil {
+			writeBodyError(w, "invalid JSON: ", err)
+			return
+		}
 	}
 
 	if bodyRT, ok := body["resourceType"].(string); ok && bodyRT != "" && bodyRT != rt {
