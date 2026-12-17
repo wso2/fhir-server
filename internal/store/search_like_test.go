@@ -16,7 +16,10 @@
 
 package store
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestLikeSearchesEscapeWildcards(t *testing.T) {
 	for _, tc := range []struct {
@@ -33,5 +36,23 @@ func TestLikeSearchesEscapeWildcards(t *testing.T) {
 		if got := b.args[len(b.args)-1]; got != tc.want {
 			t.Errorf("%s: pattern = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Token :text is a case-insensitive substring of sp_token.display and does not
+// filter on code. That is what makes a CodeableConcept.text row (display set,
+// code empty) match, and what lets a concept match either Coding.display or
+// CodeableConcept.text when both are indexed.
+func TestTokenTextSearchesDisplayNotCode(t *testing.T) {
+	b := &queryBuilder{rt: "Observation"}
+	sql := b.buildTokenExists("code", "text", "Fever")
+	if !strings.Contains(sql, "LOWER(s.display) LIKE") {
+		t.Fatalf("sql = %s, want a display substring match", sql)
+	}
+	if strings.Contains(sql, "s.code") {
+		t.Fatalf("sql = %s, :text must not require a code", sql)
+	}
+	if got := b.args[len(b.args)-1]; got != "%fever%" {
+		t.Fatalf("pattern = %v, want %%fever%%", got)
 	}
 }

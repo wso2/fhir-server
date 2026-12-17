@@ -267,13 +267,18 @@ var stringParts = []string{
 func appendTokenValues(rs *RowSet, rt, rid, param string, vals []any, lastUpdated time.Time) {
 	for _, v := range vals {
 		switch val := v.(type) {
-		case map[string]any: // Coding or CodeableConcept
+		case map[string]any: // Coding, CodeableConcept, Identifier, or ContactPoint
 			if codings, ok := val["coding"].([]any); ok {
+				// CodeableConcept. Index each Coding, then the concept's own text.
 				for _, c := range codings {
 					appendToken(rs, rt, rid, param, c, lastUpdated)
 				}
+				appendCodeableConceptText(rs, rt, rid, param, val, codings, lastUpdated)
+			} else if textOnlyCodeableConcept(val) {
+				// CodeableConcept with text and no coding array.
+				appendCodeableConceptText(rs, rt, rid, param, val, nil, lastUpdated)
 			} else {
-				// Plain Coding
+				// Plain Coding, Identifier, or ContactPoint.
 				appendToken(rs, rt, rid, param, val, lastUpdated)
 			}
 		case bool:
@@ -286,6 +291,55 @@ func appendTokenValues(rs *RowSet, rt, rid, param string, vals []any, lastUpdate
 			rs.spToken = append(rs.spToken, []any{rs.tenant, rid, rt, param, "", val, "", lastUpdated})
 		}
 	}
+}
+
+// appendCodeableConceptText stores CodeableConcept.text in sp_token.display so
+// token :text can match it. FHIR R4 :text searches Coding.display and
+// CodeableConcept.text (case-insensitive substring), not the code. The text is
+// never written into system or code, and this path does not emit :of-type rows.
+// When a coding on this concept is actually indexed with the same display, that
+// row already covers :text and no second row is written. Resources indexed
+// before this change have no text row; run $reindex so existing data picks it up.
+func appendCodeableConceptText(rs *RowSet, rt, rid, param string, concept map[string]any, codings []any, lastUpdated time.Time) {
+	text := strings.TrimSpace(asString(concept["text"]))
+	if text == "" || codeableConceptTextCovered(codings, text) {
+		return
+	}
+	rs.spToken = append(rs.spToken, []any{rs.tenant, rid, rt, param, "", "", text, lastUpdated})
+}
+
+// codeableConceptTextCovered reports whether some coding that appendToken would
+// store already carries this text as its display. A coding with no code is not
+// stored, so its display does not count.
+func codeableConceptTextCovered(codings []any, text string) bool {
+	for _, c := range codings {
+		m, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		code := asString(m["code"])
+		if code == "" {
+			code = asString(m["value"])
+		}
+		if code == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(asString(m["display"])), text) {
+			return true
+		}
+	}
+	return false
+}
+
+// textOnlyCodeableConcept reports a CodeableConcept that has human text and no
+// coding array. Coding, Identifier, and ContactPoint carry system, code,
+// display, or value and stay on the appendToken path.
+func textOnlyCodeableConcept(val map[string]any) bool {
+	if strings.TrimSpace(asString(val["text"])) == "" {
+		return false
+	}
+	return asString(val["code"]) == "" && asString(val["value"]) == "" &&
+		asString(val["system"]) == "" && asString(val["display"]) == ""
 }
 
 // OfTypeSuffix is appended to a token param name to store the auxiliary index
