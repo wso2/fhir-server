@@ -81,6 +81,12 @@ services:
         done
     restart: "no"
 
+  audit-permissions:
+    image: postgres:18-alpine
+    entrypoint: ["chown", "65532:65532", "/data/subscriptions"]
+    volumes:
+      - subscription-audit:/data/subscriptions
+
   server:
     # Released multi-arch image, published to GHCR by the release workflow
     # (also available pinned as ghcr.io/wso2/fhir-server:v<version>). To run
@@ -103,13 +109,17 @@ services:
       LOG_LEVEL: info
       SUBSCRIPTIONS_ENABLED: ${SUBSCRIPTIONS_ENABLED:-false}
       SUBSCRIPTIONS_KAFKA_BROKERS: kafka:29092
+      SUBSCRIPTIONS_AUDIT_PATH: /data/subscriptions/subscription-audit.log
       # IG_PACKAGES: hl7.fhir.us.core@6.1.0,hl7.fhir.us.carin-bb@2.0.0
       IG_CACHE_DIR: /data/fhir-ig-cache
     volumes:
       - igcache:/data/fhir-ig-cache
+      - subscription-audit:/data/subscriptions
     depends_on:
       db:
         condition: service_healthy
+      audit-permissions:
+        condition: service_completed_successfully
       kafka-topics:
         condition: service_completed_successfully
         required: false
@@ -121,3 +131,4 @@ services:
 volumes:
   pgdata:
   igcache:
+  subscription-audit:

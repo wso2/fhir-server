@@ -18,8 +18,12 @@ package config
 
 import (
 	"fmt"
+	"math"
+	"net"
+	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -30,6 +34,9 @@ type SubscriptionsConfig struct {
 	Broker              SubscriptionBrokerConfig
 	Topics              SubscriptionNames
 	ConsumerGroups      SubscriptionNames
+	Workers             SubscriptionWorkers
+	Delivery            SubscriptionDeliveryConfig
+	Audit               SubscriptionAuditConfig
 }
 
 type SubscriptionBrokerConfig struct {
@@ -64,6 +71,35 @@ type SubscriptionNames struct {
 	Delivery string `yaml:"delivery"`
 }
 
+type SubscriptionWorkers struct {
+	Matching int
+	Delivery int
+}
+
+// SubscriptionDeliveryConfig configures rest-hook delivery; when Proxy is set,
+// the proxy resolves destinations again and owns final egress policy.
+type SubscriptionDeliveryConfig struct {
+	Timeout              time.Duration
+	AllowedEndpoints     []string
+	AllowPrivateNetworks bool
+	Proxy                string
+	Retry                SubscriptionRetryConfig
+}
+
+type SubscriptionRetryConfig struct {
+	MaxRetries   int
+	InitialDelay time.Duration
+	Multiplier   float64
+	MaxDelay     time.Duration
+	Jitter       float64
+}
+
+type SubscriptionAuditConfig struct {
+	Path       string
+	MaxSizeMB  int
+	MaxBackups int
+}
+
 type fileSubscriptions struct {
 	Enabled             *bool `yaml:"enabled"`
 	DeleteNotifications *bool `yaml:"deleteNotifications"`
@@ -73,6 +109,28 @@ type fileSubscriptions struct {
 	} `yaml:"broker"`
 	Topics         SubscriptionNames `yaml:"topics"`
 	ConsumerGroups SubscriptionNames `yaml:"consumerGroups"`
+	Workers        struct {
+		Matching *int `yaml:"matching"`
+		Delivery *int `yaml:"delivery"`
+	} `yaml:"workers"`
+	Delivery struct {
+		Timeout              string   `yaml:"timeout"`
+		AllowedEndpoints     []string `yaml:"allowedEndpoints"`
+		AllowPrivateNetworks *bool    `yaml:"allowPrivateNetworks"`
+		Proxy                string   `yaml:"proxy"`
+		Retry                struct {
+			MaxRetries   *int     `yaml:"maxRetries"`
+			InitialDelay string   `yaml:"initialDelay"`
+			Multiplier   *float64 `yaml:"multiplier"`
+			MaxDelay     string   `yaml:"maxDelay"`
+			Jitter       *float64 `yaml:"jitter"`
+		} `yaml:"retry"`
+	} `yaml:"delivery"`
+	Audit struct {
+		Path       string `yaml:"path"`
+		MaxSizeMB  *int   `yaml:"maxSizeMB"`
+		MaxBackups *int   `yaml:"maxBackups"`
+	} `yaml:"audit"`
 }
 
 type fileKafka struct {
@@ -117,7 +175,29 @@ func resolveSubscriptions(f fileSubscriptions) (SubscriptionsConfig, error) {
 		Matching: pick(os.Getenv("SUBSCRIPTIONS_CONSUMER_GROUPS_MATCHING"), f.ConsumerGroups.Matching, "fhir-subscriptions-matching"),
 		Delivery: pick(os.Getenv("SUBSCRIPTIONS_CONSUMER_GROUPS_DELIVERY"), f.ConsumerGroups.Delivery, "fhir-subscriptions-delivery"),
 	}
-	return s, validateSubscriptionNames(s)
+	if err := validateSubscriptionNames(s); err != nil {
+		return s, err
+	}
+
+	if s.Workers.Matching, err = resolveIntTunable("SUBSCRIPTIONS_WORKERS_MATCHING", "subscriptions.workers.matching", f.Workers.Matching, 4, 1, math.MaxInt); err != nil {
+		return s, err
+	}
+	if s.Workers.Delivery, err = resolveIntTunable("SUBSCRIPTIONS_WORKERS_DELIVERY", "subscriptions.workers.delivery", f.Workers.Delivery, 8, 1, math.MaxInt); err != nil {
+		return s, err
+	}
+	if s.Delivery, err = resolveSubscriptionDelivery(f); err != nil {
+		return s, err
+	}
+
+	s.Audit.Path = pick(os.Getenv("SUBSCRIPTIONS_AUDIT_PATH"), f.Audit.Path, "./subscription-audit.log")
+	if strings.TrimSpace(s.Audit.Path) == "" {
+		return s, fmt.Errorf("SUBSCRIPTIONS_AUDIT_PATH or subscriptions.audit.path must not be blank")
+	}
+	if s.Audit.MaxSizeMB, err = resolveIntTunable("SUBSCRIPTIONS_AUDIT_MAX_SIZE_MB", "subscriptions.audit.maxSizeMB", f.Audit.MaxSizeMB, 100, 1, math.MaxInt); err != nil {
+		return s, err
+	}
+	s.Audit.MaxBackups, err = resolveIntTunable("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "subscriptions.audit.maxBackups", f.Audit.MaxBackups, 5, 0, math.MaxInt)
+	return s, err
 }
 
 var kafkaTopicName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)
@@ -190,10 +270,121 @@ func resolveKafka(k *KafkaConfig, f fileKafka) error {
 	return nil
 }
 
+func resolveSubscriptionDelivery(f fileSubscriptions) (SubscriptionDeliveryConfig, error) {
+	var d SubscriptionDeliveryConfig
+	var err error
+	if d.Timeout, err = subscriptionDuration("SUBSCRIPTIONS_DELIVERY_TIMEOUT", "subscriptions.delivery.timeout", f.Delivery.Timeout, 10*time.Second); err != nil {
+		return d, err
+	}
+	d.AllowedEndpoints = append([]string{}, f.Delivery.AllowedEndpoints...)
+	if raw := os.Getenv("SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS"); raw != "" {
+		d.AllowedEndpoints = strings.Split(raw, ",")
+	}
+	for i, endpoint := range d.AllowedEndpoints {
+		d.AllowedEndpoints[i] = strings.TrimSpace(endpoint)
+		if !validAllowedSubscriptionEndpoint(d.AllowedEndpoints[i]) {
+			return d, fmt.Errorf("invalid endpoint %q in SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS or subscriptions.delivery.allowedEndpoints", endpoint)
+		}
+	}
+	if d.AllowPrivateNetworks, err = resolveBoolSetting(false, f.Delivery.AllowPrivateNetworks, "SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS"); err != nil {
+		return d, err
+	}
+	d.Proxy = pick(os.Getenv("SUBSCRIPTIONS_DELIVERY_PROXY"), f.Delivery.Proxy)
+	if d.Proxy != "" {
+		if err := validateDeliveryProxyURL(d.Proxy); err != nil {
+			return d, err
+		}
+	}
+	r := &d.Retry
+	rf := f.Delivery.Retry
+	if r.MaxRetries, err = resolveIntTunable("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "subscriptions.delivery.retry.maxRetries", rf.MaxRetries, 5, 0, math.MaxInt-1); err != nil {
+		return d, err
+	}
+	if r.InitialDelay, err = subscriptionDuration("SUBSCRIPTIONS_DELIVERY_RETRY_INITIAL_DELAY", "subscriptions.delivery.retry.initialDelay", rf.InitialDelay, time.Second); err != nil {
+		return d, err
+	}
+	if r.Multiplier, err = subscriptionFloat("SUBSCRIPTIONS_DELIVERY_RETRY_MULTIPLIER", "subscriptions.delivery.retry.multiplier", rf.Multiplier, 2, 1, math.MaxFloat64); err != nil {
+		return d, err
+	}
+	if r.MaxDelay, err = subscriptionDuration("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY", "subscriptions.delivery.retry.maxDelay", rf.MaxDelay, 16*time.Second); err != nil {
+		return d, err
+	}
+	if r.MaxDelay < r.InitialDelay {
+		return d, fmt.Errorf("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY or subscriptions.delivery.retry.maxDelay must be at least initialDelay")
+	}
+	r.Jitter, err = subscriptionFloat("SUBSCRIPTIONS_DELIVERY_RETRY_JITTER", "subscriptions.delivery.retry.jitter", rf.Jitter, 0.2, 0, 1)
+	return d, err
+}
+
+func validAllowedSubscriptionEndpoint(entry string) bool {
+	if entry == "" {
+		return false
+	}
+	if net.ParseIP(entry) != nil {
+		return true
+	}
+	if _, _, err := net.ParseCIDR(entry); err == nil {
+		return true
+	}
+	host := strings.TrimPrefix(entry, "*.")
+	if host == "" || len(host) > 253 || strings.Contains(host, "*") || strings.ContainsAny(host, ":/@") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if r != '-' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateDeliveryProxyURL(raw string) error {
+	// Never echo the raw URL or url.Parse error because proxy URLs may carry credentials.
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: must be an http or https URL with a host")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Hostname() == "" {
+		return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: must be an http or https URL with a host")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: invalid port")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("invalid SUBSCRIPTIONS_DELIVERY_PROXY or subscriptions.delivery.proxy: invalid port")
+		}
+	}
+	return nil
+}
+
 func subscriptionDuration(envVar, fileKey, raw string, def time.Duration) (time.Duration, error) {
 	d, err := resolveTimeout(envVar, fileKey, raw, def)
 	if err == nil && d == 0 {
 		err = fmt.Errorf("%s or %s must be positive", envVar, fileKey)
 	}
 	return d, err
+}
+
+func subscriptionFloat(envVar, fileKey string, fileVal *float64, def, min, max float64) (float64, error) {
+	v, source := def, fileKey
+	if raw := os.Getenv(envVar); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s %q: must be a number: %w", envVar, raw, err)
+		}
+		v, source = parsed, envVar
+	} else if fileVal != nil {
+		v = *fileVal
+	}
+	if math.IsNaN(v) || v < min || v > max {
+		return 0, fmt.Errorf("%s (%g) out of range: must be between %g and %g", source, v, min, max)
+	}
+	return v, nil
 }
