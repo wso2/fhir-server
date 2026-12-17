@@ -77,3 +77,37 @@ func TestApplyParam_UnknownParamNonFiniteValueNotRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestDecimalEqualityBounds(t *testing.T) {
+	for _, tc := range []struct {
+		value    string
+		wantLow  string
+		wantHigh string
+		wantExp  int32
+	}{
+		{"100", "995", "1005", -1},
+		{"5.4", "535", "545", -2},
+		{"5.40", "5395", "5405", -3},
+		{"4.3e-1", "425", "435", -3},
+		{"-100", "-1005", "-995", -1},
+		{"0", "-5", "5", -1},
+		{"0.00", "-5", "5", -3},
+	} {
+		low, high, ok := decimalEqualityBounds(tc.value)
+		if !ok {
+			t.Fatalf("decimalEqualityBounds(%q): ok = false, want true", tc.value)
+		}
+		if low.Int.String() != tc.wantLow || low.Exp != tc.wantExp {
+			t.Errorf("decimalEqualityBounds(%q) low = (%s, %d), want (%s, %d)", tc.value, low.Int, low.Exp, tc.wantLow, tc.wantExp)
+		}
+		if high.Int.String() != tc.wantHigh || high.Exp != tc.wantExp {
+			t.Errorf("decimalEqualityBounds(%q) high = (%s, %d), want (%s, %d)", tc.value, high.Int, high.Exp, tc.wantHigh, tc.wantExp)
+		}
+	}
+
+	for _, invalid := range []string{"", "abc", "1_000", "1.0_0", ".+5", "1.+2", "1e999999"} {
+		if _, _, ok := decimalEqualityBounds(invalid); ok {
+			t.Errorf("decimalEqualityBounds(%q): ok = true, want false", invalid)
+		}
+	}
+}
