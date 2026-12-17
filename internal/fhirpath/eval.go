@@ -31,7 +31,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 )
 
 // Evaluate evaluates a FHIRPath expression against a FHIR resource (as
@@ -86,7 +85,8 @@ type node struct {
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
-// parseCache memoises the compiled AST for every distinct FHIRPath expression.
+// parseCache memoises the compiled AST of each FHIRPath expression (bounded,
+// see exprCache).
 // Search-parameter expressions are a small fixed set re-evaluated against every
 // indexed resource, so without this each resource re-tokenises and re-parses
 // ~20–40 expressions from scratch — pure wasted CPU on the ingest hot path.
@@ -94,7 +94,7 @@ type node struct {
 // The cached *parseResult is treated as immutable: evalNode only reads the node
 // tree, never mutates it, so a single compiled AST is safe to share across
 // concurrent evaluations.
-var parseCache sync.Map // map[string]*parseResult
+var parseCache = newExprCache[*parseResult](maxCachedExpressions)
 
 type parseResult struct {
 	chains [][]node
@@ -105,12 +105,11 @@ type parseResult struct {
 // Each chain is evaluated sequentially; results across chains are unioned.
 // Results (including parse errors) are memoised per expression string.
 func parse(expr string) ([][]node, error) {
-	if cached, ok := parseCache.Load(expr); ok {
-		pr := cached.(*parseResult)
+	if pr, ok := parseCache.load(expr); ok {
 		return pr.chains, pr.err
 	}
 	chains, err := parseUncached(expr)
-	parseCache.Store(expr, &parseResult{chains: chains, err: err})
+	parseCache.store(expr, &parseResult{chains: chains, err: err})
 	return chains, err
 }
 
