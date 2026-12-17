@@ -2821,9 +2821,18 @@ func (b *queryBuilder) numericEqualityCondition(prefix, value, storedRange strin
 	return match
 }
 
+// numericStorageScale is the fractional scale of the DECIMAL(20,6) value columns
+// in sp_number, sp_quantity and sp_composite_token_quantity.
+const numericStorageScale = 6
+
 // decimalEqualityBounds keeps written trailing zeros and exponent precision.
 // Multiplying the integer significand by ten lets us add or subtract half
 // of the last written digit while keeping both SQL parameters exact decimals.
+// When the query is written with more fractional digits than numericStorageScale,
+// the unrounded interval can fall between adjacent DECIMAL(20,6) values and
+// match nothing; in that case the query is rounded (half away from zero,
+// matching PostgreSQL numeric) to 6 decimal places and expanded to ±0.5e-6 so
+// it matches the corresponding stored 6-dp value.
 func decimalEqualityBounds(value string) (low, high pgtype.Numeric, ok bool) {
 	if strings.ContainsRune(value, '_') {
 		return low, high, false
@@ -2855,6 +2864,25 @@ func decimalEqualityBounds(value string) (low, high pgtype.Numeric, ok bool) {
 	// integral digits, including the extra digit for the half-unit bound.
 	if scale < -16383 || scale+int64(len(digits))+1 > 131072 {
 		return low, high, false
+	}
+	if minScale := int64(-(numericStorageScale + 1)); scale < minScale {
+		drop := minScale - scale
+		if drop > int64(len(digits)) {
+			coefficient.SetInt64(0)
+		} else {
+			neg := coefficient.Sign() < 0
+			abs := new(big.Int).Abs(coefficient)
+			divisor := new(big.Int).Exp(big.NewInt(10), big.NewInt(drop), nil)
+			quot, rem := new(big.Int).QuoRem(abs, divisor, new(big.Int))
+			if rem.Mul(rem, big.NewInt(2)).Cmp(divisor) >= 0 {
+				quot.Add(quot, big.NewInt(1))
+			}
+			if neg {
+				quot.Neg(quot)
+			}
+			coefficient = quot
+		}
+		scale = minScale
 	}
 	coefficient.Mul(coefficient, big.NewInt(10))
 	half := big.NewInt(5)

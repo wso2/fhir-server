@@ -92,6 +92,15 @@ func TestDecimalEqualityBounds(t *testing.T) {
 		{"-100", "-1005", "-995", -1},
 		{"0", "-5", "5", -1},
 		{"0.00", "-5", "5", -3},
+		// Exact storage scale (6 dp) stays unrounded; finer queries clamp to
+		// the nearest DECIMAL(20,6) value ±0.5e-6 so the interval is non-empty.
+		{"1.000001", "10000005", "10000015", -7},
+		{"1.0000001", "9999995", "10000005", -7},
+		{"0.0000001", "-5", "5", -7},
+		{"123456789.0000001", "1234567889999995", "1234567890000005", -7},
+		{"1.0000005", "10000005", "10000015", -7},
+		{"-1.0000005", "-10000015", "-10000005", -7},
+		{"1e-10000", "-5", "5", -7},
 	} {
 		low, high, ok := decimalEqualityBounds(tc.value)
 		if !ok {

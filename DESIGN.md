@@ -715,7 +715,7 @@ Consolidated here so they're easy to find. Each is a conscious choice, not an ov
 | Reindex | Explicit tenant-scoped background jobs; no automatic trigger on definition changes | Operators control when to rebuild existing indexes and monitor completion |
 | Bulk export | Leased tasks per resource type; state at `transactionTime` via history, not a held snapshot | Exports run for minutes to hours; a long transaction would block vacuum and other exports |
 | Search params | Composite & special (e.g. `Location.near` without support) fail closed | Don't silently widen result sets |
-| Numeric search | Number, quantity and composite searches compare against values stored as `DECIMAL(20,6)` | Indexing rounds values to six fractional digits. Exact query bounds cannot recover digits lost on write. |
+| Numeric search | Number, quantity and composite searches compare against values stored as `DECIMAL(20,6)` | Indexing rounds values to six fractional digits. Equality queries written with more than six fractional digits round to the nearest six-decimal value (±0.5e-6) so stored rows stay matchable, and cannot distinguish values that round to the same stored number. |
 | Unknown param | Heuristic typing, not rejection | Graceful degradation for not-yet-loaded custom params |
 | FHIRPath | Scoped subset (no arithmetic/string ops) | Engine exists for search extraction, not general evaluation |
 | Serialization | XML/Turtle best-effort; JSON first-class | JSON is the dominant FHIR wire format |
