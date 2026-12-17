@@ -34,8 +34,12 @@ Instead of building, you can pull an image from
 | Tag | What it is |
 | --- | --- |
 | `latest`, `v<version>` (e.g. `v2.3.0`) | A release. Use these in production. |
-| `0.0.0-dev-YYYYMMDD` | The nightly build of `main`, published only when all tests pass. Only the newest nightly is kept. |
-| `0.0.0-snapshot-YYYYMMDD-<commit>` | A dev build of a branch or commit, made on request to try a fix before it is released. |
+| `<next>-dev.YYYYMMDD` (e.g. `2.4.0-dev.20261217`) | The nightly build of `main`, published only when all tests pass. Only the newest nightly is kept. |
+| `<next>-snapshot.YYYYMMDD-<commit>` (e.g. `2.4.0-snapshot.20261217-a2d6564`) | A dev build of a branch or commit, made on request to try a fix before it is released. |
+
+`<next>` is the release that `main` is heading for, so `2.4.0-dev.20261217` is newer than `v2.3.0`
+and older than `v2.4.0`. These tags are never `latest`: `docker pull ghcr.io/wso2/fhir-server`
+without a tag still gets the newest release.
 
 Nightly and dev builds are not releases: use them for testing only.
 

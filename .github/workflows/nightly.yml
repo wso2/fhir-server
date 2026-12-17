@@ -1,14 +1,16 @@
 name: Nightly Build
 
 # Builds main every night and publishes the container image
-# ghcr.io/<owner>/fhir-server:0.0.0-dev-YYYYMMDD, but only when the unit,
-# integration and conformance tests pass. It then moves the git tag
-# v0.0.0-dev-YYYYMMDD to the built commit and deletes the earlier nightly tags
-# and images, so only the newest nightly exists.
+# ghcr.io/<owner>/fhir-server:<next>-dev.YYYYMMDD, but only when the unit,
+# integration and conformance tests pass. <next> is the release version.txt
+# leads to: with 2.4.0-dev in version.txt the nightly is 2.4.0-dev.20261217. It
+# then moves the git tag v<next>-dev.YYYYMMDD to the built commit and deletes
+# the earlier nightly tags and images, so only the newest nightly exists.
 #
 # A nightly is not a release: it creates no GitHub Release and never moves the
-# latest or v<version> image tags, which only release.yml sets. 0.0.0-dev sorts
-# below every real version, so no tool takes a nightly for a newer release.
+# latest or v<version> image tags, which only release.yml sets. As a SemVer
+# pre-release it sorts above the last release and below the next one, and tools
+# don't offer pre-releases as upgrades.
 #
 # The run is skipped when the newest nightly tag already points at the tip of
 # main. A manual run is a dry run by default: it runs the tests and builds the
@@ -61,9 +63,15 @@ jobs:
           set -euo pipefail
           # Every job builds this commit, even if main moves during the run.
           sha="$(git rev-parse HEAD)"
-          version="0.0.0-dev-$(date -u +%Y%m%d)"
+          # version.txt holds the next release with -dev, e.g. 2.4.0-dev.
+          base="$(tr -d '[:space:]' < version.txt)"
+          base="${base%-dev}"
+          if ! [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version.txt must hold X.Y.Z or X.Y.Z-dev (got '$(cat version.txt)')"; exit 1
+          fi
+          version="${base}-dev.$(date -u +%Y%m%d)"
           skip=false
-          last="$(git tag --list 'v0.0.0-dev-*' --points-at "$sha" | head -n1)"
+          last="$(git tag --list 'v*-dev.*' --points-at "$sha" | head -n1)"
           if [[ -n "$last" && "$FORCE" != "true" ]]; then
             echo "Nightly $last is already at ${sha:0:7}; nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
             skip=true
@@ -183,7 +191,7 @@ jobs:
           # A second run on the same day replaces that day's tag.
           git tag -f -a "$tag" -m "Nightly build ${VERSION} from main at ${SHA:0:7}" "$SHA"
           git push -f origin "refs/tags/$tag"
-          git ls-remote --tags origin 'refs/tags/v0.0.0-dev-*' \
+          git ls-remote --tags origin 'refs/tags/v*-dev.*' \
             | awk '{print $2}' | grep -v '\^{}$' | sed 's|refs/tags/||' \
             | grep -vx "$tag" \
             | while read -r old; do
@@ -211,14 +219,14 @@ jobs:
     permissions:
       packages: write
     steps:
-      # Only 0.0.0-dev-* tags are deleted; releases and 0.0.0-snapshot-* dev
-      # builds are kept. Today's image is always kept.
+      # Only nightly tags (<next>-dev.YYYYMMDD) are deleted; releases and dev
+      # builds (<next>-snapshot.*) are kept. Today's image is always kept.
       - name: Delete earlier nightly tags
         uses: dataaxiom/ghcr-cleanup-action@d52806a0dc70b430571a37da1fde39733ffd640f # v1.2.2
         with:
           token: ${{ github.token }}
           owner: ${{ github.repository_owner }}
           package: fhir-server
-          delete-tags: 0.0.0-dev-*
+          delete-tags: '*-dev.*'
           exclude-tags: ${{ needs.prepare.outputs.version }}
           delete-untagged: false
