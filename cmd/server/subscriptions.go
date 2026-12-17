@@ -21,6 +21,7 @@ import (
 
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/broker/kafka"
+	brokerplugin "github.com/wso2/fhir-server/internal/broker/plugin"
 	"github.com/wso2/fhir-server/internal/config"
 )
 
@@ -28,6 +29,12 @@ func openSubscriptionBroker(cfg config.SubscriptionBrokerConfig) (broker.Broker,
 	switch cfg.Type {
 	case "kafka":
 		return kafka.New(cfg.Kafka)
+	case "plugin":
+		b, err := brokerplugin.OpenWithChecksum(cfg.Plugin.Path, cfg.Plugin.Config, cfg.Plugin.SHA256)
+		if err != nil {
+			return nil, fmt.Errorf("open subscription broker plugin: %w", err)
+		}
+		return b, nil
 	default:
 		return nil, fmt.Errorf("unsupported subscription broker type %q", cfg.Type)
 	}

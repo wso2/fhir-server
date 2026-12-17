@@ -53,7 +53,7 @@ database drops the instance from the load balancer on the next probe and recover
 quickly. Readiness does **not** probe the terminology server; monitor that separately — see
 [Observability](./observability.md).
 
-Readiness also does not include subscription health. A Kafka outage stops
+Readiness also does not include subscription health. A Kafka or broker-plugin outage stops
 notifications but must not take the FHIR API out of the load balancer. Use
 `/health/subscriptions` for that signal instead.
 

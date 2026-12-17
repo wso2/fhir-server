@@ -155,7 +155,11 @@ subscriptions:
   enabled: false                    # SUBSCRIPTIONS_ENABLED
   deleteNotifications: false        # SUBSCRIPTIONS_DELETE_NOTIFICATIONS
   broker:
-    type: kafka                     # SUBSCRIPTIONS_BROKER_TYPE (kafka)
+    type: kafka                     # SUBSCRIPTIONS_BROKER_TYPE (kafka or plugin)
+    plugin:
+      path: ""                      # SUBSCRIPTIONS_BROKER_PLUGIN_PATH
+      sha256: ""                    # SUBSCRIPTIONS_BROKER_PLUGIN_SHA256 (optional, pins the plugin binary)
+      config: {}
     kafka:
       brokers: ["localhost:9092"]   # SUBSCRIPTIONS_KAFKA_BROKERS (comma-separated)
       clientId: fhir-server         # SUBSCRIPTIONS_KAFKA_CLIENT_ID

@@ -40,8 +40,15 @@ type SubscriptionsConfig struct {
 }
 
 type SubscriptionBrokerConfig struct {
-	Type  string
-	Kafka KafkaConfig
+	Type   string
+	Plugin SubscriptionPluginConfig
+	Kafka  KafkaConfig
+}
+
+type SubscriptionPluginConfig struct {
+	Path   string         `yaml:"path"`
+	SHA256 string         `yaml:"sha256"`
+	Config map[string]any `yaml:"config"`
 }
 
 type KafkaConfig struct {
@@ -104,8 +111,9 @@ type fileSubscriptions struct {
 	Enabled             *bool `yaml:"enabled"`
 	DeleteNotifications *bool `yaml:"deleteNotifications"`
 	Broker              struct {
-		Type  string    `yaml:"type"`
-		Kafka fileKafka `yaml:"kafka"`
+		Type   string                   `yaml:"type"`
+		Plugin SubscriptionPluginConfig `yaml:"plugin"`
+		Kafka  fileKafka                `yaml:"kafka"`
 	} `yaml:"broker"`
 	Topics         SubscriptionNames `yaml:"topics"`
 	ConsumerGroups SubscriptionNames `yaml:"consumerGroups"`
@@ -157,8 +165,17 @@ func resolveSubscriptions(f fileSubscriptions) (SubscriptionsConfig, error) {
 		return s, err
 	}
 	if s.Broker.Type, err = resolveEnumTunable("SUBSCRIPTIONS_BROKER_TYPE", "subscriptions.broker.type",
-		f.Broker.Type, "kafka", []string{"kafka"}); err != nil {
+		f.Broker.Type, "kafka", []string{"kafka", "plugin"}); err != nil {
 		return s, err
+	}
+	s.Broker.Plugin = f.Broker.Plugin
+	s.Broker.Plugin.Path = pick(os.Getenv("SUBSCRIPTIONS_BROKER_PLUGIN_PATH"), f.Broker.Plugin.Path)
+	s.Broker.Plugin.SHA256 = pick(os.Getenv("SUBSCRIPTIONS_BROKER_PLUGIN_SHA256"), f.Broker.Plugin.SHA256)
+	if s.Broker.Plugin.Config == nil {
+		s.Broker.Plugin.Config = map[string]any{}
+	}
+	if s.Enabled && s.Broker.Type == "plugin" && strings.TrimSpace(s.Broker.Plugin.Path) == "" {
+		return s, fmt.Errorf("set SUBSCRIPTIONS_BROKER_PLUGIN_PATH or subscriptions.broker.plugin.path for the plugin broker")
 	}
 	s.Broker.Kafka = KafkaConfig{Brokers: []string{"localhost:9092"}, ClientID: "fhir-server", MetadataRefresh: time.Minute}
 	if s.Enabled && s.Broker.Type == "kafka" {

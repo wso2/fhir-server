@@ -1,6 +1,6 @@
 ---
 title: Subscriptions
-description: Deliver FHIR Subscription notifications from committed changes through Kafka.
+description: Deliver FHIR Subscription notifications from committed changes through Kafka or an external broker plugin.
 ---
 
 # Subscriptions
@@ -18,7 +18,7 @@ Supported today:
   accepts. Predicates that cannot be decided in memory fall back to a bounded database search.
 - Multi-tenant matching and delivery. A notification is only sent for a subscription in the same
   tenant as the changed resource.
-- Kafka as the broker.
+- Kafka, or an external broker plugin (see [Broker plugins](https://github.com/wso2/fhir-server/blob/main/docs/broker-plugins.md)).
 
 Not supported:
 
@@ -190,7 +190,7 @@ resource history if the subscriber needs the body.
 returns `200` with `status: ok`, `503` with `status: unhealthy`, or `200` with `status: disabled` when
 subscriptions are off.
 
-Readiness deliberately does not include subscription health. A Kafka outage stops
+Readiness deliberately does not include subscription health. A Kafka or plugin outage stops
 notifications but does not take the FHIR API out of the load balancer. Alert on
 `fhir_subscription_worker_healthy{component="matching"}`,
 `fhir_subscription_worker_healthy{component="delivery"}` and
@@ -223,7 +223,9 @@ Every setting has a YAML key under `subscriptions:` and an environment variable.
 | --- | --- | --- |
 | `enabled` | `SUBSCRIPTIONS_ENABLED` | `false` |
 | `deleteNotifications` | `SUBSCRIPTIONS_DELETE_NOTIFICATIONS` | `false` |
-| `broker.type` | `SUBSCRIPTIONS_BROKER_TYPE` | `kafka` |
+| `broker.type` | `SUBSCRIPTIONS_BROKER_TYPE` | `kafka` (`kafka` or `plugin`) |
+| `broker.plugin.path` | `SUBSCRIPTIONS_BROKER_PLUGIN_PATH` | empty |
+| `broker.plugin.sha256` | `SUBSCRIPTIONS_BROKER_PLUGIN_SHA256` | empty |
 | `topics.matching` | `SUBSCRIPTIONS_TOPICS_MATCHING` | `fhir.subscriptions.matching` |
 | `topics.delivery` | `SUBSCRIPTIONS_TOPICS_DELIVERY` | `fhir.subscriptions.delivery` |
 | `consumerGroups.matching` | `SUBSCRIPTIONS_CONSUMER_GROUPS_MATCHING` | `fhir-subscriptions-matching` |

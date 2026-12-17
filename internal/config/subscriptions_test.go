@@ -56,6 +56,10 @@ subscriptions:
   enabled: true
   broker:
     type: kafka
+    plugin:
+      path: /yaml/plugin
+      config:
+        options: {url: "amqp://localhost"}
     kafka:
       brokers: [yaml:9092]
       tls: {enabled: true, certFile: /yaml/cert, keyFile: /yaml/key}
@@ -72,6 +76,8 @@ subscriptions:
 		t.Fatal(err)
 	}
 	t.Setenv("SUBSCRIPTIONS_ENABLED", "false")
+	t.Setenv("SUBSCRIPTIONS_BROKER_TYPE", "plugin")
+	t.Setenv("SUBSCRIPTIONS_BROKER_PLUGIN_PATH", "/env/plugin")
 	t.Setenv("SUBSCRIPTIONS_KAFKA_BROKERS", "kafka-a:9092, kafka-b:9092")
 	t.Setenv("SUBSCRIPTIONS_KAFKA_TLS_ENABLED", "false")
 	t.Setenv("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM", "SCRAM-SHA-512")
@@ -88,10 +94,13 @@ subscriptions:
 		t.Fatal(err)
 	}
 	s := cfg.Subscriptions
-	if s.Enabled {
-		t.Fatal("SUBSCRIPTIONS_ENABLED did not override YAML")
+	pluginCfg := map[string]any{"options": map[string]any{"url": "amqp://localhost"}}
+	if s.Enabled || s.Broker.Type != "plugin" || s.Broker.Plugin.Path != "/env/plugin" ||
+		!reflect.DeepEqual(s.Broker.Plugin.Config, pluginCfg) {
+		t.Fatal("plugin configuration was not resolved as expected")
 	}
 	t.Setenv("SUBSCRIPTIONS_ENABLED", "true")
+	t.Setenv("SUBSCRIPTIONS_BROKER_TYPE", "kafka")
 	active, err := config.LoadFromPath(path)
 	if err != nil {
 		t.Fatal(err)
@@ -113,9 +122,16 @@ subscriptions:
 func TestSubscriptionSkipsInactiveKafkaSettings(t *testing.T) {
 	t.Setenv("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "invalid")
 	t.Setenv("SUBSCRIPTIONS_KAFKA_SASL_MECHANISM", "invalid")
-	t.Setenv("SUBSCRIPTIONS_ENABLED", "false")
-	if _, err := config.LoadFromPath(""); err != nil {
-		t.Fatal(err)
+	t.Setenv("SUBSCRIPTIONS_TOPICS_MATCHING", "plugin/topic")
+	for _, enabled := range []string{"false", "true"} {
+		t.Setenv("SUBSCRIPTIONS_ENABLED", enabled)
+		if enabled == "true" {
+			t.Setenv("SUBSCRIPTIONS_BROKER_TYPE", "plugin")
+			t.Setenv("SUBSCRIPTIONS_BROKER_PLUGIN_PATH", "plugin")
+		}
+		if _, err := config.LoadFromPath(""); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -125,7 +141,7 @@ func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{map[string]string{"SUBSCRIPTIONS_BROKER_TYPE": "plugin"}, "SUBSCRIPTIONS_BROKER_TYPE"},
+		{map[string]string{"SUBSCRIPTIONS_ENABLED": "yes", "SUBSCRIPTIONS_BROKER_TYPE": "plugin"}, "SUBSCRIPTIONS_BROKER_PLUGIN_PATH"},
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_BROKERS": "kafka:9092,"}, "SUBSCRIPTIONS_KAFKA_BROKERS"},
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_TLS_ENABLED": "true", "SUBSCRIPTIONS_KAFKA_TLS_CERT_FILE": "cert.pem"}, "SUBSCRIPTIONS_KAFKA_TLS_KEY_FILE"},
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_SASL_MECHANISM": "invalid"}, "must be one of PLAIN, SCRAM-SHA-256, SCRAM-SHA-512"},
