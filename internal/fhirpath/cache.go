@@ -33,18 +33,25 @@ const maxCachedExpressions = 16384
 // definitions that are no longer used don't stay in memory.
 type exprCache[V any] struct {
 	max int64
-	m   atomic.Pointer[sync.Map]
-	n   atomic.Int64 // entries stored in the current map
+	gen atomic.Pointer[exprGen]
+}
+
+// exprGen is one generation of the cache. Its counter lives with its map, so a
+// writer that is still using a replaced generation can't change the count of
+// the current one.
+type exprGen struct {
+	m sync.Map
+	n atomic.Int64 // entries stored in m
 }
 
 func newExprCache[V any](max int64) *exprCache[V] {
 	c := &exprCache[V]{max: max}
-	c.m.Store(new(sync.Map))
+	c.gen.Store(new(exprGen))
 	return c
 }
 
 func (c *exprCache[V]) load(expr string) (V, bool) {
-	v, ok := c.m.Load().Load(expr)
+	v, ok := c.gen.Load().m.Load(expr)
 	if !ok {
 		var zero V
 		return zero, false
@@ -53,18 +60,18 @@ func (c *exprCache[V]) load(expr string) (V, bool) {
 }
 
 func (c *exprCache[V]) store(expr string, v V) {
-	m := c.m.Load()
-	if _, loaded := m.LoadOrStore(expr, v); loaded {
+	g := c.gen.Load()
+	if _, loaded := g.m.LoadOrStore(expr, v); loaded {
 		return
 	}
-	if c.n.Add(1) > c.max && c.m.CompareAndSwap(m, new(sync.Map)) {
-		c.n.Store(0)
+	if g.n.Add(1) > c.max {
+		c.gen.CompareAndSwap(g, new(exprGen))
 	}
 }
 
 // len counts the entries in the current map. For tests.
 func (c *exprCache[V]) len() int {
 	n := 0
-	c.m.Load().Range(func(_, _ any) bool { n++; return true })
+	c.gen.Load().m.Range(func(_, _ any) bool { n++; return true })
 	return n
 }

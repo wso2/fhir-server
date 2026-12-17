@@ -46,6 +46,26 @@ func TestExprCacheStoringAgainDoesNotCount(t *testing.T) {
 	}
 }
 
+// A writer still holding a replaced generation must not affect the count of
+// the current one.
+func TestExprCacheStaleWriterDoesNotResetCount(t *testing.T) {
+	c := newExprCache[int](3)
+	stale := c.gen.Load()
+	for i := 0; i < 4; i++ { // the fourth store replaces the generation
+		c.store(fmt.Sprint("old-", i), i)
+	}
+	if c.gen.Load() == stale {
+		t.Fatal("generation was not replaced after exceeding the limit")
+	}
+	c.store("new-0", 0)
+	c.store("new-1", 1)
+	stale.m.Store("late", 0) // a delayed writer finishing on the old map
+	stale.n.Add(1)
+	if got := c.gen.Load().n.Load(); got != 2 {
+		t.Errorf("current generation counts %d entries, want 2", got)
+	}
+}
+
 func TestExprCacheConcurrent(t *testing.T) {
 	c := newExprCache[int](50)
 	var wg sync.WaitGroup
@@ -64,7 +84,7 @@ func TestExprCacheConcurrent(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-	if n := c.len(); n > 50+8 {
+	if n := c.len(); n > 50+8 { // at most one in-flight store per goroutine past the limit
 		t.Errorf("cache holds %d entries, want about 50 at most", n)
 	}
 }
