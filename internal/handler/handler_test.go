@@ -947,6 +947,7 @@ var searchFailures = []struct {
 }{
 	{&store.InvalidParamError{Msg: "invalid date value"}, http.StatusBadRequest},
 	{&store.UnsupportedParamError{Msg: "not supported"}, http.StatusBadRequest},
+	{&store.TerminologyError{Msg: "ValueSet $expand failed"}, http.StatusBadRequest},
 	{errors.New("connection refused"), http.StatusInternalServerError},
 }
 

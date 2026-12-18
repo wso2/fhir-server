@@ -59,6 +59,14 @@ Likewise, a version with `$export` adds `export_jobs`, `export_files`, `export_q
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE export_jobs, export_files, export_queue, export_tasks TO fhir_app;
 ```
 
+A version with subscriptions adds `subscription_trees`. `Subscription` writes update it, so
+grant the runtime role access before upgrading, otherwise those writes fail. With subscriptions
+enabled, every write reads it before commit, so a missing grant fails all writes:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE subscription_trees TO fhir_app;
+```
+
 ## Network and identity boundary
 
 The FHIR server handles FHIR resources and tenant-scoped storage. Deploy an API gateway, service mesh, or equivalent enforcement point for:

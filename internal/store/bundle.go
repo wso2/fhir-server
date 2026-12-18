@@ -199,6 +199,9 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 	}
 
 	w := s.newBundleWriter(ctx)
+	if err := s.lockBundleSubscriptionTrees(ctx, tx, w, ops); err != nil {
+		return nil, internalBundleError(-1, err)
+	}
 	results := make([]BundleEntryResult, len(ops))
 	for _, idx := range order {
 		op := ops[idx]
@@ -220,7 +223,7 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 		return nil, be
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, internalBundleError(-1, err)
 	}
 
@@ -415,7 +418,7 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 			results[i] = batchFailure(i, storeErrToBundleErr(ferr))
 			continue
 		}
-		if cerr := tx.Commit(ctx); cerr != nil {
+		if cerr := s.commitAndPublishMatches(ctx, tx, w); cerr != nil {
 			results[i] = batchFailure(i, internalBundleError(i, cerr))
 			continue
 		}
@@ -827,6 +830,10 @@ func storeErrToBundleErr(err error) *BundleError {
 		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	case *UnsupportedParamError:
 		return &BundleError{HTTPStatus: 400, Code: "not-supported", Diagnostics: e.Error()}
+	case *TerminologyError:
+		return &BundleError{HTTPStatus: 400, Code: "not-supported", Diagnostics: e.Error()}
+	case SubscriptionCriteriaError:
+		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	default:
 		return internalBundleError(0, err)
 	}

@@ -1,0 +1,72 @@
+// Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
+//
+// WSO2 LLC. licenses this file to you under the Apache License,
+// Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+// Stored form of one tenant's subscription matching tree for one resource type.
+// Regenerate with `make proto`.
+
+syntax = "proto3";
+
+package fhirserver.subscription.v1;
+
+option go_package = "github.com/wso2/fhir-server/internal/subscription/subscriptionpb";
+
+message SubscriptionTree {
+  uint32 format_version = 1;
+  string resource_type = 2;
+  repeated Level levels = 3;
+  Node root = 4;
+  repeated Subscription subscriptions = 5;
+}
+
+message Level {
+  string key = 1;
+  string type = 2;
+}
+
+// All terms must hold; there is one per modifier used on the parameter.
+message Predicate {
+  repeated Term terms = 1;
+  bool hashable = 2;
+}
+
+// Clauses are AND-ed; the values inside one clause are OR-ed.
+message Term {
+  string modifier = 1;
+  repeated Clause clauses = 2;
+}
+
+message Clause {
+  repeated string values = 1;
+}
+
+message Node {
+  uint32 level = 1;
+  Predicate predicate = 2;
+  repeated Node children = 3;
+  Node star = 4;
+  repeated string subscription_ids = 5;
+}
+
+message Subscription {
+  string id = 1;
+  repeated LevelPredicate predicates = 2;
+}
+
+message LevelPredicate {
+  string level_key = 1;
+  string level_type = 2;
+  Predicate predicate = 3;
+}
