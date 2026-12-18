@@ -355,10 +355,13 @@ func run() error {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()
-	err = srv.Shutdown(shutdownCtx)
-	// Stop worker admission while subRuntime.Shutdown drains in-flight handlers until shutdownCtx.
-	cancel()
-	if subRuntime != nil {
+	// Drain workers alongside HTTP so a slow HTTP drain cannot use up their budget.
+	workersDone := make(chan struct{})
+	go func() {
+		defer close(workersDone)
+		if subRuntime == nil {
+			return
+		}
 		if werr := subRuntime.Shutdown(shutdownCtx); werr != nil {
 			slog.Error("shutdown subscription workers", "err", werr)
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -367,7 +370,10 @@ func run() error {
 			}
 			closeCancel()
 		}
-	}
+	}()
+	err = srv.Shutdown(shutdownCtx)
+	<-workersDone
+	cancel()
 	background.Wait()
 	return err
 }
