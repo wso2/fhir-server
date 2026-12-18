@@ -144,6 +144,32 @@ func TestEvaluateBool_OfTypeOnChoiceType(t *testing.T) {
 
 // ofType on a field that exists is a type filter, not a choice lookup:
 // entry.resource.ofType(Patient) must still select resources by resourceType.
+// A boolean choice element carries a value, not just presence: valueBoolean:
+// false must evaluate to false, or an invariant over it silently passes.
+func TestEvaluateBool_OfTypeBooleanValue(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		val  bool
+	}{{"false", false}, {"true", true}} {
+		obs := map[string]any{"resourceType": "Observation", "status": "final", "valueBoolean": c.val}
+		got, err := EvaluateBool("value.ofType(boolean)", obs)
+		if err != nil {
+			t.Fatalf("%s: value.ofType(boolean): %v", c.name, err)
+		}
+		if got != c.val {
+			t.Errorf("%s: value.ofType(boolean) = %v, want %v", c.name, got, c.val)
+		}
+		// Presence is separate from value: exists() is true either way.
+		exists, err := EvaluateBool("value.ofType(boolean).exists()", obs)
+		if err != nil {
+			t.Fatalf("%s: exists(): %v", c.name, err)
+		}
+		if !exists {
+			t.Errorf("%s: value.ofType(boolean).exists() = false, want true", c.name)
+		}
+	}
+}
+
 func TestEvaluateBool_OfTypeFiltersResourceType(t *testing.T) {
 	bundle := map[string]any{"resourceType": "Bundle", "id": "b1", "entry": []any{
 		map[string]any{"resource": map[string]any{"resourceType": "Composition", "id": "c1"}},
