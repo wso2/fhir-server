@@ -830,6 +830,8 @@ func storeErrToBundleErr(err error) *BundleError {
 		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	case *UnsupportedParamError:
 		return &BundleError{HTTPStatus: 400, Code: "not-supported", Diagnostics: e.Error()}
+	case *TerminologyError:
+		return &BundleError{HTTPStatus: 400, Code: "not-supported", Diagnostics: e.Error()}
 	case SubscriptionCriteriaError:
 		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	default:

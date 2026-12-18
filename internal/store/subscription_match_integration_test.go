@@ -1138,3 +1138,41 @@ func TestSubscriptionFallbackVersionAndLifecycle(t *testing.T) {
 		t.Fatalf("deleted resource fallback = %v, want empty", gotDeleted)
 	}
 }
+
+func TestSubscriptionWriteDuringTerminologyOutage(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	reg := testutil.MustRegistry(t, pool)
+	ctx := tenant.WithTenant(context.Background(), "default")
+
+	var txStatus atomic.Int32
+	txStatus.Store(http.StatusOK)
+	tx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(txStatus.Load()))
+		_, _ = fmt.Fprint(w, `{"expansion":{"contains":[{"system":"urn:test","code":"demo"}]}}`)
+	}))
+	defer tx.Close()
+
+	s := store.New(pool, reg, store.WithTerminology(terminology.New(tx.URL)))
+	subIn := mustCreate(t, ctx, s, "Subscription", newSubscription("requested", "Patient?_tag:in=urn:demo-values"))
+	// Simulate an upgrade: the Subscription is stored but its tree row does not exist yet.
+	if _, err := pool.Exec(ctx, `DELETE FROM subscription_trees WHERE tenant_id = 'default' AND resource_type = 'Patient'`); err != nil {
+		t.Fatal(err)
+	}
+
+	txStatus.Store(http.StatusServiceUnavailable)
+	outage := store.New(pool, reg, store.WithTerminology(terminology.New(tx.URL)))
+
+	_, err := outage.Create(ctx, "Subscription", newSubscription("requested", "Patient?_tag:in=urn:other-values"))
+	var ce store.SubscriptionCriteriaError
+	var te *store.TerminologyError
+	if errors.As(err, &ce) || !errors.As(err, &te) {
+		t.Fatalf("create during outage: err = %v, want a TerminologyError that is not a SubscriptionCriteriaError", err)
+	}
+
+	subGender := mustCreate(t, ctx, outage, "Subscription", newSubscription("requested", "Patient?gender=male"))
+	want := []string{subIn, subGender}
+	sort.Strings(want)
+	if got := treeSubs(t, pool, "default", "Patient"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tree built during outage = %v, want %v", got, want)
+	}
+}

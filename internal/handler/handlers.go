@@ -2034,6 +2034,11 @@ func writeSearchParamError(w http.ResponseWriter, err error) bool {
 		operationOutcome(w, http.StatusBadRequest, "error", "not-supported", unsup.Msg)
 		return true
 	}
+	var term *store.TerminologyError
+	if errors.As(err, &term) {
+		operationOutcome(w, http.StatusBadRequest, "error", "not-supported", term.Msg)
+		return true
+	}
 	var invalid *store.InvalidParamError
 	if errors.As(err, &invalid) {
 		operationOutcome(w, http.StatusBadRequest, "error", "invalid", invalid.Msg)

@@ -33,6 +33,13 @@ func TestBundle_SearchEntryBadParamReturns400(t *testing.T) {
 	}
 }
 
+func TestStoreErrToBundleErr_TerminologyErrorIs400(t *testing.T) {
+	berr := storeErrToBundleErr(&TerminologyError{Msg: "ValueSet $expand failed"})
+	if berr.HTTPStatus != 400 || berr.Code != "not-supported" {
+		t.Errorf("got %d %s, want 400 not-supported", berr.HTTPStatus, berr.Code)
+	}
+}
+
 func TestParseEntryURL(t *testing.T) {
 	const base = "http://test-server/fhir/r4"
 	cases := []struct {

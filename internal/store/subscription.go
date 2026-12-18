@@ -247,6 +247,10 @@ func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscriptio
 			b.applyParam(k, v)
 		}
 	}
+	var term *TerminologyError
+	if errors.As(b.err, &term) {
+		return c, fmt.Errorf("subscription criteria: %w", b.err) // transient, so a 5xx the client can retry
+	}
 	if b.err != nil {
 		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", b.err), Err: b.err}
 	}
@@ -356,7 +360,10 @@ func (s *Store) buildSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceTy
 		if err != nil {
 			var termErr *TerminologyError
 			if errors.As(err, &termErr) {
-				return nil, fmt.Errorf("build subscription tree: %w", err)
+				// Validated when written; a terminology outage must not block building the tree.
+				slog.Warn("active Subscription added to its tree without terminology validation", "id", sub.id, "err", err)
+				t.Put(sub.id, c)
+				continue
 			}
 			slog.Warn("active Subscription left out of its tree", "id", sub.id, "err", err)
 			continue
