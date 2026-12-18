@@ -47,6 +47,8 @@ func TestNegotiatedFormatAcceptQValues(t *testing.T) {
 		"application/fhir+json;q=0.5, application/fhir+xml":       "xml",
 		"application/fhir+json, application/fhir+xml":             "xml",
 		"application/xml;q=0.9, */*;q=0.8":                        "xml",
+
+		"application/fhir+xml;q=-0.1, application/fhir+json;q=0.5": "xml",
 	}
 	for accept, want := range cases {
 		r := httptest.NewRequest("GET", "/fhir/r4/Patient/1", nil)

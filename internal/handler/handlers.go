@@ -182,7 +182,7 @@ func negotiatedFormat(r *http.Request) string {
 func acceptWeight(params string) float64 {
 	for _, p := range strings.Split(params, ";") {
 		if v, ok := strings.CutPrefix(strings.TrimSpace(p), "q="); ok {
-			if w, err := strconv.ParseFloat(v, 64); err == nil {
+			if w, err := strconv.ParseFloat(v, 64); err == nil && w >= 0 && w <= 1 {
 				return w
 			}
 		}
