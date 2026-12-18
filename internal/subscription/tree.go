@@ -14,15 +14,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package subscription builds the matching tree for active FHIR Subscriptions,
-// one tree per tenant and resource type.
-//
-// The tree follows Aguilera et al., "Matching Events in a Content-based
-// Subscription System" (PODC '99): one level per search parameter, each node
-// testing its level, with a * (don't care) edge for subscriptions that do not
-// constrain it. As in the paper's Section 5, chains of nodes that only have a *
-// edge are collapsed, so a node always has at least one predicate child and an
-// edge may skip levels. Only parameters some subscription uses become levels.
+// Package subscription implements the matching tree of Aguilera et al. (PODC '99), with * chains collapsed as in its Section 5.
 package subscription
 
 import (
@@ -35,18 +27,14 @@ type Level struct {
 	Type string
 }
 
-// Sub is an active subscription in the tree with its parsed predicates, kept so
-// the tree can be rebuilt when the level order changes.
+// Sub keeps a subscription's predicates so the tree can be rebuilt when the level order changes.
 type Sub struct {
 	ID    string
 	Preds map[string]Predicate
 	Types map[string]string
 }
 
-// Node tests Level (an index into Tree.Levels). A node with Level equal to
-// len(Levels) is a leaf holding the subscriptions whose path ends there. Pred is
-// the predicate on the parent's level that leads to this node; it is nil for the
-// root and for * children.
+// Node tests Tree.Levels[Level]; Level == len(Levels) is a leaf, and Pred is nil for root and * children.
 type Node struct {
 	Level int
 	Pred  *Predicate
@@ -95,9 +83,7 @@ func (t *Tree) Remove(id string) bool {
 	return true
 }
 
-// Order computes the level order for the current subscriptions: param type rank
-// first, then the number of distinct predicates the subscriptions use for that
-// param (fewest first), then the param key.
+// Order sorts levels by type rank, then fewest distinct predicates, then key.
 func (t *Tree) Order() []Level {
 	distinct := map[string]map[string]struct{}{}
 	types := map[string]string{}
@@ -127,11 +113,7 @@ func (t *Tree) Order() []Level {
 	return levels
 }
 
-// relevel brings Levels in line with Order. When the levels kept from before
-// stay in the same relative order, new levels are spliced in and unused ones
-// dropped by renumbering the existing nodes; it returns false and the caller
-// inserts incrementally. Otherwise it rebuilds the whole tree from Subs and
-// returns true.
+// relevel renumbers nodes when kept levels stay in order, else rebuilds; it reports whether it rebuilt.
 func (t *Tree) relevel() bool {
 	want := t.Order()
 	if sameKeys(t.Levels, want) {
@@ -173,8 +155,7 @@ func (t *Tree) relevel() bool {
 	return false
 }
 
-// rebuild inserts every subscription into an empty tree, in id order so the
-// result is deterministic.
+// rebuild inserts every subscription in id order so the result is deterministic.
 func (t *Tree) rebuild() {
 	t.Root = nil
 	ids := make([]string, 0, len(t.Subs))
@@ -187,8 +168,7 @@ func (t *Tree) rebuild() {
 	}
 }
 
-// next returns the first level at or after from that s constrains, or
-// len(Levels) when s has a * on every remaining level.
+// next returns the first level at or after from that s constrains, or len(Levels).
 func (t *Tree) next(s *Sub, from int) int {
 	for i := from; i < len(t.Levels); i++ {
 		if _, ok := s.Preds[t.Levels[i].Key]; ok {
@@ -198,9 +178,7 @@ func (t *Tree) next(s *Sub, from int) int {
 	return len(t.Levels)
 }
 
-// insert adds s below n, where n sits at a position whose earlier levels s has
-// already been routed through (from is the first level not yet consumed). It
-// returns the node to store in the parent's slot.
+// insert routes s below n starting at level from and returns the node for the parent slot.
 func (t *Tree) insert(n *Node, from int, s *Sub) *Node {
 	k := t.next(s, from)
 	leaf := len(t.Levels)
@@ -229,8 +207,7 @@ func (t *Tree) insert(n *Node, from int, s *Sub) *Node {
 		n.Star = unlabel(t.insert(n.Star, n.Level+1, s))
 		return n
 	default:
-		// Every subscription below this slot skipped level k (its * chain was
-		// collapsed); s constrains it, so a node for k is spliced in.
+		// The * chain skipped level k but s constrains it, so splice in a node for k.
 		x := &Node{Level: k, Star: unlabel(n)}
 		level := t.Levels[k]
 		p := s.Preds[level.Key]
@@ -317,8 +294,7 @@ func (n *Node) setChild(level Level, p Predicate, c *Node) {
 	}
 }
 
-// unlabel clears the predicate of a node placed in a * or root slot; a node
-// moves there when it is spliced under a new level or its parent collapses.
+// unlabel clears the predicate of a node moved into a * or root slot.
 func unlabel(n *Node) *Node {
 	if n != nil {
 		n.Pred = nil

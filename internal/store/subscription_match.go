@@ -31,10 +31,7 @@ import (
 	"github.com/wso2/fhir-server/internal/tenant"
 )
 
-// subscriptionFallback evaluates candidate subscriptions in a single
-// REPEATABLE READ snapshot when in-memory matching cannot decide a predicate.
-// Chains and _has are accepted; related resources may reflect a newer state
-// than when the event originally committed.
+// subscriptionFallback decides predicates Go cannot, in one REPEATABLE READ snapshot that may see newer related resources.
 type subscriptionFallback struct {
 	store *Store
 	event subscription.MatchEvent
@@ -45,9 +42,7 @@ func (s *Store) NewSubscriptionFallback(ev subscription.MatchEvent) subscription
 	return &subscriptionFallback{store: s, event: ev}
 }
 
-// Check verifies the stored resource is still at ev.VersionID inside one
-// REPEATABLE READ read-only transaction and evaluates each candidate
-// subscription's criteria plus _id=<ev.ID> through the search query builder.
+// Check evaluates each candidate's criteria plus _id=<ev.ID> while the stored resource is still at ev.VersionID.
 func (f *subscriptionFallback) Check(ctx context.Context, subscriptionIDs []string) ([]string, error) {
 	return f.store.CheckSubscriptionFallback(ctx, f.event, subscriptionIDs)
 }
@@ -62,11 +57,7 @@ type terminologyLookup struct {
 	value    string
 }
 
-// CheckSubscriptionFallback runs the DB fallback evaluation for ev against
-// subscriptionIDs in one REPEATABLE READ snapshot. Returns nil without error
-// (and logs why) if the event is a delete or the stored version has moved on.
-// Transient dependency failures (such as TerminologyError) are returned so the
-// caller can retry/redeliver the event.
+// CheckSubscriptionFallback returns nil for deletes or moved versions, and transient errors so the caller retries.
 func (s *Store) CheckSubscriptionFallback(ctx context.Context, ev subscription.MatchEvent, subscriptionIDs []string) ([]string, error) {
 	if len(subscriptionIDs) == 0 {
 		return nil, nil
@@ -104,9 +95,7 @@ func (s *Store) CheckSubscriptionFallback(ctx context.Context, ev subscription.M
 		return nil, nil
 	}
 
-	// Run external terminology HTTP calls outside any open DB transaction so a
-	// slow or unavailable terminology server never holds a REPEATABLE READ
-	// snapshot open.
+	// Call terminology before the snapshot opens so a slow server never holds it.
 	if s.terminology != nil {
 		if lookups := collectTerminologyLookups(subs); len(lookups) > 0 {
 			_ = tx.Rollback(ctx)

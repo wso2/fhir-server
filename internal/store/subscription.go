@@ -32,8 +32,7 @@ import (
 
 const subscriptionType = "Subscription"
 
-// SubscriptionCriteriaError is returned when a Subscription asks to be active
-// but its criteria cannot be parsed.
+// SubscriptionCriteriaError reports an active Subscription whose criteria cannot be parsed.
 type SubscriptionCriteriaError struct {
 	Msg string
 	Err error
@@ -42,22 +41,13 @@ type SubscriptionCriteriaError struct {
 func (e SubscriptionCriteriaError) Error() string { return e.Msg }
 func (e SubscriptionCriteriaError) Unwrap() error { return e.Err }
 
-// subTree is a tree this transaction has locked. dirty marks one that must be
-// written back at flush: it changed, or its row was created by this transaction.
+// subTree is a locked tree; dirty means it changed or its row was created in this transaction.
 type subTree struct {
 	t     *subscription.Tree
 	dirty bool
 }
 
-// syncSubscriptionTree keeps the tenant's matching trees in line with one
-// Subscription write, inside the write's transaction. oldBody is the stored
-// version (nil on create), newBody the incoming one (nil on delete). The trees
-// stay locked and cached on w and are written back by flushAndVerify.
-//
-// A requested or active Subscription is put into the tree of its criteria's
-// resource type and newBody's status is set to active before it is stored
-// (R4 subscription.html: the server activates a subscription it accepts). Any
-// other status (off, error) and deletes take it out of the tree.
+// syncSubscriptionTree applies one Subscription write to its trees and activates accepted ones (R4 subscription.html).
 func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter, id string, oldBody, newBody map[string]any) error {
 	oldType := criteriaType(oldBody)
 	if !subscription.KnownType(s.registry, oldType) {
@@ -76,10 +66,7 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWr
 		}
 	}
 
-	// Lock every tree this write touches in resource type order, so two writes
-	// moving subscriptions between the same types in opposite directions cannot
-	// deadlock. Removal locks (and if needed builds) the tree too, so it waits
-	// for a concurrent lazy build instead of missing it.
+	// Lock in type order to avoid deadlock; removal locks too so it waits for a concurrent lazy build.
 	types := []string{}
 	if oldType != "" {
 		types = append(types, oldType)
@@ -109,8 +96,7 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWr
 	return nil
 }
 
-// subscriptionTree returns the locked tree for resourceType, locking (and if
-// needed building) it on first use in this transaction.
+// subscriptionTree returns the locked tree for resourceType, building it on first use.
 func (s *Store) subscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter, resourceType string) (*subTree, error) {
 	if st, ok := w.subTrees[resourceType]; ok {
 		return st, nil
@@ -127,13 +113,7 @@ func (s *Store) subscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter
 	return st, nil
 }
 
-// lockBundleSubscriptionTrees locks, before any entry of a transaction Bundle
-// runs, everything its Subscription entries will lock: first the stored
-// Subscription rows they update or delete (by id), then every tree they touch
-// (each entry's new criteria type and stored active criteria type), each set
-// in sorted order. A single write locks its Subscription row and then its trees,
-// so every path takes Subscription rows before tree rows and none can deadlock
-// another. Locks stay per Subscription row and per tenant and resource type.
+// lockBundleSubscriptionTrees takes Subscription rows then trees up front, the same order single writes use, so nothing deadlocks.
 func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter, ops []bundleOp) error {
 	seen := map[string]bool{}
 	canActivate := map[string]bool{}
@@ -227,9 +207,7 @@ func saveSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter) erro
 	return nil
 }
 
-// parseCriteria parses criteria into tree predicates and also builds it as a
-// search, so a Subscription is only accepted when search would accept the same
-// query.
+// parseCriteria also builds the criteria as a search so only queries search accepts are stored.
 func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscription.Criteria, error) {
 	c, err := subscription.ParseCriteria(criteria, s.registry)
 	if err != nil {
@@ -257,8 +235,7 @@ func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscriptio
 	return c, nil
 }
 
-// criteriaType returns the resource type of a stored active Subscription's
-// criteria, or "" when it is not in any tree.
+// criteriaType returns the criteria type of a stored active Subscription, or "".
 func criteriaType(body map[string]any) string {
 	if status, _ := body["status"].(string); status != "active" {
 		return ""
@@ -272,9 +249,7 @@ func criteriaResourceType(criteria string) string {
 	return rt
 }
 
-// lockSubscriptionTree loads the tree for resourceType and holds its row lock
-// until the transaction ends, so concurrent Subscription writes on the same
-// tenant and type apply one after another. It returns nil when there is no row.
+// lockSubscriptionTree row-locks the tree so writes on one tenant and type serialize; nil when absent.
 func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
 	var raw []byte
 	if err := tx.QueryRow(ctx,
@@ -290,12 +265,7 @@ func lockSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (
 	return subscription.UnmarshalProto(resourceType, raw)
 }
 
-// lockOrCreateSubscriptionTree is lockSubscriptionTree for a write that puts a
-// subscription in. When there is no row it creates one and builds the tree from
-// the tenant's stored active Subscriptions of that type, which covers
-// Subscriptions that were active before trees existed. A concurrent write can
-// delete the row between the INSERT finding it and the SELECT locking it (its
-// last subscription left), so the pair is retried.
+// lockOrCreateSubscriptionTree builds a missing tree from stored Subscriptions, retrying if a concurrent write deletes the row.
 func (s *Store) lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (t *subscription.Tree, created bool, err error) {
 	for attempt := 0; attempt < 5; attempt++ {
 		var inserted bool
@@ -319,8 +289,7 @@ func (s *Store) lockOrCreateSubscriptionTree(ctx context.Context, tx pgx.Tx, res
 	return nil, false, fmt.Errorf("lock subscription tree: row for %s kept disappearing", resourceType)
 }
 
-// buildSubscriptionTree builds the tree for resourceType from the stored active
-// Subscriptions. One whose criteria no longer parse is left out and logged.
+// buildSubscriptionTree builds the tree from stored active Subscriptions, skipping ones that no longer parse.
 func (s *Store) buildSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string) (*subscription.Tree, error) {
 	rows, err := tx.Query(ctx,
 		`SELECT fhir_id, resource_json FROM resources
@@ -373,8 +342,7 @@ func (s *Store) buildSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceTy
 	return t, nil
 }
 
-// saveSubscriptionTree writes t back, or deletes the row once no subscription
-// is left in it.
+// saveSubscriptionTree writes t back, deleting the row once it is empty.
 func saveSubscriptionTree(ctx context.Context, tx pgx.Tx, resourceType string, t *subscription.Tree) error {
 	if len(t.Subs) == 0 {
 		if _, err := tx.Exec(ctx,
