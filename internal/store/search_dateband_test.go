@@ -182,8 +182,8 @@ func TestApplyParam_EmptyChainedDateValueIgnored(t *testing.T) {
 	} {
 		b := &queryBuilder{rt: c.rt, reg: reg}
 		b.applyParam(c.key, "")
-		if b.err != nil || b.where.Len() != 0 {
-			t.Errorf("%s?%s=: b.err = %v, where = %q, want no error and no filter", c.rt, c.key, b.err, b.where.String())
+		if b.err != nil || b.where.Len() != 0 || len(b.args) != 0 {
+			t.Errorf("%s?%s=: b.err = %v, where = %q, args = %v, want no error, filter or args", c.rt, c.key, b.err, b.where.String(), b.args)
 		}
 	}
 }

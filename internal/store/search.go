@@ -1065,10 +1065,6 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 		return ""
 	}
 
-	refP := b.next(ref)
-	stP := b.next(sourceType)
-	ttP := b.next(targetType)
-
 	// If targetParam still contains a dot, this is a further hop.
 	if dot := strings.IndexByte(targetParam, '.'); dot >= 0 {
 		nextRef := targetParam[:dot]
@@ -1085,6 +1081,9 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 		if inner == "" {
 			return ""
 		}
+		refP := b.next(ref)
+		stP := b.next(sourceType)
+		ttP := b.next(targetType)
 		return fmt.Sprintf(
 			"EXISTS (SELECT 1 FROM sp_reference sr WHERE sr.resource_id = r.fhir_id AND sr.resource_type = %s AND sr.param_name = %s AND sr.target_type = %s AND sr.target_id IN (SELECT r.fhir_id FROM resources r WHERE r.is_deleted = FALSE AND r.resource_type = %s AND %s))",
 			stP, refP, ttP, ttP, inner,
@@ -1104,6 +1103,9 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 	if inner == "" {
 		return ""
 	}
+	refP := b.next(ref)
+	stP := b.next(sourceType)
+	ttP := b.next(targetType)
 
 	return fmt.Sprintf(
 		"EXISTS (SELECT 1 FROM sp_reference sr WHERE sr.resource_id = r.fhir_id AND sr.resource_type = %s AND sr.param_name = %s AND sr.target_type = %s AND sr.target_id IN (SELECT r.fhir_id FROM resources r WHERE r.is_deleted = FALSE AND r.resource_type = %s AND %s))",
