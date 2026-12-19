@@ -282,6 +282,11 @@ done:
 	if nested != nil {
 		return nested, nil
 	}
+	// Only the root element carries resourceType; nested objects must not.
+	if isRoot {
+		result["resourceType"] = localName
+		return result, nil
+	}
 	// If this element had no children and had a value attribute → return the scalar.
 	if !hasChildren && hasValueAttr {
 		return valueAttr, nil
@@ -297,10 +302,6 @@ done:
 	// Return just the primitive value if no children were collected.
 	if len(result) == 0 {
 		return "", nil
-	}
-	// Only the root element carries resourceType; nested objects must not.
-	if isRoot {
-		result["resourceType"] = localName
 	}
 	return result, nil
 }
