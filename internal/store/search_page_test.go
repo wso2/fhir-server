@@ -32,3 +32,18 @@ func TestSearch_PageTooLargeIsInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestSearch_ParamsApplyInStableOrder(t *testing.T) {
+	sp := SearchParams{ResourceType: "Patient", PageSize: 2, Params: map[string][]string{
+		"_has:a": {"x"}, "_has:b": {"x"}, "_has:c": {"x"},
+	}}
+	_, first := (&Store{}).Search(context.Background(), sp)
+	if first == nil {
+		t.Fatal("want an error for a malformed _has")
+	}
+	for range 50 {
+		if _, err := (&Store{}).Search(context.Background(), sp); err == nil || err.Error() != first.Error() {
+			t.Fatalf("err = %v, want %v", err, first)
+		}
+	}
+}
