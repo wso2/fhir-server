@@ -1876,7 +1876,7 @@ func (b *queryBuilder) buildDateExists(param, value string) string {
 			// eq/ne/ap, so the same stored value cannot be both inside the band and
 			// above it: inclusive ops against the old inclusive high become strict
 			// against the exclusive end, and vice versa (gt/sa > -> >=, le <= -> <).
-			bound = searchBandEnd(high)
+			bound = searchBandEnd(high, dateStr)
 			switch op {
 			case ">":
 				op = ">="
@@ -1890,11 +1890,11 @@ func (b *queryBuilder) buildDateExists(param, value string) string {
 		}
 	} else if prefix == "ne" {
 		lowP := b.next(low)
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		// R4 ne: matches when the search range does not fully contain the stored range.
 		cond = fmt.Sprintf("NOT (%s <@ tstzrange(%s, %s, '[)'))", storedDateRange, lowP, highP)
 	} else { // eq, ap — doubly bounded range predicates
-		highX := searchBandEnd(high)
+		highX := searchBandEnd(high, dateStr)
 		lowP := b.next(low)
 		highP := b.next(highX)
 		// R4 eq requires the search range to fully contain the stored range
@@ -2210,7 +2210,7 @@ func (b *queryBuilder) applyLastUpdated(value string) {
 	// band end like buildDateExists does.
 	switch prefix {
 	case "gt":
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated >= %s", highP))
 	case "lt":
 		lowP := b.next(low)
@@ -2219,11 +2219,11 @@ func (b *queryBuilder) applyLastUpdated(value string) {
 		lowP := b.next(low)
 		b.and(fmt.Sprintf("r.last_updated >= %s", lowP))
 	case "le":
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated < %s", highP))
 	default:
 		lowP := b.next(low)
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated >= %s AND r.last_updated < %s", lowP, highP))
 	}
 }
@@ -2958,9 +2958,10 @@ func quantizeBand(x float64) float64 { return math.Round(x*1e6) / 1e6 }
 // Treating fractional-second search values as points rather than expanding
 // their stated precision (a .500 millisecond value does not get a [.500, .501)
 // band) is a deliberate simplification, symmetric with the write side, which
-// also indexes instants as points.
-func searchBandEnd(high time.Time) time.Time {
-	if high.Nanosecond() == 0 {
+// also indexes instants as points. value is the search date, so an explicit
+// .000 fraction also counts as a point.
+func searchBandEnd(high time.Time, value string) time.Time {
+	if high.Nanosecond() == 0 && !strings.Contains(value, ".") {
 		return high.Add(time.Second)
 	}
 	return high.Add(time.Microsecond)
