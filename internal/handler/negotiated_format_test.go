@@ -48,7 +48,12 @@ func TestNegotiatedFormatAcceptQValues(t *testing.T) {
 		"application/fhir+json, application/fhir+xml":             "xml",
 		"application/xml;q=0.9, */*;q=0.8":                        "xml",
 
-		"application/fhir+xml;q=-0.1, application/fhir+json;q=0.5": "xml",
+		"application/fhir+xml;q=-0.1, application/fhir+json;q=0.5":                                  "xml",
+		"application/fhir+xml;q=1e-1, application/fhir+json;q=0.5":                                  "xml",
+		"application/fhir+json;q=0, application/fhir+xml;q=0.5, */*;q=1":                            "xml",
+		"application/*;q=0.1, */*;q=1, text/turtle;q=0.5":                                           "turtle",
+		`application/fhir+xml;profile="https://example.org/a,b";q=0.1, application/fhir+json;q=0.5`: "json",
+		`application/fhir+xml;profile="a;q=0;b", application/fhir+json;q=0.5`:                       "xml",
 	}
 	for accept, want := range cases {
 		r := httptest.NewRequest("GET", "/fhir/r4/Patient/1", nil)
@@ -56,5 +61,14 @@ func TestNegotiatedFormatAcceptQValues(t *testing.T) {
 		if got := negotiatedFormat(r); got != want {
 			t.Errorf("Accept=%q -> %q, want %q", accept, got, want)
 		}
+	}
+}
+
+func TestNegotiatedFormatReadsEveryAcceptLine(t *testing.T) {
+	r := httptest.NewRequest("GET", "/fhir/r4/Patient/1", nil)
+	r.Header.Add("Accept", "application/fhir+json;q=0.5")
+	r.Header.Add("Accept", "application/fhir+xml")
+	if got := negotiatedFormat(r); got != "xml" {
+		t.Errorf("negotiatedFormat = %q, want xml", got)
 	}
 }
