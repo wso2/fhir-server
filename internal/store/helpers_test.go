@@ -361,7 +361,7 @@ func TestExpandDateStringForSearch_MinutePrecisionOffset(t *testing.T) {
 }
 
 func TestExpandDateStringForSearch_InvalidDate(t *testing.T) {
-	for _, s := range []string{"not-a-date", "2028-05-15T14", "2028-05-15T99:99", "2028-05-15Tfoo", "abcd", "garbage", "2024-13", "2024-00", "2024/05"} {
+	for _, s := range []string{"not-a-date", "2028-05-15T14", "2028-05-15T99:99", "2028-05-15Tfoo", "abcd", "garbage", "2024-13", "2024-00", "2024/05", "0000", "0000-01", "0000-01-01", "0000-01-01T00:00:00Z"} {
 		if _, _, err := expandDateStringForSearch(s); err == nil {
 			t.Errorf("expected error for invalid date string %q", s)
 		}
