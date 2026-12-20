@@ -177,6 +177,15 @@ func TestFromXML_EmptyResourceKeepsType(t *testing.T) {
 	if err != nil || root["resourceType"] != "Patient" {
 		t.Errorf("root: got %v, %v", root, err)
 	}
+	for _, in := range []string{`<Patient value="x"/>`, `<Patient>text</Patient>`} {
+		if got, err := FromXML([]byte(in)); err == nil {
+			t.Errorf("%s: want an error, got %v", in, got)
+		}
+	}
+	withValue, err := FromXML([]byte(`<Patient value="x"><id value="p"/></Patient>`))
+	if err != nil || withValue["value"] != "x" {
+		t.Errorf("value with children: got %v, %v", withValue, err)
+	}
 }
 
 func TestToXML_NestedResources(t *testing.T) {
