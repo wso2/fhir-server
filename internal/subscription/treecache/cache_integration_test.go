@@ -219,7 +219,7 @@ func TestRuntimeRoleLifecycleAndReconnect(t *testing.T) {
 		t.Fatal("disconnected read did not see the committed update")
 	}
 	c.mu.Lock()
-	n := len(c.entries)
+	n := c.entries.Len()
 	c.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("cache retained %d entries while disconnected", n)

@@ -17,7 +17,6 @@
 package treecache
 
 import (
-	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -26,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/singleflight"
 
@@ -55,12 +55,6 @@ type entry struct {
 	version int64
 }
 
-type cachedEntry struct {
-	key       key
-	entry     entry
-	expiresAt time.Time
-}
-
 type cacheState struct {
 	generation uint64
 	listening  bool
@@ -76,13 +70,12 @@ type Cache struct {
 	state          cacheState
 	connectedAt    time.Time
 	disconnectedAt time.Time
-	entries        map[key]*list.Element
-	lru            list.List
+	entries        *expirable.LRU[key, entry]
 	running        bool
 }
 
 func New(pool *pgxpool.Pool) *Cache {
-	c := &Cache{pool: pool, now: time.Now, entries: make(map[key]*list.Element)}
+	c := &Cache{pool: pool, now: time.Now, entries: expirable.NewLRU[key, entry](maxEntries, nil, maxAge)}
 	c.load = c.loadTree
 	return c
 }
@@ -154,17 +147,8 @@ func (c *Cache) get(ctx context.Context, k key) (entry, error) {
 func (c *Cache) snapshot(k key) (entry, cacheState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	el := c.entries[k]
-	if el == nil {
-		return entry{}, c.state
-	}
-	cached := el.Value.(cachedEntry)
-	if !time.Now().Before(cached.expiresAt) {
-		c.remove(el)
-		return entry{}, c.state
-	}
-	c.lru.MoveToFront(el)
-	return cached.entry, c.state
+	e, _ := c.entries.Get(k)
+	return e, c.state
 }
 
 func (c *Cache) loadMiss(ctx context.Context, k key, state cacheState) (entry, error) {
@@ -182,31 +166,15 @@ func (c *Cache) loadMiss(ctx context.Context, k key, state cacheState) (entry, e
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if state == c.state {
-		c.put(k, e, time.Now().Add(maxAge))
+		c.entries.Add(k, e)
 	}
 	return e, nil
-}
-
-func (c *Cache) put(k key, e entry, expiresAt time.Time) {
-	if el := c.entries[k]; el != nil {
-		c.remove(el)
-	}
-	c.entries[k] = c.lru.PushFront(cachedEntry{k, e, expiresAt})
-	if len(c.entries) > maxEntries {
-		c.remove(c.lru.Back())
-	}
-}
-
-func (c *Cache) remove(el *list.Element) {
-	delete(c.entries, el.Value.(cachedEntry).key)
-	c.lru.Remove(el)
 }
 
 func (c *Cache) reset(listening bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	clear(c.entries)
-	c.lru.Init()
+	c.entries.Purge()
 	now := c.now()
 	c.state = cacheState{generation: c.state.generation + 1, listening: listening}
 	if listening {

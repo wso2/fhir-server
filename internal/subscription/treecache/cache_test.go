@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/expirable"
+
 	"github.com/wso2/fhir-server/internal/subscription"
 )
 
@@ -48,9 +50,9 @@ func TestInvalidation(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := New(nil)
-			c.put(k, entry{subscription.New("Observation"), tt.version}, time.Now().Add(maxAge))
+			c.entries.Add(k, entry{subscription.New("Observation"), tt.version})
 			c.invalidate(tt.payload)
-			_, got := c.entries[k]
+			got := c.entries.Contains(k)
 			if got != tt.remains {
 				t.Fatalf("entry remains = %v, want %v", got, tt.remains)
 			}
@@ -207,21 +209,23 @@ func TestMissingTreeIsNotCached(t *testing.T) {
 
 func TestCacheExpiryAndLRU(t *testing.T) {
 	c := New(nil)
-	expiresAt := time.Now().Add(maxAge)
 	e := entry{subscription.New("Observation"), 1}
+	c.entries = expirable.NewLRU[key, entry](maxEntries, nil, time.Millisecond)
 	expired := key{"expired", "Observation"}
-	c.put(expired, e, time.Now().Add(-time.Second))
-	if got, _ := c.snapshot(expired); got.tree != nil || len(c.entries) != 0 {
-		t.Fatalf("expired tree was returned or retained")
+	c.entries.Add(expired, e)
+	time.Sleep(10 * time.Millisecond)
+	if got, _ := c.snapshot(expired); got.tree != nil {
+		t.Fatalf("expired tree was returned")
 	}
 
+	c = New(nil)
 	for i := range maxEntries {
-		c.put(key{strconv.Itoa(i), "Observation"}, e, expiresAt)
+		c.entries.Add(key{strconv.Itoa(i), "Observation"}, e)
 	}
 	first := key{"0", "Observation"}
 	c.snapshot(first)
-	c.put(key{"new", "Observation"}, e, expiresAt)
-	if len(c.entries) != maxEntries || c.entries[first] == nil || c.entries[key{"1", "Observation"}] != nil {
+	c.entries.Add(key{"new", "Observation"}, e)
+	if c.entries.Len() != maxEntries || !c.entries.Contains(first) || c.entries.Contains(key{"1", "Observation"}) {
 		t.Fatal("cache did not evict the least recently used tree at capacity")
 	}
 }

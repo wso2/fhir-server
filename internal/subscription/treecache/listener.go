@@ -48,10 +48,8 @@ func (c *Cache) invalidate(payload string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.state.generation++
-	if el := c.entries[k]; el != nil {
-		if version == -1 || version >= el.Value.(cachedEntry).entry.version {
-			c.remove(el)
-		}
+	if e, ok := c.entries.Peek(k); ok && (version == -1 || version >= e.version) {
+		c.entries.Remove(k)
 	}
 }
 
