@@ -58,7 +58,6 @@ type Options struct {
 	Jitter               float64
 	AllowedEndpoints     []string
 	AllowPrivateNetworks bool
-	Proxy                string
 	AuditPath            string
 	AuditMaxSizeMB       int
 	AuditMaxBackups      int
@@ -101,7 +100,7 @@ func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog
 	if strings.TrimSpace(opts.AuditPath) == "" {
 		return nil, fmt.Errorf("delivery: audit path must not be blank")
 	}
-	policy, err := newEndpointPolicy(opts.AllowedEndpoints, opts.AllowPrivateNetworks, opts.Proxy)
+	policy, err := newEndpointPolicy(opts.AllowedEndpoints, opts.AllowPrivateNetworks)
 	if err != nil {
 		return nil, err
 	}
@@ -341,11 +340,6 @@ func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, 
 }
 
 func (d *Deliverer) send(req *http.Request) (int, time.Duration, bool, error) {
-	if d.policy.hasProxy() {
-		if err := d.policy.checkDestination(req.Context(), req.URL.Hostname()); err != nil {
-			return 0, 0, false, err
-		}
-	}
 	// Use Transport.RoundTrip directly so malformed 3xx Location headers are neither parsed nor retried.
 	resp, err := d.client.Transport.RoundTrip(req)
 	if err != nil {

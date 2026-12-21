@@ -92,8 +92,8 @@ Both broker topics must exist, or the broker must auto-create them. Matching and
 separate consumer groups, so each stage scales independently. Run more than one replica to spread
 consumer partitions; delivery order per partition is still one at a time.
 
-Subscription settings are validated at startup even when `enabled` is false. A malformed proxy URL,
-retry value or allowlist fails startup; disabling subscriptions does not bypass validation.
+Subscription settings are validated at startup even when `enabled` is false. A malformed retry value
+or allowlist fails startup; disabling subscriptions does not bypass validation.
 
 Existing deployments may already hold `Subscription` resources from before this feature. A resource
 type's tree is built from every stored Subscription for it the first time any Subscription for that
@@ -145,24 +145,11 @@ Known limits:
 - The allowlist matches hosts, not ports. Allowing a host allows every port on it.
 - URL userinfo, the query string and the fragment are removed from the endpoint before it is logged
   or audited, but tokens in the path stay visible. Prefer Basic auth or a header.
-- Delivery ignores `HTTP_PROXY` and `HTTPS_PROXY`. Only `delivery.proxy` enables a proxy.
+- Delivery ignores `HTTP_PROXY` and `HTTPS_PROXY` and always connects to the endpoint directly.
 - A committed write whose matching event cannot be published is not retried. See the delivery
   guarantee above.
 - Concurrent writers can publish a later version of a resource before an earlier one. Subscribers
   should apply notifications by `versionId` and ignore an older version that arrives late.
-
-### Egress proxy
-
-Set `delivery.proxy` (`SUBSCRIPTIONS_DELIVERY_PROXY`) to an `http` or `https` proxy URL. When set,
-the destination checks above still run before the request is handed to the proxy. The proxy's own
-host may be private; only the exact configured proxy host and port get that exception.
-
-The proxy resolves the destination again and owns final egress policy. A DNS answer that changes
-between the pre-send check and the proxy lookup is not covered. Only point delivery at a proxy that
-enforces its own destination filtering; the server cannot pin the checked IP through an opaque
-proxy. Treat that as a deployment requirement, not a convenience.
-
-Proxy credentials go only to the proxy. Endpoint credentials go only to the webhook.
 
 ## Audit file
 
@@ -235,7 +222,6 @@ Every setting has a YAML key under `subscriptions:` and an environment variable.
 | `delivery.timeout` | `SUBSCRIPTIONS_DELIVERY_TIMEOUT` | `10s` |
 | `delivery.allowedEndpoints` | `SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS` | empty (no allowlist) |
 | `delivery.allowPrivateNetworks` | `SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS` | `false` |
-| `delivery.proxy` | `SUBSCRIPTIONS_DELIVERY_PROXY` | empty (no proxy) |
 | `delivery.retry.maxRetries` | `SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES` | `5` |
 | `delivery.retry.initialDelay` | `SUBSCRIPTIONS_DELIVERY_RETRY_INITIAL_DELAY` | `1s` |
 | `delivery.retry.multiplier` | `SUBSCRIPTIONS_DELIVERY_RETRY_MULTIPLIER` | `2` |

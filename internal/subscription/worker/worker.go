@@ -180,7 +180,6 @@ func delivererOptions(cfg config.SubscriptionsConfig) delivery.Options {
 		Jitter:               cfg.Delivery.Retry.Jitter,
 		AllowedEndpoints:     cfg.Delivery.AllowedEndpoints,
 		AllowPrivateNetworks: cfg.Delivery.AllowPrivateNetworks,
-		Proxy:                cfg.Delivery.Proxy,
 		AuditPath:            cfg.Audit.Path,
 		AuditMaxSizeMB:       cfg.Audit.MaxSizeMB,
 		AuditMaxBackups:      cfg.Audit.MaxBackups,
