@@ -56,8 +56,6 @@ func testOptions() Options {
 		Multiplier:           2,
 		AllowPrivateNetworks: true,
 		DeleteNotifications:  true,
-		AuditMaxSizeMB:       1,
-		AuditMaxBackups:      2,
 	}
 }
 

@@ -156,7 +156,7 @@ Known limits:
 Undeliverable notifications are appended as one JSON object per line to `audit.path`
 (`SUBSCRIPTIONS_AUDIT_PATH`, default `./subscription-audit.log`) before the event is acknowledged.
 Appends are not fsynced, so a host crash can lose the last records. The file rotates at
-`audit.maxSizeMB` and keeps `audit.maxBackups` timestamped backups (minimum 1).
+100 MB and keeps 5 timestamped backups, so it uses at most about 600 MB.
 The mount must be writable.
 
 The Helm chart mounts `/data/subscriptions` as an `emptyDir`, so audit records do not survive pod
@@ -228,8 +228,6 @@ Every setting has a YAML key under `subscriptions:` and an environment variable.
 | `delivery.retry.maxDelay` | `SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY` | `16s` |
 | `delivery.retry.jitter` | `SUBSCRIPTIONS_DELIVERY_RETRY_JITTER` | `0.2` |
 | `audit.path` | `SUBSCRIPTIONS_AUDIT_PATH` | `./subscription-audit.log` |
-| `audit.maxSizeMB` | `SUBSCRIPTIONS_AUDIT_MAX_SIZE_MB` | `100` |
-| `audit.maxBackups` | `SUBSCRIPTIONS_AUDIT_MAX_BACKUPS` | `5` |
 
 Kafka TLS and SASL are configured under `subscriptions.broker.kafka.tls` and
 `subscriptions.broker.kafka.sasl` with `SUBSCRIPTIONS_KAFKA_*` variables. See

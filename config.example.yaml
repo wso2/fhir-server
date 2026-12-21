@@ -196,5 +196,3 @@ subscriptions:
       jitter: 0.2                   # SUBSCRIPTIONS_DELIVERY_RETRY_JITTER
   audit:
     path: ./subscription-audit.log  # SUBSCRIPTIONS_AUDIT_PATH
-    maxSizeMB: 100                  # SUBSCRIPTIONS_AUDIT_MAX_SIZE_MB
-    maxBackups: 5                   # SUBSCRIPTIONS_AUDIT_MAX_BACKUPS

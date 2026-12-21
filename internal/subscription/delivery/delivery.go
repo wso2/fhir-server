@@ -59,8 +59,6 @@ type Options struct {
 	AllowedEndpoints     []string
 	AllowPrivateNetworks bool
 	AuditPath            string
-	AuditMaxSizeMB       int
-	AuditMaxBackups      int
 	DeleteNotifications  bool
 }
 
@@ -114,7 +112,7 @@ func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog
 	if log == nil {
 		log = slog.Default()
 	}
-	audit, err := newAuditFile(opts.AuditPath, opts.AuditMaxSizeMB, opts.AuditMaxBackups)
+	audit, err := newAuditFile(opts.AuditPath)
 	if err != nil {
 		return nil, fmt.Errorf("delivery: open audit sink: %w", err)
 	}

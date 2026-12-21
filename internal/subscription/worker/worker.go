@@ -181,8 +181,6 @@ func delivererOptions(cfg config.SubscriptionsConfig) delivery.Options {
 		AllowedEndpoints:     cfg.Delivery.AllowedEndpoints,
 		AllowPrivateNetworks: cfg.Delivery.AllowPrivateNetworks,
 		AuditPath:            cfg.Audit.Path,
-		AuditMaxSizeMB:       cfg.Audit.MaxSizeMB,
-		AuditMaxBackups:      cfg.Audit.MaxBackups,
 		DeleteNotifications:  cfg.DeleteNotifications,
 	}
 }

@@ -44,7 +44,7 @@ func TestNewRequiresWritableAuditPath(t *testing.T) {
 
 func TestAuditFilePermissions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private", "audit.log")
-	a, err := newAuditFile(path, 1, 1)
+	a, err := newAuditFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestAuditFilePermissions(t *testing.T) {
 
 func TestAuditAppendConcurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	a, err := newAuditFile(path, 1, 2)
+	a, err := newAuditFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestAuditAppendConcurrent(t *testing.T) {
 
 func TestAuditAppendHonoursCanceledContext(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
-	a, err := newAuditFile(path, 1, 1)
+	a, err := newAuditFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

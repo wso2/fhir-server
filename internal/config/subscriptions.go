@@ -99,9 +99,7 @@ type SubscriptionRetryConfig struct {
 }
 
 type SubscriptionAuditConfig struct {
-	Path       string
-	MaxSizeMB  int
-	MaxBackups int
+	Path string
 }
 
 type fileSubscriptions struct {
@@ -131,9 +129,7 @@ type fileSubscriptions struct {
 		} `yaml:"retry"`
 	} `yaml:"delivery"`
 	Audit struct {
-		Path       string `yaml:"path"`
-		MaxSizeMB  *int   `yaml:"maxSizeMB"`
-		MaxBackups *int   `yaml:"maxBackups"`
+		Path string `yaml:"path"`
 	} `yaml:"audit"`
 }
 
@@ -206,11 +202,7 @@ func resolveSubscriptions(f fileSubscriptions) (SubscriptionsConfig, error) {
 	if strings.TrimSpace(s.Audit.Path) == "" {
 		return s, fmt.Errorf("SUBSCRIPTIONS_AUDIT_PATH or subscriptions.audit.path must not be blank")
 	}
-	if s.Audit.MaxSizeMB, err = resolveIntTunable("SUBSCRIPTIONS_AUDIT_MAX_SIZE_MB", "subscriptions.audit.maxSizeMB", f.Audit.MaxSizeMB, 100, 1, math.MaxInt); err != nil {
-		return s, err
-	}
-	s.Audit.MaxBackups, err = resolveIntTunable("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "subscriptions.audit.maxBackups", f.Audit.MaxBackups, 5, 1, math.MaxInt)
-	return s, err
+	return s, nil
 }
 
 var kafkaTopicName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)

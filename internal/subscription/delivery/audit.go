@@ -64,11 +64,17 @@ type auditFile struct {
 	l *lumberjack.Logger
 }
 
-func newAuditFile(path string, maxSizeMB, maxBackups int) (*auditFile, error) {
+// Fixed caps bound the audit file to about 600 MB; lumberjack's default would keep every backup.
+const (
+	auditMaxSizeMB  = 100
+	auditMaxBackups = 5
+)
+
+func newAuditFile(path string) (*auditFile, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	a := &auditFile{l: &lumberjack.Logger{Filename: path, MaxSize: maxSizeMB, MaxBackups: maxBackups}}
+	a := &auditFile{l: &lumberjack.Logger{Filename: path, MaxSize: auditMaxSizeMB, MaxBackups: auditMaxBackups}}
 	// lumberjack opens lazily; an empty write surfaces a bad path at startup.
 	if _, err := a.l.Write(nil); err != nil {
 		return nil, err

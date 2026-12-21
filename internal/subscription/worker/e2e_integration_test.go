@@ -179,9 +179,7 @@ func startE2EStack(
 			},
 		},
 		Audit: config.SubscriptionAuditConfig{
-			Path:       filepath.Join(t.TempDir(), "subscription-audit.log"),
-			MaxSizeMB:  10,
-			MaxBackups: 1,
+			Path: filepath.Join(t.TempDir(), "subscription-audit.log"),
 		},
 	}
 
