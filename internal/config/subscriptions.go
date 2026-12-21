@@ -213,7 +213,7 @@ func resolveSubscriptions(f fileSubscriptions) (SubscriptionsConfig, error) {
 	if s.Audit.MaxSizeMB, err = resolveIntTunable("SUBSCRIPTIONS_AUDIT_MAX_SIZE_MB", "subscriptions.audit.maxSizeMB", f.Audit.MaxSizeMB, 100, 1, math.MaxInt); err != nil {
 		return s, err
 	}
-	s.Audit.MaxBackups, err = resolveIntTunable("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "subscriptions.audit.maxBackups", f.Audit.MaxBackups, 5, 0, math.MaxInt)
+	s.Audit.MaxBackups, err = resolveIntTunable("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "subscriptions.audit.maxBackups", f.Audit.MaxBackups, 5, 1, math.MaxInt)
 	return s, err
 }
 

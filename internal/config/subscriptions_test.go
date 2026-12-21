@@ -87,7 +87,7 @@ subscriptions:
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_PROXY", "https://proxyuser:proxypass@env-proxy.internal:8443")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "0")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_JITTER", "0")
-	t.Setenv("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "0")
+	t.Setenv("SUBSCRIPTIONS_AUDIT_MAX_BACKUPS", "1")
 
 	cfg, err := config.LoadFromPath(path)
 	if err != nil {
@@ -110,7 +110,7 @@ subscriptions:
 		k.TLS.Enabled || k.SASL.Mechanism != "SCRAM-SHA-512" || k.MetadataRefresh != 45*time.Second {
 		t.Fatal("Kafka configuration was not resolved as expected")
 	}
-	if s.Delivery.Retry.MaxRetries != 0 || s.Delivery.Retry.Jitter != 0 || s.Audit.MaxBackups != 0 {
+	if s.Delivery.Retry.MaxRetries != 0 || s.Delivery.Retry.Jitter != 0 || s.Audit.MaxBackups != 1 {
 		t.Fatal("zero-valued overrides were not applied")
 	}
 	if !reflect.DeepEqual(s.Delivery.AllowedEndpoints, []string{"*.example.org", "192.0.2.0/24"}) ||

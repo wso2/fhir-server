@@ -8,8 +8,7 @@ description: Deliver FHIR Subscription notifications from committed changes thro
 R4 `Subscription` resources with `channel.type` set to `rest-hook` are matched against committed
 changes and delivered as webhooks. The pipeline has two stages joined by a broker. The matching
 stage evaluates subscription criteria and fans out delivery jobs. The delivery stage sends the HTTP
-request, retries transient failures, and writes notifications it cannot deliver to a durable audit
-file.
+request, retries transient failures, and writes notifications it cannot deliver to an audit file.
 
 Supported today:
 
@@ -168,8 +167,9 @@ Proxy credentials go only to the proxy. Endpoint credentials go only to the webh
 ## Audit file
 
 Undeliverable notifications are appended as one JSON object per line to `audit.path`
-(`SUBSCRIPTIONS_AUDIT_PATH`, default `./subscription-audit.log`). Each append is fsynced before the
-event is acknowledged, and the file rotates at `audit.maxSizeMB` keeping `audit.maxBackups` files.
+(`SUBSCRIPTIONS_AUDIT_PATH`, default `./subscription-audit.log`) before the event is acknowledged.
+Appends are not fsynced, so a host crash can lose the last records. The file rotates at
+`audit.maxSizeMB` and keeps `audit.maxBackups` timestamped backups (minimum 1).
 The mount must be writable.
 
 The Helm chart mounts `/data/subscriptions` as an `emptyDir`, so audit records do not survive pod
