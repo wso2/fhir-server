@@ -73,7 +73,15 @@ func openPlugin(path string, cfg map[string]any, checksum string, logger *slog.L
 		return nil, err
 	}
 
-	log := newSlogHCLogger(logger)
+	if logger == nil {
+		logger = slog.Default()
+	}
+	level := hclog.Info
+	if logger.Enabled(context.Background(), slog.LevelDebug) {
+		level = hclog.Debug
+	}
+	// hclog lines, including their level tag and fields, arrive as one slog Info message.
+	log := hclog.FromStandardLogger(slog.NewLogLogger(logger.Handler(), slog.LevelInfo), &hclog.LoggerOptions{Level: level})
 	process := &pluginProcess{}
 	client := goplugin.NewClient(&goplugin.ClientConfig{
 		HandshakeConfig: brokerplugin.Handshake,
