@@ -30,7 +30,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
@@ -40,6 +39,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cenkalti/backoff/v5"
 	"github.com/wso2/fhir-server/internal/broker"
 	"github.com/wso2/fhir-server/internal/subscription"
 	"golang.org/x/net/http/httpguts"
@@ -80,9 +80,8 @@ type Deliverer struct {
 	log    *slog.Logger
 	audit  auditSink
 
-	now      func() time.Time
-	sleep    func(ctx context.Context, d time.Duration) error
-	randFrac func() float64
+	now   func() time.Time
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 // New builds a Deliverer and opens its audit sink. Callers must share one
@@ -97,6 +96,8 @@ func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog
 		opts.Jitter = 0
 	}
 	opts.Jitter = min(max(opts.Jitter, 0), 1)
+	opts.Multiplier = max(opts.Multiplier, 1)
+	opts.MaxDelay = max(opts.MaxDelay, opts.InitialDelay)
 	if strings.TrimSpace(opts.AuditPath) == "" {
 		return nil, fmt.Errorf("delivery: audit path must not be blank")
 	}
@@ -119,15 +120,14 @@ func New(opts Options, lookup SubscriptionLookup, client *http.Client, log *slog
 		return nil, fmt.Errorf("delivery: open audit sink: %w", err)
 	}
 	return &Deliverer{
-		opts:     opts,
-		lookup:   lookup,
-		client:   client,
-		policy:   policy,
-		log:      log,
-		audit:    audit,
-		now:      time.Now,
-		sleep:    sleepContext,
-		randFrac: rand.Float64,
+		opts:   opts,
+		lookup: lookup,
+		client: client,
+		policy: policy,
+		log:    log,
+		audit:  audit,
+		now:    time.Now,
+		sleep:  sleepContext,
 	}, nil
 }
 
@@ -182,6 +182,7 @@ func (d *Deliverer) handle(ctx context.Context, job *subscription.DeliveryJob) e
 	}
 
 	maxAttempts := d.opts.MaxRetries + 1
+	bo := d.newBackOff()
 	var lastEndpoint string
 	var lastStatus int
 	var lastErr error
@@ -239,7 +240,7 @@ func (d *Deliverer) handle(ctx context.Context, job *subscription.DeliveryJob) e
 		if attempt == maxAttempts {
 			break
 		}
-		if err := d.sleep(ctx, d.backoff(attempt-1, retryAfter, hasRetryAfter)); err != nil {
+		if err := d.sleep(ctx, d.nextDelay(bo, retryAfter, hasRetryAfter)); err != nil {
 			return err
 		}
 		retriedTotal.Inc()
@@ -359,61 +360,22 @@ func (d *Deliverer) send(req *http.Request) (int, time.Duration, bool, error) {
 	return resp.StatusCode, 0, false, nil
 }
 
-// backoff caps exponential growth before multiplication and uses server hints
-// without jitter so their upper bound remains exact.
-func (d *Deliverer) backoff(n int, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
-	if hasRetryAfter {
-		if retryAfter <= 0 {
-			return 0
-		}
-		if d.opts.MaxDelay > 0 && retryAfter > d.opts.MaxDelay {
-			return d.opts.MaxDelay
-		}
-		return retryAfter
+func (d *Deliverer) newBackOff() *backoff.ExponentialBackOff {
+	return &backoff.ExponentialBackOff{
+		InitialInterval:     d.opts.InitialDelay,
+		RandomizationFactor: d.opts.Jitter,
+		Multiplier:          d.opts.Multiplier,
+		MaxInterval:         d.opts.MaxDelay,
 	}
-	multiplier := d.opts.Multiplier
-	if multiplier <= 0 {
-		multiplier = 1
-	}
-	limit := d.opts.MaxDelay
-	if limit <= 0 {
-		limit = time.Duration(math.MaxInt64)
-	}
-	base := min(max(d.opts.InitialDelay, 0), limit)
-	if base <= 0 {
-		return 0
-	}
-	for i := 0; i < n && base < limit; i++ {
-		next := float64(base) * multiplier
-		if math.IsInf(next, 0) || next >= float64(limit) {
-			base = limit
-			break
-		}
-		base = time.Duration(next)
-	}
-	return d.jittered(base)
 }
 
-func (d *Deliverer) jittered(delay time.Duration) time.Duration {
-	if delay <= 0 {
-		return 0
+// nextDelay advances bo every attempt but uses a Retry-After hint unjittered; MaxInterval caps only the pre-jitter interval.
+func (d *Deliverer) nextDelay(bo *backoff.ExponentialBackOff, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
+	delay := bo.NextBackOff()
+	if hasRetryAfter {
+		delay = retryAfter
 	}
-	if d.opts.Jitter > 0 {
-		factor := 1 + (d.randFrac()*2-1)*d.opts.Jitter
-		if factor <= 0 {
-			return 0
-		}
-		scaled := float64(delay) * factor
-		if math.IsInf(scaled, 0) || scaled >= float64(math.MaxInt64) {
-			delay = time.Duration(math.MaxInt64)
-		} else {
-			delay = time.Duration(scaled)
-		}
-	}
-	if d.opts.MaxDelay > 0 && delay > d.opts.MaxDelay {
-		return d.opts.MaxDelay
-	}
-	return delay
+	return min(max(delay, 0), d.opts.MaxDelay)
 }
 
 func (d *Deliverer) retryAfter(resp *http.Response) (time.Duration, bool) {

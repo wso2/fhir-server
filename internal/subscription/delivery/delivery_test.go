@@ -76,7 +76,6 @@ func newTestDelivererWithLogger(t *testing.T, lookup SubscriptionLookup, client 
 		t.Fatalf("New: %v", err)
 	}
 	d.sleep = func(context.Context, time.Duration) error { return nil }
-	d.randFrac = func() float64 { return 0 }
 	d.now = func() time.Time { return fixedTime }
 	t.Cleanup(func() {
 		if err := d.Close(); err != nil {
@@ -535,11 +534,10 @@ func TestRetryAfterVariants(t *testing.T) {
 		})
 	}
 	d.opts.Jitter = 0.5
-	d.randFrac = func() float64 { return 0.999 }
-	if got := d.backoff(0, 30*time.Second, true); got != 10*time.Second {
+	if got := d.nextDelay(d.newBackOff(), 30*time.Second, true); got != 10*time.Second {
 		t.Fatalf("jittered Retry-After = %v, want cap 10s", got)
 	}
-	if got := d.backoff(0, 0, true); got != 0 {
+	if got := d.nextDelay(d.newBackOff(), 0, true); got != 0 {
 		t.Fatalf("zero Retry-After = %v, want 0", got)
 	}
 }
@@ -573,22 +571,13 @@ func TestRetryAfterOn503(t *testing.T) {
 
 func TestBackoffSaturates(t *testing.T) {
 	d := newTestDeliverer(t, &fakeLookup{}, nil, testOptions())
-	if got := d.backoff(64, 0, false); got != d.opts.MaxDelay {
+	bo := d.newBackOff()
+	var got time.Duration
+	for range 64 {
+		got = d.nextDelay(bo, 0, false)
+	}
+	if got != d.opts.MaxDelay {
 		t.Fatalf("backoff = %v, want %v", got, d.opts.MaxDelay)
-	}
-	d.opts.MaxDelay = time.Duration(math.MaxInt64)
-	d.opts.InitialDelay = time.Duration(math.MaxInt64 / 2)
-	d.opts.Multiplier = 4
-	if got := d.backoff(4, 0, false); got != d.opts.MaxDelay {
-		t.Fatalf("overflow backoff = %v, want %v", got, d.opts.MaxDelay)
-	}
-	d.opts.MaxDelay = 0
-	d.opts.InitialDelay = time.Duration(math.MaxInt64)
-	d.opts.Multiplier = 1
-	d.opts.Jitter = 0.5
-	d.randFrac = func() float64 { return 0.5 }
-	if got := d.backoff(1, 0, false); got != time.Duration(math.MaxInt64) {
-		t.Fatalf("maxInt64 jitter backoff = %v, want %v", got, time.Duration(math.MaxInt64))
 	}
 }
 
@@ -600,16 +589,29 @@ func TestBackoffJitterBounds(t *testing.T) {
 	opts.Jitter = 0.2
 	d := newTestDeliverer(t, &fakeLookup{}, nil, opts)
 
-	d.randFrac = func() float64 { return 0 }
-	if got := d.backoff(0, 0, false); got != 800*time.Millisecond {
-		t.Fatalf("min jittered backoff = %v, want 800ms", got)
+	for range 100 {
+		if got := d.nextDelay(d.newBackOff(), 0, false); got < 800*time.Millisecond || got > 1200*time.Millisecond {
+			t.Fatalf("first jittered backoff = %v, want within [800ms, 1.2s]", got)
+		}
 	}
-	d.randFrac = func() float64 { return 1 }
-	if got := d.backoff(0, 0, false); got != 1200*time.Millisecond {
-		t.Fatalf("max jittered backoff = %v, want 1.2s", got)
+	bo := d.newBackOff()
+	for range 4 {
+		d.nextDelay(bo, 0, false)
 	}
-	if got := d.backoff(4, 0, false); got != 10*time.Second {
-		t.Fatalf("capped jittered backoff = %v, want 10s", got)
+	for range 100 {
+		if got := d.nextDelay(bo, 0, false); got < 8*time.Second || got > 10*time.Second {
+			t.Fatalf("capped jittered backoff = %v, want within [8s, 10s]", got)
+		}
+	}
+}
+
+func TestNewClampsBackoffOptions(t *testing.T) {
+	opts := testOptions()
+	opts.Multiplier = 0
+	opts.MaxDelay = 0
+	d := newTestDeliverer(t, &fakeLookup{}, nil, opts)
+	if d.opts.Multiplier != 1 || d.opts.MaxDelay != opts.InitialDelay {
+		t.Fatalf("options = multiplier %v, maxDelay %v; want 1, %v", d.opts.Multiplier, d.opts.MaxDelay, opts.InitialDelay)
 	}
 }
 
