@@ -30,7 +30,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-const kafkaImage = "confluentinc/confluent-local:7.5.0"
+const kafkaImage = "confluentinc/confluent-local:8.1.5"
 
 func MustKafka(t *testing.T, partitions int32, topics ...string) []string {
 	t.Helper()
