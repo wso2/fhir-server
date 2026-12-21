@@ -1267,11 +1267,7 @@ func parseChain(paramName, modifier string) (ref, targetType, targetParam, targe
 		return paramName[:i], "", paramName[i+1:], modifier, true
 	}
 	if i := strings.IndexByte(modifier, '.'); i >= 0 {
-		rest := modifier[i+1:]
-		if j := strings.LastIndexByte(rest, ':'); j >= 0 {
-			return paramName, modifier[:i], rest[:j], rest[j+1:], true
-		}
-		return paramName, modifier[:i], rest, "", true
+		return paramName, modifier[:i], modifier[i+1:], "", true
 	}
 	return "", "", "", "", false
 }
