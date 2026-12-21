@@ -160,15 +160,9 @@ type CompositeParam struct {
 	Comp2Type     string
 }
 
-type compositeExtractSpec struct {
-	tokenExpr string
-	qtyExpr   string
-}
-
-type resourceCompositeCache struct {
+type resourceComposites struct {
 	tokenQty map[string]bool
 	params   map[string]CompositeParam
-	extract  map[string]compositeExtractSpec
 }
 
 // Strings returns all sp_string rows accumulated in rs.
@@ -289,85 +283,37 @@ func (rs *RowSet) CompositeTokenQuantities() []CompositeTokenQuantityRow {
 
 // TokenQuantityComposites returns a read-only map of composite search
 // parameters on resourceType materialized into sp_composite_token_quantity
-// (true when component 0 is token and component 1 is quantity). Cached per
-// registry generation; callers must not mutate the returned map.
+// (true when component 0 is token and component 1 is quantity).
 func (e *Extractor) TokenQuantityComposites(resourceType string) map[string]bool {
 	if e == nil || e.registry == nil {
 		return nil
 	}
-	return e.compositeCacheFor(resourceType).tokenQty
+	return compositesFor(e.registry.ForResource(resourceType)).tokenQty
 }
 
 // CompositeParams returns a read-only map of composite search parameters on
 // resourceType resolved to either materialized token+quantity or component
-// parameter pairs matching store/search.go. Cached per registry generation;
-// callers must not mutate the returned map.
+// parameter pairs matching store/search.go.
 func (e *Extractor) CompositeParams(resourceType string) map[string]CompositeParam {
 	if e == nil || e.registry == nil {
 		return nil
 	}
-	return e.compositeCacheFor(resourceType).params
+	return compositesFor(e.registry.ForResource(resourceType)).params
 }
 
-func (e *Extractor) compositeCacheFor(resourceType string) *resourceCompositeCache {
-	gen := e.registry.Generation()
-	e.compMu.RLock()
-	if e.compLoaded && e.compGen == gen {
-		if entry, ok := e.compCache[resourceType]; ok {
-			e.compMu.RUnlock()
-			return entry
-		}
-	}
-	e.compMu.RUnlock()
-
-	defs := e.registry.ForResource(resourceType)
-	entry := buildResourceCompositeCache(defs)
-
-	e.compMu.Lock()
-	if !e.compLoaded || e.compGen != gen {
-		e.compCache = map[string]*resourceCompositeCache{}
-		e.compGen = gen
-		e.compLoaded = true
-	}
-	e.compCache[resourceType] = entry
-	e.compMu.Unlock()
-	return entry
-}
-
-func buildResourceCompositeCache(defs []searchparam.Definition) *resourceCompositeCache {
-	entry := &resourceCompositeCache{}
+func compositesFor(defs []searchparam.Definition) *resourceComposites {
+	entry := &resourceComposites{}
 	for _, d := range defs {
 		if d.ParamType != "composite" || len(d.Components) < 2 {
 			continue
 		}
 		// Materialization routing mirrors appendComposite's componentType logic.
-		extT0 := componentTypeFromDefs(defs, d.Components[0].Expression)
-		extT1 := componentTypeFromDefs(defs, d.Components[1].Expression)
-		switch {
-		case extT0 == "token" && extT1 == "quantity":
-			if entry.extract == nil {
-				entry.extract = map[string]compositeExtractSpec{}
-			}
+		switch t0, t1 := componentType(defs, d.Components[0].Expression), componentType(defs, d.Components[1].Expression); {
+		case t0 == "token" && t1 == "quantity", t0 == "quantity" && t1 == "token":
 			if entry.tokenQty == nil {
 				entry.tokenQty = map[string]bool{}
 			}
-			entry.extract[d.ParamName] = compositeExtractSpec{
-				tokenExpr: d.Components[0].Expression,
-				qtyExpr:   d.Components[1].Expression,
-			}
-			entry.tokenQty[d.ParamName] = true
-		case extT0 == "quantity" && extT1 == "token":
-			if entry.extract == nil {
-				entry.extract = map[string]compositeExtractSpec{}
-			}
-			if entry.tokenQty == nil {
-				entry.tokenQty = map[string]bool{}
-			}
-			entry.extract[d.ParamName] = compositeExtractSpec{
-				tokenExpr: d.Components[1].Expression,
-				qtyExpr:   d.Components[0].Expression,
-			}
-			entry.tokenQty[d.ParamName] = false
+			entry.tokenQty[d.ParamName] = t0 == "token"
 		}
 
 		// Search evaluation routing mirrors store/search.go's buildCompositeExists.
