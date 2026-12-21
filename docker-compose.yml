@@ -96,6 +96,8 @@ services:
     # build:
     #   context: .
     #   dockerfile: Dockerfile
+    # Must match the owner audit-permissions sets on the audit volume.
+    user: "65532:65532"
     ports:
       - "9090:9090"
     environment:
