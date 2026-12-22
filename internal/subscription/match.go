@@ -567,7 +567,7 @@ func matchLastUpdated(lastUpdated time.Time, rawVal string) bool {
 	}
 	t := truncMicro(lastUpdated)
 	lowT := truncMicro(low)
-	highX := truncMicro(searchBandEnd(high))
+	highX := truncMicro(searchBandEnd(high, dateStr))
 	switch prefix {
 	case "gt":
 		return !t.Before(highX)
@@ -590,7 +590,7 @@ func matchDateValue(rows []DateValue, rawVal string) bool {
 		return false
 	}
 	lowT := truncMicro(low)
-	highX := truncMicro(searchBandEnd(high))
+	highX := truncMicro(searchBandEnd(high, dateStr))
 
 	for _, r := range rows {
 		switch prefix {
@@ -903,8 +903,8 @@ func extractComparatorPrefix(s string) (prefix, rest string) {
 	return "eq", s
 }
 
-func searchBandEnd(high time.Time) time.Time {
-	if high.Nanosecond() == 0 {
+func searchBandEnd(high time.Time, value string) time.Time {
+	if high.Nanosecond() == 0 && !strings.Contains(value, ".") {
 		return high.Add(time.Second)
 	}
 	return high.Add(time.Microsecond)

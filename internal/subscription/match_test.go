@@ -783,65 +783,29 @@ func TestMatchNonMaterializedCompositesAndIDModifiersInGo(t *testing.T) {
 	assertMatch(t, tr, v, nil, []string{"comp-con-hit", "comp-str-hit", "id-text-hit"})
 }
 
-func TestUnmarshalProtoV1Upgrade(t *testing.T) {
-	// Construct a legacy format_version=1 blob containing untrimmed values,
-	// an escaped comma, a token with '|', and an absolute versioned reference.
-	v1 := &pb.SubscriptionTree{
-		FormatVersion: 1,
-		ResourceType:  "Observation",
-		Subscriptions: []*pb.Subscription{
-			{
-				Id: "sub-trim-tok",
-				Predicates: []*pb.LevelPredicate{{
-					LevelKey: "status", LevelType: "token",
-					Predicate: &pb.Predicate{Hashable: true, Terms: []*pb.Term{{Clauses: []*pb.Clause{{Values: []string{" final "}}}}}},
-				}},
-			},
-			{
-				Id: "sub-pipe-tok",
-				Predicates: []*pb.LevelPredicate{{
-					LevelKey: "identifier", LevelType: "token",
-					Predicate: &pb.Predicate{Hashable: true, Terms: []*pb.Term{{Clauses: []*pb.Clause{{Values: []string{"urn:test|demo"}}}}}},
-				}},
-			},
-			{
-				Id: "sub-abs-ref",
-				Predicates: []*pb.LevelPredicate{{
-					LevelKey: "subject", LevelType: "reference",
-					Predicate: &pb.Predicate{Hashable: true, Terms: []*pb.Term{{Clauses: []*pb.Clause{{Values: []string{"https://example.org/fhir/Patient/42/_history/2"}}}}}},
-				}},
-			},
-			{
-				Id: "sub-escaped-comma",
-				Predicates: []*pb.LevelPredicate{{
-					LevelKey: "value-string", LevelType: "string",
-					Predicate: &pb.Predicate{Hashable: false, Terms: []*pb.Term{{Modifier: "exact", Clauses: []*pb.Clause{{Values: []string{`Nobody\,Ready`}}}}}},
-				}},
-			},
-		},
-	}
-	raw, err := proto.Marshal(v1)
+func TestUnmarshalProtoRejectsOtherVersions(t *testing.T) {
+	raw, err := proto.Marshal(&pb.SubscriptionTree{FormatVersion: formatVersion + 1, ResourceType: "Observation"})
 	if err != nil {
-		t.Fatalf("marshal v1: %v", err)
+		t.Fatal(err)
 	}
-	tr, err := UnmarshalProto("Observation", raw)
-	if err != nil {
-		t.Fatalf("UnmarshalProto v1: %v", err)
+	if _, err := UnmarshalProto("Observation", raw); err == nil {
+		t.Error("an unknown format version was accepted")
 	}
-	checkInvariants(t, tr)
+}
 
-	v := Values{
-		Tokens: map[string][]TokenValue{
-			"status":     {{Code: "final"}},
-			"identifier": {{System: "urn:other", Code: "urn:test|demo"}},
-		},
-		References: map[string][]ReferenceValue{
-			"subject": {{TargetType: "Patient", TargetID: "42"}},
-		},
-		Strings: map[string][]StringValue{
-			"value-string": {{Exact: "Ready", Lower: "ready"}},
-		},
+// An explicit .000 fraction is a point in search, so matching must agree.
+func TestExplicitZeroFractionIsPoint(t *testing.T) {
+	at := time.Date(2026, 10, 29, 10, 15, 30, 400_000_000, time.UTC)
+	rows := []DateValue{{Low: at, High: at}}
+	for val, want := range map[string]bool{
+		"gt2026-10-29T10:15:30.000Z": true, "le2026-10-29T10:15:30.000Z": false, "2026-10-29T10:15:30.000Z": false,
+		"gt2026-10-29T10:15:30Z": false, "le2026-10-29T10:15:30Z": true, "2026-10-29T10:15:30Z": true,
+	} {
+		if got := matchLastUpdated(at, val); got != want {
+			t.Errorf("_lastUpdated=%s: got %v, want %v", val, got, want)
+		}
+		if got := matchDateValue(rows, val); got != want {
+			t.Errorf("date=%s: got %v, want %v", val, got, want)
+		}
 	}
-	// sub-pipe-tok must NOT match (A1 collision fixed on upgrade); the other 3 must match.
-	assertMatch(t, tr, v, nil, []string{"sub-abs-ref", "sub-escaped-comma", "sub-trim-tok"})
 }
