@@ -122,6 +122,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Fallback:            opts.Store.NewSubscriptionFallback,
 		Topic:               cfg.Topics.Delivery,
 		DeleteNotifications: cfg.DeleteNotifications,
+		MaxRetries:          cfg.Matching.MaxRetries,
 		Logger:              log,
 	})
 	deliverer, err := delivery.New(delivererOptions(cfg), newStoreLookup(opts.Store, log), opts.Client, log)

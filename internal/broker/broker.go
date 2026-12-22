@@ -28,6 +28,8 @@ type Message struct {
 	Headers   map[string]string
 	Partition int32
 	Offset    int64
+	// Attempt is the 1-based delivery attempt, set by HandleWithRetry.
+	Attempt int
 }
 
 // Handler processes one message. Returning nil acknowledges it; an error stops

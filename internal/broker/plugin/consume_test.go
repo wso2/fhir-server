@@ -264,7 +264,7 @@ func TestConsumeUnexpectedEOF(t *testing.T) {
 }
 
 func TestDeliveryMessageFieldParity(t *testing.T) {
-	want := brokerplugin.Message{
+	want := broker.Message{
 		Topic: "topic", Key: "key", Value: []byte{1, 2, 3},
 		Headers: map[string]string{"tenant": "t1"}, Partition: 3, Offset: 100,
 	}
@@ -272,7 +272,7 @@ func TestDeliveryMessageFieldParity(t *testing.T) {
 		DeliveryId: 5, Topic: want.Topic, Key: want.Key, Value: want.Value,
 		Headers: want.Headers, Partition: want.Partition, Offset: want.Offset,
 	})
-	if !reflect.DeepEqual(got, broker.Message(want)) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("decoded %+v, want %+v", got, want)
 	}
 }

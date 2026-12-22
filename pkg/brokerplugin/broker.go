@@ -47,8 +47,8 @@ var Handshake = goplugin.HandshakeConfig{
 }
 
 // Message is one record read from or written to a topic.
-// Kept identical to internal/broker.Message because internal packages cannot be
-// imported by external plugin modules.
+// Mirrors internal/broker.Message, without its host-only Attempt field, because
+// internal packages cannot be imported by external plugin modules.
 type Message struct {
 	Topic     string
 	Key       string

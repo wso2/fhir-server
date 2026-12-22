@@ -43,7 +43,7 @@ func TestSubscriptionDefaultsMatchExample(t *testing.T) {
 		t.Fatal("subscription example and defaults differ")
 	}
 	if cfg.Enabled || cfg.DeleteNotifications || cfg.Broker.Type != "kafka" ||
-		cfg.Broker.Kafka.MetadataRefresh != time.Minute || cfg.Delivery.Retry.MaxRetries != 5 ||
+		cfg.Broker.Kafka.MetadataRefresh != time.Minute || cfg.Delivery.Retry.MaxRetries != 5 || cfg.Matching.MaxRetries != 20 ||
 		len(cfg.Delivery.AllowedEndpoints) != 0 || cfg.Delivery.AllowPrivateNetworks {
 		t.Fatal("unexpected subscription defaults")
 	}
@@ -65,6 +65,7 @@ subscriptions:
       tls: {enabled: true, certFile: /yaml/cert, keyFile: /yaml/key}
       sasl: {mechanism: SCRAM-SHA-256, username: configured, password: configured}
       metadataRefresh: 2m
+  matching: {maxRetries: 7}
   delivery:
     allowedEndpoints: [yaml.example.org, "10.0.0.0/8"]
     allowPrivateNetworks: true
@@ -82,6 +83,7 @@ subscriptions:
 	t.Setenv("SUBSCRIPTIONS_KAFKA_METADATA_REFRESH", "45s")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS", "*.example.org, 192.0.2.0/24")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS", "false")
+	t.Setenv("SUBSCRIPTIONS_MATCHING_MAX_RETRIES", "3")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES", "0")
 	t.Setenv("SUBSCRIPTIONS_DELIVERY_RETRY_JITTER", "0")
 
@@ -105,6 +107,9 @@ subscriptions:
 	if !reflect.DeepEqual(k.Brokers, []string{"kafka-a:9092", "kafka-b:9092"}) ||
 		k.TLS.Enabled || k.SASL.Mechanism != "SCRAM-SHA-512" || k.MetadataRefresh != 45*time.Second {
 		t.Fatal("Kafka configuration was not resolved as expected")
+	}
+	if s.Matching.MaxRetries != 3 || active.Subscriptions.Matching.MaxRetries != 3 {
+		t.Fatal("matching retry override was not applied")
 	}
 	if s.Delivery.Retry.MaxRetries != 0 || s.Delivery.Retry.Jitter != 0 {
 		t.Fatal("zero-valued overrides were not applied")
@@ -145,6 +150,7 @@ func TestSubscriptionRejectsInvalidSettings(t *testing.T) {
 		{map[string]string{"SUBSCRIPTIONS_KAFKA_METADATA_REFRESH": "0s"}, "SUBSCRIPTIONS_KAFKA_METADATA_REFRESH"},
 		{map[string]string{"SUBSCRIPTIONS_TOPICS_MATCHING": "contains spaces"}, "SUBSCRIPTIONS_TOPICS_MATCHING"},
 		{map[string]string{"SUBSCRIPTIONS_WORKERS_DELIVERY": "0"}, "SUBSCRIPTIONS_WORKERS_DELIVERY"},
+		{map[string]string{"SUBSCRIPTIONS_MATCHING_MAX_RETRIES": "-1"}, "SUBSCRIPTIONS_MATCHING_MAX_RETRIES"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_MAX_DELAY": "500ms"}, "subscriptions.delivery.retry.maxDelay"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_JITTER": "NaN"}, "SUBSCRIPTIONS_DELIVERY_RETRY_JITTER"},
 		{map[string]string{"SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES": strconv.Itoa(math.MaxInt)}, "SUBSCRIPTIONS_DELIVERY_RETRY_MAX_RETRIES"},

@@ -33,6 +33,7 @@ func HandleWithRetry(ctx, admissionCtx context.Context, h Handler, msg Message) 
 		admissionCtx = ctx
 	}
 	for delay := initialHandlerBackoff; ctx.Err() == nil && admissionCtx.Err() == nil; delay = min(delay*2, maxHandlerBackoff) {
+		msg.Attempt++
 		err := h(ctx, msg)
 		if err == nil {
 			return nil

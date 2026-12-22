@@ -471,3 +471,34 @@ func TestMatcherMetricsHaveFHIRPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestMatcherGivesUpAfterMaxRetries(t *testing.T) {
+	reg := testRegistry()
+	m := newTestMatcher(MatcherConfig{
+		Publisher:  &fakePublisher{err: errors.New("message too large")},
+		Cache:      &fakeCache{tree: testTree(t, reg, map[string]string{"a": matchingCriteria}), ok: true},
+		Extractor:  index.New(reg),
+		MaxRetries: 2,
+	})
+	before := testutil.ToFloat64(skippedTotal.WithLabelValues("retries-exhausted"))
+	msg := eventMessage(t, testEvent(subscription.OpCreate))
+	attempts := 0
+	err := broker.HandleWithRetry(t.Context(), nil, func(ctx context.Context, msg broker.Message) error {
+		attempts++
+		return m.Handle(ctx, msg)
+	}, msg)
+	if err != nil || attempts != 3 {
+		t.Fatalf("err = %v after %d attempts, want nil after 3", err, attempts)
+	}
+	if got := testutil.ToFloat64(skippedTotal.WithLabelValues("retries-exhausted")) - before; got != 1 {
+		t.Errorf("retries-exhausted delta = %v, want 1", got)
+	}
+
+	// Cancellation on the last attempt must leave the event for redelivery.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	msg.Attempt = 3
+	if err := m.Handle(ctx, msg); err == nil {
+		t.Error("a canceled attempt was acknowledged")
+	}
+}

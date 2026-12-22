@@ -53,6 +53,7 @@ type MatcherConfig struct {
 	Fallback            func(subscription.MatchEvent) subscription.Fallback
 	Topic               string
 	DeleteNotifications bool
+	MaxRetries          int // failed attempts retried before the event is skipped
 	Logger              *slog.Logger
 }
 
@@ -66,6 +67,7 @@ type Matcher struct {
 	fallback            func(subscription.MatchEvent) subscription.Fallback
 	topic               string
 	deleteNotifications bool
+	maxRetries          int
 	log                 *slog.Logger
 }
 
@@ -81,15 +83,29 @@ func NewMatcher(cfg MatcherConfig) *Matcher {
 		fallback:            cfg.Fallback,
 		topic:               cfg.Topic,
 		deleteNotifications: cfg.DeleteNotifications,
+		maxRetries:          cfg.MaxRetries,
 		log:                 log,
 	}
 }
 
 // Handle processes one MatchEvent. It returns nil only after every delivery
-// job is acked; any transient error is returned so the event is redelivered
-// (at-least-once, duplicates acceptable). Poison events that can never succeed
-// (undecodable value or invalid envelope) are logged, counted and acked.
+// job is acked; an error is returned so the event is redelivered (at-least-once,
+// duplicates acceptable) until MaxRetries is used up. Exhausted events and ones
+// that can never succeed (undecodable value or invalid envelope) are logged,
+// counted and acked so they cannot block the partition.
 func (m *Matcher) Handle(ctx context.Context, msg broker.Message) error {
+	err := m.handle(ctx, msg)
+	if err == nil || ctx.Err() != nil || msg.Attempt <= m.maxRetries {
+		return err
+	}
+	skippedTotal.WithLabelValues("retries-exhausted").Inc()
+	eventsTotal.WithLabelValues("skipped").Inc()
+	m.log.ErrorContext(ctx, "subscription matching gave up on event",
+		"attempts", msg.Attempt, "tenant", msg.Key, "partition", msg.Partition, "offset", msg.Offset, "err", err)
+	return nil
+}
+
+func (m *Matcher) handle(ctx context.Context, msg broker.Message) error {
 	start := time.Now()
 	var ev subscription.MatchEvent
 	if err := json.Unmarshal(msg.Value, &ev); err != nil {

@@ -34,6 +34,7 @@ type SubscriptionsConfig struct {
 	Topics              SubscriptionNames
 	ConsumerGroups      SubscriptionNames
 	Workers             SubscriptionWorkers
+	Matching            SubscriptionMatchingConfig
 	Delivery            SubscriptionDeliveryConfig
 	Audit               SubscriptionAuditConfig
 }
@@ -82,6 +83,11 @@ type SubscriptionWorkers struct {
 	Delivery int
 }
 
+// SubscriptionMatchingConfig bounds retries of an event that fails to match.
+type SubscriptionMatchingConfig struct {
+	MaxRetries int
+}
+
 // SubscriptionDeliveryConfig configures rest-hook delivery.
 type SubscriptionDeliveryConfig struct {
 	Timeout              time.Duration
@@ -116,6 +122,9 @@ type fileSubscriptions struct {
 		Matching *int `yaml:"matching"`
 		Delivery *int `yaml:"delivery"`
 	} `yaml:"workers"`
+	Matching struct {
+		MaxRetries *int `yaml:"maxRetries"`
+	} `yaml:"matching"`
 	Delivery struct {
 		Timeout              string   `yaml:"timeout"`
 		AllowedEndpoints     []string `yaml:"allowedEndpoints"`
@@ -192,6 +201,9 @@ func resolveSubscriptions(f fileSubscriptions) (SubscriptionsConfig, error) {
 		return s, err
 	}
 	if s.Workers.Delivery, err = resolveIntTunable("SUBSCRIPTIONS_WORKERS_DELIVERY", "subscriptions.workers.delivery", f.Workers.Delivery, 8, 1, math.MaxInt); err != nil {
+		return s, err
+	}
+	if s.Matching.MaxRetries, err = resolveIntTunable("SUBSCRIPTIONS_MATCHING_MAX_RETRIES", "subscriptions.matching.maxRetries", f.Matching.MaxRetries, 20, 0, math.MaxInt-1); err != nil {
 		return s, err
 	}
 	if s.Delivery, err = resolveSubscriptionDelivery(f); err != nil {

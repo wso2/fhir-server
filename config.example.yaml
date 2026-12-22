@@ -180,9 +180,12 @@ subscriptions:
   consumerGroups:
     matching: fhir-subscriptions-matching   # SUBSCRIPTIONS_CONSUMER_GROUPS_MATCHING
     delivery: fhir-subscriptions-delivery   # SUBSCRIPTIONS_CONSUMER_GROUPS_DELIVERY
+  # Per-pod caps on how many owned partitions are handled at once. They never add parallelism.
   workers:
     matching: 4                     # SUBSCRIPTIONS_WORKERS_MATCHING
     delivery: 8                     # SUBSCRIPTIONS_WORKERS_DELIVERY
+  matching:
+    maxRetries: 20                  # SUBSCRIPTIONS_MATCHING_MAX_RETRIES (about 80s, then the event is skipped)
   delivery:
     timeout: 10s                    # SUBSCRIPTIONS_DELIVERY_TIMEOUT
     # Exact hosts, *.example.org patterns, IPs, or CIDRs. Empty allows any public destination.
