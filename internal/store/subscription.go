@@ -28,18 +28,19 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/wso2/fhir-server/internal/subscription"
+	"github.com/wso2/fhir-server/internal/subscription/delivery"
 )
 
 const subscriptionType = "Subscription"
 
-// SubscriptionCriteriaError reports an active Subscription whose criteria cannot be parsed.
-type SubscriptionCriteriaError struct {
+// SubscriptionInvalidError reports an active Subscription whose criteria or channel the server cannot act on.
+type SubscriptionInvalidError struct {
 	Msg string
 	Err error
 }
 
-func (e SubscriptionCriteriaError) Error() string { return e.Msg }
-func (e SubscriptionCriteriaError) Unwrap() error { return e.Err }
+func (e SubscriptionInvalidError) Error() string { return e.Msg }
+func (e SubscriptionInvalidError) Unwrap() error { return e.Err }
 
 // subTree is a locked tree; dirty means it changed or its row was created in this transaction.
 type subTree struct {
@@ -49,6 +50,9 @@ type subTree struct {
 
 // syncSubscriptionTree applies one Subscription write to its trees and activates accepted ones (R4 subscription.html).
 func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter, id string, oldBody, newBody map[string]any) error {
+	if s.matchEvents == nil {
+		return nil // subscriptions are disabled, so nothing would act on an activated Subscription
+	}
 	oldType := criteriaType(oldBody)
 	if !subscription.KnownType(s.registry, oldType) {
 		oldType = "" // no tree can exist for a type the server does not know
@@ -57,6 +61,10 @@ func (s *Store) syncSubscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWr
 	if newBody != nil {
 		switch status, _ := newBody["status"].(string); status {
 		case "requested", "active":
+			channel, _ := newBody["channel"].(map[string]any)
+			if err := delivery.ValidateChannel(channel); err != nil {
+				return SubscriptionInvalidError{Msg: "Subscription.channel: " + strings.TrimPrefix(err.Error(), "delivery: "), Err: err}
+			}
 			criteria, _ := newBody["criteria"].(string)
 			parsed, err := s.parseCriteria(ctx, criteria)
 			if err != nil {
@@ -115,6 +123,9 @@ func (s *Store) subscriptionTree(ctx context.Context, tx pgx.Tx, w *bundleWriter
 
 // lockBundleSubscriptionTrees takes Subscription rows then trees up front, the same order single writes use, so nothing deadlocks.
 func (s *Store) lockBundleSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter, ops []bundleOp) error {
+	if s.matchEvents == nil {
+		return nil
+	}
 	seen := map[string]bool{}
 	canActivate := map[string]bool{}
 	var ids []string
@@ -211,7 +222,7 @@ func saveSubscriptionTrees(ctx context.Context, tx pgx.Tx, w *bundleWriter) erro
 func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscription.Criteria, error) {
 	c, err := subscription.ParseCriteria(criteria, s.registry)
 	if err != nil {
-		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", err), Err: err}
+		return c, SubscriptionInvalidError{Msg: fmt.Sprintf("Subscription.criteria: %v", err), Err: err}
 	}
 	b := s.newQueryBuilder(ctx, c.ResourceType)
 	b.writeBase()
@@ -230,7 +241,7 @@ func (s *Store) parseCriteria(ctx context.Context, criteria string) (subscriptio
 		return c, fmt.Errorf("subscription criteria: %w", b.err) // transient, so a 5xx the client can retry
 	}
 	if b.err != nil {
-		return c, SubscriptionCriteriaError{Msg: fmt.Sprintf("Subscription.criteria: %v", b.err), Err: b.err}
+		return c, SubscriptionInvalidError{Msg: fmt.Sprintf("Subscription.criteria: %v", b.err), Err: b.err}
 	}
 	return c, nil
 }

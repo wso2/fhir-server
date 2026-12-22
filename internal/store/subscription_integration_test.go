@@ -81,7 +81,7 @@ func treeRowExists(t *testing.T, pool *pgxpool.Pool, tenantID, resourceType stri
 
 func TestSubscriptionTreeLifecycle(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 
 	created, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?code=http://loinc.org|1975-2&status=final"))
@@ -147,20 +147,20 @@ func TestSubscriptionTreeLifecycle(t *testing.T) {
 
 func TestSubscriptionTreeRejectsBadCriteria(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	for _, c := range []string{"", "NotAType?x=1", "Observation?no-such-param=1"} {
 		_, err := s.Create(ctx, "Subscription", newSubscription("requested", c))
-		var ce store.SubscriptionCriteriaError
+		var ce store.SubscriptionInvalidError
 		if !errors.As(err, &ce) {
-			t.Errorf("criteria %q: err = %v, want SubscriptionCriteriaError", c, err)
+			t.Errorf("criteria %q: err = %v, want SubscriptionInvalidError", c, err)
 		}
 	}
 }
 
 func TestSubscriptionTreePerTenant(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	for _, tn := range []string{"tenant-a", "tenant-b"} {
 		ctx := tenant.WithTenant(context.Background(), tn)
 		if _, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?status=final")); err != nil {
@@ -176,7 +176,7 @@ func TestSubscriptionTreePerTenant(t *testing.T) {
 // on one tenant and type must all land in the tree.
 func TestSubscriptionTreeConcurrentWrites(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	const n = 20
 	var wg sync.WaitGroup
@@ -206,7 +206,7 @@ func TestSubscriptionTreeConcurrentWrites(t *testing.T) {
 // (which deletes the tree row) while another write adds one to that type.
 func TestSubscriptionTreeLastRemovalRace(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	for i := 0; i < 40; i++ {
 		first, err := s.Create(ctx, "Subscription", newSubscription("requested", "Patient?gender=male"))
@@ -246,7 +246,7 @@ func TestSubscriptionTreeLastRemovalRace(t *testing.T) {
 // same two types in opposite directions at the same time.
 func TestSubscriptionTreeCrossMoveNoDeadlock(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	obs := "Observation?status=final"
 	cond := "Condition?clinical-status=active"
@@ -289,7 +289,7 @@ func TestSubscriptionTreeCrossMoveNoDeadlock(t *testing.T) {
 // tree from every stored active Subscription.
 func TestSubscriptionTreeBackfill(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	insert := func(id, status, criteria string) {
 		t.Helper()
@@ -339,7 +339,7 @@ func TestSubscriptionTreeBackfill(t *testing.T) {
 // removal must wait for the build and take the Subscription out of it.
 func TestSubscriptionTreeLazyBuildVsRemoval(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	for i := 0; i < 30; i++ {
 		legacy := fmt.Sprintf("legacy-%d", i)
@@ -385,7 +385,7 @@ func TestSubscriptionTreeLazyBuildVsRemoval(t *testing.T) {
 // touch the same types in opposite orders at the same time.
 func TestSubscriptionTreeBundleNoDeadlock(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	types := []string{"Observation?status=final", "Condition?clinical-status=active", "Encounter?status=finished"}
 	for _, c := range types {
@@ -430,7 +430,7 @@ func TestSubscriptionTreeBundleNoDeadlock(t *testing.T) {
 // must lock the Subscription row before the tree rows.
 func TestSubscriptionTreeSingleVsBundleNoDeadlock(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
 	ctx := tenant.WithTenant(context.Background(), "tenant-a")
 	created, err := s.Create(ctx, "Subscription", newSubscription("requested", "Observation?code=seed"))
 	if err != nil {
@@ -463,5 +463,45 @@ func TestSubscriptionTreeSingleVsBundleNoDeadlock(t *testing.T) {
 		if singleErr != nil || txErr != nil {
 			t.Fatalf("round %d: single err = %v, tx err = %v", i, singleErr, txErr)
 		}
+	}
+}
+
+// With subscriptions disabled, a Subscription is stored exactly as sent.
+func TestSubscriptionDisabledStoresOnly(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool))
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	body := newSubscription("requested", "Observation?no-such-param=1")
+	body["channel"] = map[string]any{"type": "email"}
+	created, err := s.Create(ctx, "Subscription", body)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if created["status"] != "requested" {
+		t.Errorf("status = %v, want requested", created["status"])
+	}
+	if _, err := s.ExecuteBundle(ctx, "transaction", "", []store.BundleEntryRequest{
+		{Method: "POST", URL: "Subscription", Resource: newSubscription("active", "Observation?status=final")},
+	}); err != nil {
+		t.Fatalf("bundle: %v", err)
+	}
+	if treeRowExists(t, pool, "tenant-a", "Observation") {
+		t.Error("a disabled server must not write subscription trees")
+	}
+}
+
+func TestSubscriptionRejectsUndeliverableChannel(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	s := store.New(pool, testutil.MustRegistry(t, pool), subscriptionsEnabled)
+	ctx := tenant.WithTenant(context.Background(), "tenant-a")
+	body := newSubscription("requested", "Observation?status=final")
+	body["channel"] = map[string]any{"type": "email", "endpoint": "mailto:a@example.org"}
+	var invalid store.SubscriptionInvalidError
+	if _, err := s.Create(ctx, "Subscription", body); !errors.As(err, &invalid) {
+		t.Errorf("err = %v, want SubscriptionInvalidError", err)
+	}
+	body["status"] = "off"
+	if _, err := s.Create(ctx, "Subscription", body); err != nil {
+		t.Errorf("an off Subscription must still be stored: %v", err)
 	}
 }

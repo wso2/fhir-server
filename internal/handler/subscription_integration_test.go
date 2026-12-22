@@ -19,9 +19,20 @@
 package handler_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
+
+	"github.com/wso2/fhir-server/internal/store"
 )
+
+type discardPublisher struct{}
+
+func (discardPublisher) Publish(context.Context, string, string, []byte, map[string]string) error {
+	return nil
+}
+
+var subscriptionsEnabled = store.WithSubscriptionPublisher(discardPublisher{}, "matching", false)
 
 func subscriptionBody(criteria string) map[string]any {
 	return map[string]any{
@@ -36,7 +47,7 @@ func subscriptionBody(criteria string) map[string]any {
 // Bad criteria must be a 400 on every write path, including POST and the
 // create branch of a conditional update.
 func TestIntegration_Subscription_BadCriteria_400(t *testing.T) {
-	srv := newRealServer(t)
+	srv := newRealServer(t, subscriptionsEnabled)
 	for _, c := range []struct{ name, method, path, criteria string }{
 		{"create unknown param", http.MethodPost, "/fhir/r4/Subscription", "Observation?no-such-param=1"},
 		{"create bad date", http.MethodPost, "/fhir/r4/Subscription", "Observation?date=zz2020"},
@@ -53,8 +64,18 @@ func TestIntegration_Subscription_BadCriteria_400(t *testing.T) {
 	}
 }
 
+func TestIntegration_Subscription_BadChannel_400(t *testing.T) {
+	srv := newRealServer(t, subscriptionsEnabled)
+	body := subscriptionBody("Observation?status=final")
+	body["channel"] = map[string]any{"type": "rest-hook", "endpoint": "https://example.org/hook", "payload": "application/fhir+xml"}
+	resp := iDo(t, srv, http.MethodPost, "/fhir/r4/Subscription", body)
+	if m := iJSON(t, resp); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d: %v", resp.StatusCode, m)
+	}
+}
+
 func TestIntegration_Subscription_Activated(t *testing.T) {
-	srv := newRealServer(t)
+	srv := newRealServer(t, subscriptionsEnabled)
 	resp := iDo(t, srv, http.MethodPost, "/fhir/r4/Subscription",
 		subscriptionBody("Observation?code=http://loinc.org|1975-2&date=ge2020-01-01T00:00:00%2B10:00&code:not=x"))
 	m := iJSON(t, resp)

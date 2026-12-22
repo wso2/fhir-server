@@ -266,29 +266,65 @@ func (d *Deliverer) inactiveReason(sub map[string]any, found bool, job *subscrip
 	return ""
 }
 
-func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, channel map[string]any) (*http.Request, error) {
+// ValidateChannel reports why no notification could ever be sent on channel. It
+// runs the same checks as delivery, except the network policy, which is config.
+func ValidateChannel(channel map[string]any) error {
+	if t := channelType(channel); t != "rest-hook" {
+		return fmt.Errorf("delivery: unsupported channel type %q", t)
+	}
 	endpoint, _ := channel["endpoint"].(string)
+	if _, err := parseEndpoint(endpoint); err != nil {
+		return err
+	}
+	payload, _ := channel["payload"].(string)
+	if payload != "" {
+		if _, err := parsePayloadType(payload); err != nil {
+			return err
+		}
+	}
+	_, err := headerList(channel, payload != "")
+	return err
+}
+
+func parseEndpoint(endpoint string) (*url.URL, error) {
 	target, err := url.Parse(endpoint)
 	if err != nil || target.Hostname() == "" || target.Scheme != "http" && target.Scheme != "https" {
-		return nil, permanentError{errors.New("delivery: invalid HTTP endpoint")}
+		return nil, errors.New("delivery: invalid HTTP endpoint")
 	}
 	if port := target.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n < 1 || n > 65535 {
-			return nil, permanentError{errors.New("delivery: invalid endpoint port")}
+			return nil, errors.New("delivery: invalid endpoint port")
 		}
+	}
+	return target, nil
+}
+
+func parsePayloadType(payload string) (string, error) {
+	mediaType, _, err := mime.ParseMediaType(payload)
+	if err != nil {
+		return "", errors.New("delivery: invalid payload content type")
+	}
+	if mediaType != "application/fhir+json" && mediaType != "application/json" {
+		return "", fmt.Errorf("delivery: unsupported payload content type %q", mediaType)
+	}
+	return mediaType, nil
+}
+
+func (d *Deliverer) request(ctx context.Context, job *subscription.DeliveryJob, channel map[string]any) (*http.Request, error) {
+	endpoint, _ := channel["endpoint"].(string)
+	target, err := parseEndpoint(endpoint)
+	if err != nil {
+		return nil, permanentError{err}
 	}
 	payload, _ := channel["payload"].(string)
 	method := http.MethodPost
 	var body []byte
 	contentType := ""
 	if payload != "" {
-		mediaType, _, err := mime.ParseMediaType(payload)
+		mediaType, err := parsePayloadType(payload)
 		if err != nil {
-			return nil, permanentError{errors.New("delivery: invalid payload content type")}
-		}
-		if mediaType != "application/fhir+json" && mediaType != "application/json" {
-			return nil, permanentError{fmt.Errorf("delivery: unsupported payload content type %q", mediaType)}
+			return nil, permanentError{err}
 		}
 		if job.ResourceType == "" || job.ID == "" {
 			return nil, permanentError{errors.New("delivery: missing resource type or id for payload delivery")}

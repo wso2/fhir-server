@@ -1370,3 +1370,30 @@ func TestEndpointUserinfoBasicAuth(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateChannel(t *testing.T) {
+	channel := func(k string, v any) map[string]any {
+		c := map[string]any{"type": "rest-hook", "endpoint": "https://example.org/hook", "payload": "application/fhir+json"}
+		c[k] = v
+		return c
+	}
+	for name, tc := range map[string]struct {
+		channel map[string]any
+		ok      bool
+	}{
+		"json payload":     {channel("payload", "application/fhir+json; charset=utf-8"), true},
+		"no payload":       {channel("payload", ""), true},
+		"header":           {channel("header", []any{"Authorization: Bearer x"}), true},
+		"missing channel":  {nil, false},
+		"email":            {channel("type", "email"), false},
+		"no endpoint":      {channel("endpoint", ""), false},
+		"mailto endpoint":  {channel("endpoint", "mailto:a@example.org"), false},
+		"bad port":         {channel("endpoint", "https://example.org:0/hook"), false},
+		"xml payload":      {channel("payload", "application/fhir+xml"), false},
+		"forbidden header": {channel("header", []any{"Host: other"}), false},
+	} {
+		if err := ValidateChannel(tc.channel); (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok = %v", name, err, tc.ok)
+		}
+	}
+}

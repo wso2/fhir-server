@@ -148,7 +148,7 @@ func httpSearchMatchesResource(t *testing.T, router http.Handler, tenantID, crit
 func TestSubscriptionMatchEquivalence(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
 	reg := testutil.MustRegistry(t, pool)
-	s := store.New(pool, reg)
+	s := store.New(pool, reg, subscriptionsEnabled)
 	ext := index.New(reg)
 	router := handler.NewRouter(s, pool, reg, "http://example.org/fhir/r4", nil)
 
@@ -858,7 +858,7 @@ func TestSubscriptionFallbackTerminologyErrors(t *testing.T) {
 	}))
 	defer tx.Close()
 
-	s := store.New(pool, reg, store.WithTerminology(terminology.New(tx.URL)))
+	s := store.New(pool, reg, subscriptionsEnabled, store.WithTerminology(terminology.New(tx.URL)))
 	patID := mustCreate(t, ctx, s, "Patient", map[string]any{
 		"id":   "term-pat",
 		"meta": map[string]any{"tag": []any{map[string]any{"system": "urn:test", "code": "demo"}}},
@@ -887,7 +887,7 @@ func TestSubscriptionFallbackTerminologyErrors(t *testing.T) {
 	// Terminology outage (HTTP 503) on a fresh uncached client -> must return *store.TerminologyError.
 	txStatus.Store(http.StatusServiceUnavailable)
 	for name, subID := range map[string]string{"in": subIn, "below": subBelow} {
-		outageStore := store.New(pool, reg, store.WithTerminology(terminology.New(tx.URL)))
+		outageStore := store.New(pool, reg, subscriptionsEnabled, store.WithTerminology(terminology.New(tx.URL)))
 		_, fbErr := outageStore.NewSubscriptionFallback(ev).Check(ctx, []string{subID})
 		var termErr *store.TerminologyError
 		if !errors.As(fbErr, &termErr) {
@@ -896,7 +896,7 @@ func TestSubscriptionFallbackTerminologyErrors(t *testing.T) {
 	}
 
 	// Unconfigured terminology client (permanent error) -> skipped with nil error.
-	noTermStore := store.New(pool, reg)
+	noTermStore := store.New(pool, reg, subscriptionsEnabled)
 	gotNoTerm, err := noTermStore.NewSubscriptionFallback(ev).Check(ctx, []string{subIn, subBelow})
 	if err != nil || len(gotNoTerm) != 0 {
 		t.Fatalf("unconfigured terminology Check = %v, %v; want empty, nil", gotNoTerm, err)
@@ -936,7 +936,7 @@ func TestSubscriptionFallbackTenantIsolationRLS(t *testing.T) {
 	}
 
 	reg := testutil.MustRegistry(t, app)
-	s := store.New(app, reg)
+	s := store.New(app, reg, subscriptionsEnabled)
 	ext := index.New(reg)
 
 	for _, site := range []string{"north", "south"} {
@@ -1047,7 +1047,7 @@ func TestSubscriptionFallbackTenantIsolationRLS(t *testing.T) {
 func TestSubscriptionFallbackVersionAndLifecycle(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
 	reg := testutil.MustRegistry(t, pool)
-	s := store.New(pool, reg)
+	s := store.New(pool, reg, subscriptionsEnabled)
 	ext := index.New(reg)
 
 	ctxA := tenant.WithTenant(context.Background(), "tenant-a")
@@ -1151,7 +1151,7 @@ func TestSubscriptionWriteDuringTerminologyOutage(t *testing.T) {
 	}))
 	defer tx.Close()
 
-	s := store.New(pool, reg, store.WithTerminology(terminology.New(tx.URL)))
+	s := store.New(pool, reg, subscriptionsEnabled, store.WithTerminology(terminology.New(tx.URL)))
 	subIn := mustCreate(t, ctx, s, "Subscription", newSubscription("requested", "Patient?_tag:in=urn:demo-values"))
 	// Simulate an upgrade: the Subscription is stored but its tree row does not exist yet.
 	if _, err := pool.Exec(ctx, `DELETE FROM subscription_trees WHERE tenant_id = 'default' AND resource_type = 'Patient'`); err != nil {
@@ -1159,13 +1159,13 @@ func TestSubscriptionWriteDuringTerminologyOutage(t *testing.T) {
 	}
 
 	txStatus.Store(http.StatusServiceUnavailable)
-	outage := store.New(pool, reg, store.WithTerminology(terminology.New(tx.URL)))
+	outage := store.New(pool, reg, subscriptionsEnabled, store.WithTerminology(terminology.New(tx.URL)))
 
 	_, err := outage.Create(ctx, "Subscription", newSubscription("requested", "Patient?_tag:in=urn:other-values"))
-	var ce store.SubscriptionCriteriaError
+	var ce store.SubscriptionInvalidError
 	var te *store.TerminologyError
 	if errors.As(err, &ce) || !errors.As(err, &te) {
-		t.Fatalf("create during outage: err = %v, want a TerminologyError that is not a SubscriptionCriteriaError", err)
+		t.Fatalf("create during outage: err = %v, want a TerminologyError that is not a SubscriptionInvalidError", err)
 	}
 
 	subGender := mustCreate(t, ctx, outage, "Subscription", newSubscription("requested", "Patient?gender=male"))
