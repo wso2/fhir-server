@@ -17,8 +17,8 @@
 // Package worker runs the subscription pipeline in the server process: a
 // matching consumer evaluates write events against cached per-tenant trees and
 // publishes delivery jobs, and a delivery consumer rest-hooks the matched
-// subscriptions. workers.matching and workers.delivery cap the number of
-// concurrent handlers per pod; each broker partition stays sequential, so
+// subscriptions. workers.matching and workers.delivery only cap how many of the
+// pod's partitions are handled at once; each partition stays sequential, so
 // per-key ordering is preserved.
 package worker
 
@@ -75,7 +75,7 @@ type HealthStatus struct {
 	Listener ListenerHealth
 }
 
-// Runtime owns the running loops and the deliverer. Healthy reports whether
+// Runtime owns the running loops and the deliverer. Health reports whether
 // every loop is running and the cache listener is connected (or within its
 // disconnect grace period); Shutdown cancels and drains the loops before
 // closing the deliverer.
@@ -125,7 +125,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		MaxRetries:          cfg.Matching.MaxRetries,
 		Logger:              log,
 	})
-	deliverer, err := delivery.New(delivererOptions(cfg), newStoreLookup(opts.Store, log), opts.Client, log)
+	deliverer, err := delivery.New(delivererOptions(cfg), NewStoreLookup(opts.Store, log), opts.Client, log)
 	if err != nil {
 		return nil, fmt.Errorf("build subscription deliverer: %w", err)
 	}
@@ -184,17 +184,6 @@ func delivererOptions(cfg config.SubscriptionsConfig) delivery.Options {
 		AuditPath:            cfg.Audit.Path,
 		DeleteNotifications:  cfg.DeleteNotifications,
 	}
-}
-
-func consumeLoop(
-	ctx context.Context,
-	loops *loopGroup,
-	log *slog.Logger,
-	name string,
-	minBackoff, maxBackoff, healthyAfter time.Duration,
-	consume func(context.Context) error,
-) error {
-	return runConsumeLoop(ctx, loops, log, name, minBackoff, maxBackoff, healthyAfter, false, consume)
 }
 
 func runConsumeLoop(
@@ -310,12 +299,6 @@ func (r *Runtime) Health() HealthStatus {
 		},
 		Listener: listener,
 	}
-}
-
-// Healthy reports whether every loop is running and the cache listener has not
-// stayed disconnected past its grace period.
-func (r *Runtime) Healthy() bool {
-	return r.Health().Healthy
 }
 
 func (r *Runtime) closeDeliverer() error {

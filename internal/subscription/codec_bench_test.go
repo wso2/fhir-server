@@ -22,11 +22,11 @@ import (
 	"testing"
 )
 
-// Storage codec comparison. Run with:
+// Storage codec cost. Run with:
 //
 //	go test ./internal/subscription -run '^$' -bench Codec -benchmem
 //
-// stored-bytes is what the tree column would hold for that codec.
+// stored-bytes is what the tree column would hold.
 func benchTree(b *testing.B, n int) *Tree {
 	b.Helper()
 	reg := testRegistry()
@@ -61,7 +61,6 @@ func BenchmarkCodec(b *testing.B) {
 	for _, n := range []int{100, 1000, 10000} {
 		tr := benchTree(b, n)
 		pbBytes, _ := MarshalProto(tr)
-		jsonText, _ := MarshalJSONBase64(tr)
 
 		b.Run(fmt.Sprintf("proto/encode/n=%d", n), func(b *testing.B) {
 			b.ReportMetric(float64(len(pbBytes)), "stored-bytes")
@@ -74,21 +73,6 @@ func BenchmarkCodec(b *testing.B) {
 		b.Run(fmt.Sprintf("proto/decode/n=%d", n), func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				if _, err := UnmarshalProto("Observation", pbBytes); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-		b.Run(fmt.Sprintf("json-base64/encode/n=%d", n), func(b *testing.B) {
-			b.ReportMetric(float64(len(jsonText)), "stored-bytes")
-			for i := 0; i < b.N; i++ {
-				if _, err := MarshalJSONBase64(tr); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-		b.Run(fmt.Sprintf("json-base64/decode/n=%d", n), func(b *testing.B) {
-			for i := 0; i < b.N; i++ {
-				if _, err := UnmarshalJSONBase64("Observation", jsonText); err != nil {
 					b.Fatal(err)
 				}
 			}

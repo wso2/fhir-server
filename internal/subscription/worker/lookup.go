@@ -33,11 +33,7 @@ type StoreReader interface {
 
 // NewStoreLookup adapts a store read into delivery.SubscriptionLookup. A
 // missing, soft-deleted, or invalid-tenant Subscription is reported as not found.
-func NewStoreLookup(s StoreReader) delivery.SubscriptionLookup {
-	return newStoreLookup(s, nil)
-}
-
-func newStoreLookup(s StoreReader, log *slog.Logger) delivery.SubscriptionLookup {
+func NewStoreLookup(s StoreReader, log *slog.Logger) delivery.SubscriptionLookup {
 	return storeLookup{store: s, log: log}
 }
 

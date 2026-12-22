@@ -112,11 +112,6 @@ func (c *Cache) Get(ctx context.Context, tenantID, resourceType string) (*subscr
 	return e.tree, e.version, e.tree != nil, err
 }
 
-func (c *Cache) HasTree(ctx context.Context, tenantID, resourceType string) (bool, error) {
-	_, _, ok, err := c.Get(ctx, tenantID, resourceType)
-	return ok, err
-}
-
 func (c *Cache) get(ctx context.Context, k key) (entry, error) {
 	for ctx.Err() == nil {
 		e, state := c.snapshot(k)

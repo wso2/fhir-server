@@ -57,7 +57,7 @@ func TestStoreLookup(t *testing.T) {
 			gotRT = rt
 			gotID = id
 			return map[string]any{"resourceType": "Subscription", "id": id, "status": "active"}, nil
-		}})
+		}}, nil)
 		sub, found, err := lookup.Get(context.Background(), "acme", "sub-1")
 		if err != nil || !found || sub["id"] != "sub-1" {
 			t.Fatalf("got sub=%v found=%v err=%v", sub, found, err)
@@ -74,7 +74,7 @@ func TestStoreLookup(t *testing.T) {
 		} {
 			lookup := NewStoreLookup(fakeStoreReader{fn: func(context.Context, string, string) (map[string]any, error) {
 				return nil, storeErr
-			}})
+			}}, nil)
 			sub, found, err := lookup.Get(context.Background(), "acme", "sub-1")
 			if err != nil || found || sub != nil {
 				t.Fatalf("for %T: got sub=%v found=%v err=%v, want nil/false/nil", storeErr, sub, found, err)
@@ -86,7 +86,7 @@ func TestStoreLookup(t *testing.T) {
 		boom := errors.New("connection reset")
 		lookup := NewStoreLookup(fakeStoreReader{fn: func(context.Context, string, string) (map[string]any, error) {
 			return nil, boom
-		}})
+		}}, nil)
 		_, found, err := lookup.Get(context.Background(), "acme", "sub-1")
 		if !errors.Is(err, boom) || found {
 			t.Fatalf("got found=%v err=%v, want false/boom", found, err)
@@ -97,7 +97,7 @@ func TestStoreLookup(t *testing.T) {
 		for _, badTenant := range []string{"", "bad/tenant", "has space"} {
 			var logs bytes.Buffer
 			called := false
-			lookup := newStoreLookup(fakeStoreReader{fn: func(context.Context, string, string) (map[string]any, error) {
+			lookup := NewStoreLookup(fakeStoreReader{fn: func(context.Context, string, string) (map[string]any, error) {
 				called = true
 				return map[string]any{"resourceType": "Subscription", "status": "active"}, nil
 			}}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
@@ -124,7 +124,7 @@ func TestDeliveryWithStoreLookupRejectsMissingTenant(t *testing.T) {
 	defer srv.Close()
 
 	var readCalls atomic.Int32
-	lookup := newStoreLookup(fakeStoreReader{fn: func(ctx context.Context, _, id string) (map[string]any, error) {
+	lookup := NewStoreLookup(fakeStoreReader{fn: func(ctx context.Context, _, id string) (map[string]any, error) {
 		readCalls.Add(1)
 		if tenant.From(ctx) == tenant.Default {
 			return map[string]any{
@@ -180,7 +180,7 @@ func TestLoopGroupHealthAndWait(t *testing.T) {
 		return ctx.Err()
 	})
 	<-started
-	if !g.healthy() {
+	if !allHealthy(g) {
 		t.Fatal("expected healthy while loop is running")
 	}
 
@@ -190,7 +190,7 @@ func TestLoopGroupHealthAndWait(t *testing.T) {
 	if err := g.wait(waitCtx); err != nil {
 		t.Fatalf("wait: %v", err)
 	}
-	if !g.healthy() {
+	if !allHealthy(g) {
 		t.Fatal("context.Canceled must not mark loopGroup unhealthy")
 	}
 
@@ -201,7 +201,7 @@ func TestLoopGroupHealthAndWait(t *testing.T) {
 	if err := g2.wait(waitCtx); err != nil {
 		t.Fatalf("wait failed loop: %v", err)
 	}
-	if g2.healthy() {
+	if allHealthy(g2) {
 		t.Fatal("non-canceled loop error must mark loopGroup unhealthy")
 	}
 }
@@ -355,7 +355,7 @@ func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
 	enterCall3 := make(chan struct{})
 
 	loops.start(ctx, "delivery", func(ctx context.Context) error {
-		return consumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 20*time.Millisecond, 10*time.Millisecond, func(ctx context.Context) error {
+		return runConsumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 20*time.Millisecond, 10*time.Millisecond, false, func(ctx context.Context) error {
 			switch attempts.Add(1) {
 			case 1:
 				return errors.New("plugin unavailable")
@@ -373,10 +373,10 @@ func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
 
 	<-enterCall2
 	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && !loops.healthy() {
+	for time.Now().Before(deadline) && !allHealthy(loops) {
 		time.Sleep(time.Millisecond)
 	}
-	if !loops.healthy() {
+	if !allHealthy(loops) {
 		t.Fatal("expected healthy after attempt 2 stays connected past healthyAfter")
 	}
 
@@ -384,7 +384,7 @@ func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
 	deadline = time.Now().Add(time.Second)
 	sawUnhealthy := false
 	for time.Now().Before(deadline) {
-		if !loops.healthy() {
+		if !allHealthy(loops) {
 			sawUnhealthy = true
 			break
 		}
@@ -396,10 +396,10 @@ func TestConsumeLoopRetriesAndTracksHealth(t *testing.T) {
 
 	<-enterCall3
 	deadline = time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && !loops.healthy() {
+	for time.Now().Before(deadline) && !allHealthy(loops) {
 		time.Sleep(time.Millisecond)
 	}
-	if !loops.healthy() {
+	if !allHealthy(loops) {
 		t.Fatal("expected healthy again once attempt 3 stays connected past healthyAfter")
 	}
 
@@ -423,20 +423,20 @@ func TestRuntimeHealthyListenerGrace(t *testing.T) {
 		listenerGrace: 30 * time.Second,
 	}
 
-	if !rt.Healthy() {
+	if !rt.Health().Healthy {
 		t.Fatal("expected healthy before listener grace elapses")
 	}
 	disconnectedNanos.Store(int64(29 * time.Second))
-	if !rt.Healthy() {
+	if !rt.Health().Healthy {
 		t.Fatal("expected healthy at 29s disconnect (within 30s grace)")
 	}
 	disconnectedNanos.Store(int64(31 * time.Second))
-	if rt.Healthy() {
+	if rt.Health().Healthy {
 		t.Fatal("expected unhealthy after 31s disconnect (> 30s grace)")
 	}
 	listening.Store(true)
 	disconnectedNanos.Store(0)
-	if !rt.Healthy() {
+	if !rt.Health().Healthy {
 		t.Fatal("expected healthy again after listener reconnects")
 	}
 }
@@ -478,7 +478,7 @@ func TestRuntimeShutdownSeparatesAdmissionAndHardCancel(t *testing.T) {
 		var hardErrDuringDrain atomic.Value
 
 		rt.loops.start(runCtx, "delivery", func(ctx context.Context) error {
-			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, time.Millisecond, func(ctx context.Context) error {
+			return runConsumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, time.Millisecond, false, func(ctx context.Context) error {
 				close(entered)
 				drainCtx := broker.WithDrainContext(ctx, hardCtx)
 				<-drainCtx.Done()
@@ -515,7 +515,7 @@ func TestRuntimeShutdownSeparatesAdmissionAndHardCancel(t *testing.T) {
 		defer close(unblock)
 
 		rt.loops.start(runCtx, "delivery", func(ctx context.Context) error {
-			return consumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, time.Millisecond, func(ctx context.Context) error {
+			return runConsumeLoop(ctx, rt.loops, log, "delivery", time.Millisecond, 5*time.Millisecond, time.Millisecond, false, func(ctx context.Context) error {
 				close(entered)
 				drainCtx := broker.WithDrainContext(ctx, hardCtx)
 				<-drainCtx.Done()
@@ -552,8 +552,8 @@ func TestConsumeLoopDoesNotFlickerHealthyWhileFailing(t *testing.T) {
 
 	loops.setHealthy("delivery", false)
 	loops.start(ctx, "delivery", func(ctx context.Context) error {
-		return consumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 10*time.Millisecond, 40*time.Millisecond, func(context.Context) error {
-			if loops.healthy() {
+		return runConsumeLoop(ctx, loops, log, "delivery", 5*time.Millisecond, 10*time.Millisecond, 40*time.Millisecond, false, func(context.Context) error {
+			if allHealthy(loops) {
 				sawHealthy.Store(true)
 			}
 			if attempts.Add(1) >= 6 {
@@ -571,7 +571,7 @@ func TestConsumeLoopDoesNotFlickerHealthyWhileFailing(t *testing.T) {
 			case <-stopPoll:
 				return
 			default:
-				if loops.healthy() {
+				if allHealthy(loops) {
 					sawHealthy.Store(true)
 				}
 				time.Sleep(time.Millisecond)
@@ -748,7 +748,7 @@ func TestConsumeLoopHealthyTimerDoesNotFireAfterCancel(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	loops.start(ctx, "delivery", func(ctx context.Context) error {
-		return consumeLoop(ctx, loops, log, "delivery", time.Millisecond, 5*time.Millisecond, 25*time.Millisecond, func(context.Context) error {
+		return runConsumeLoop(ctx, loops, log, "delivery", time.Millisecond, 5*time.Millisecond, 25*time.Millisecond, false, func(context.Context) error {
 			close(entered)
 			<-release
 			return nil
@@ -795,13 +795,13 @@ func TestRunConsumeLoopUsesHealthReporterInsteadOfUptime(t *testing.T) {
 	})
 	<-entered
 	time.Sleep(30 * time.Millisecond)
-	if rt.Healthy() {
+	if rt.Health().Healthy {
 		t.Fatal("expected unhealthy past healthyAfter while HealthReporter reports false")
 	}
 
 	fb.matchingHealthy.Store(true)
 	fb.deliveryHealthy.Store(true)
-	if !rt.Healthy() {
+	if !rt.Health().Healthy {
 		t.Fatal("expected healthy once HealthReporter reports true")
 	}
 
@@ -851,4 +851,10 @@ func TestRuntimeWaitClosedBounded(t *testing.T) {
 	if err := rt.WaitClosed(wait2); err != nil {
 		t.Fatalf("WaitClosed after release = %v, want nil", err)
 	}
+}
+
+func allHealthy(g *loopGroup) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.degraded) == 0
 }

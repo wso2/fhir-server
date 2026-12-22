@@ -17,24 +17,16 @@
 package subscription
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/wso2/fhir-server/internal/subscription/subscriptionpb"
 )
 
-const (
-	minFormatVersion = 1
-	// formatVersion 2 stores trimmed, comma-split, normalized-reference
-	// predicates keyed by Predicate.EqKey; version 1 blobs are upgraded in
-	// memory by normalizing Subs and rebuilding on load.
-	formatVersion = 2
-)
+// formatVersion changes whenever stored trees stop being readable as they are.
+const formatVersion = 2
 
 // MarshalProto encodes t in the protobuf wire format.
 func MarshalProto(t *Tree) ([]byte, error) {
@@ -49,32 +41,6 @@ func UnmarshalProto(resourceType string, b []byte) (*Tree, error) {
 	}
 	var m pb.SubscriptionTree
 	if err := proto.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("decode subscription tree: %w", err)
-	}
-	return fromPB(&m)
-}
-
-// MarshalJSONBase64 encodes t as JSON and then base64, the text alternative
-// to MarshalProto. It is kept for the storage benchmark.
-func MarshalJSONBase64(t *Tree) (string, error) {
-	b, err := json.Marshal(toPB(t))
-	if err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(b), nil
-}
-
-// UnmarshalJSONBase64 decodes a tree written by MarshalJSONBase64.
-func UnmarshalJSONBase64(resourceType, s string) (*Tree, error) {
-	if s == "" {
-		return New(resourceType), nil
-	}
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		return nil, fmt.Errorf("decode subscription tree: %w", err)
-	}
-	var m pb.SubscriptionTree
-	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("decode subscription tree: %w", err)
 	}
 	return fromPB(&m)
@@ -147,29 +113,17 @@ func predToPB(p Predicate) *pb.Predicate {
 }
 
 func fromPB(m *pb.SubscriptionTree) (*Tree, error) {
-	if m.FormatVersion < minFormatVersion || m.FormatVersion > formatVersion {
+	if m.FormatVersion != formatVersion {
 		return nil, fmt.Errorf("subscription tree format version %d is not supported", m.FormatVersion)
 	}
 	t := New(m.ResourceType)
 	for _, ps := range m.Subscriptions {
 		s := &Sub{ID: ps.Id, Preds: map[string]Predicate{}, Types: map[string]string{}}
 		for _, lp := range ps.Predicates {
-			p := predFromPB(lp.Predicate)
-			if m.FormatVersion == 1 {
-				p = normalizeLegacyPredicate(lp.LevelKey, lp.LevelType, p)
-			}
-			s.Preds[lp.LevelKey] = p
+			s.Preds[lp.LevelKey] = predFromPB(lp.Predicate)
 			s.Types[lp.LevelKey] = lp.LevelType
 		}
 		t.Subs[s.ID] = s
-	}
-	if m.FormatVersion == 1 {
-		// Legacy v1 trees may hold untrimmed values, escaped-comma clauses, or
-		// unnormalized reference URLs; rebuild from the normalized subscriptions
-		// so Eq keys and level ordering match v2.
-		t.Levels = t.Order()
-		t.rebuild()
-		return t, nil
 	}
 	for _, l := range m.Levels {
 		t.Levels = append(t.Levels, Level{Key: l.Key, Type: l.Type})
@@ -180,42 +134,6 @@ func fromPB(m *pb.SubscriptionTree) (*Tree, error) {
 	}
 	t.Root = root
 	return t, nil
-}
-
-func normalizeLegacyPredicate(levelKey, ptype string, p Predicate) Predicate {
-	terms := make([]Term, 0, len(p.Terms))
-	for _, tm := range p.Terms {
-		normRef := ptype == "reference" && !isChainOrHas(levelKey) &&
-			tm.Modifier != "identifier" && tm.Modifier != "missing" && tm.Modifier != "above" && tm.Modifier != "below"
-		cl := make([][]string, 0, len(tm.Clauses))
-		for _, rawClause := range tm.Clauses {
-			var ors []string
-			if ptype == "special" || levelKey == "_lastUpdated" {
-				ors = append(ors, rawClause...)
-			} else {
-				for _, raw := range rawClause {
-					for _, part := range strings.Split(raw, ",") {
-						part = strings.TrimSpace(part)
-						if part == "" {
-							continue
-						}
-						if normRef {
-							part = normalizeReferenceValue(part)
-						}
-						ors = append(ors, part)
-					}
-				}
-			}
-			sort.Strings(ors)
-			cl = append(cl, ors)
-		}
-		sort.Slice(cl, func(i, j int) bool { return strings.Join(cl[i], ",") < strings.Join(cl[j], ",") })
-		terms = append(terms, Term{Modifier: tm.Modifier, Clauses: cl})
-	}
-	sort.Slice(terms, func(i, j int) bool { return terms[i].Modifier < terms[j].Modifier })
-	hashable := len(terms) == 1 && terms[0].Modifier == "" &&
-		len(terms[0].Clauses) == 1 && len(terms[0].Clauses[0]) == 1 && hashableType(ptype)
-	return Predicate{Terms: terms, Hashable: hashable}
 }
 
 func nodeFromPB(m *pb.Node, levels []Level) (*Node, error) {

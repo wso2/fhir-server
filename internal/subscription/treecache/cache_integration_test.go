@@ -137,7 +137,7 @@ func TestRuntimeRoleLifecycleAndReconnect(t *testing.T) {
 	admin := testutil.MustSeededDB(t)
 	var pauseListener atomic.Bool
 	pool := runtimePool(t, admin, &pauseListener)
-	s := store.New(pool, testutil.MustRegistry(t, pool))
+	s := store.New(pool, testutil.MustRegistry(t, pool), store.WithSubscriptionPublisher(discardPublisher{}, "matching", false))
 	ctx := tenant.WithTenant(t.Context(), treeTenant)
 
 	created, err := s.Create(ctx, "Subscription", observationSubscription("final"))
@@ -167,7 +167,7 @@ func TestRuntimeRoleLifecycleAndReconnect(t *testing.T) {
 	if !hasObservation(ctx, c, id, "final", 0) {
 		t.Fatal("migrated tree did not have version 0 and final status")
 	}
-	if ok, err := c.HasTree(ctx, "tenant-b", "Observation"); err != nil || ok {
+	if ok, err := hasTree(ctx, c, "tenant-b"); err != nil || ok {
 		t.Fatalf("other tenant tree: exists=%v, err=%v", ok, err)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
@@ -244,7 +244,7 @@ func TestRuntimeRoleLifecycleAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, func() bool {
-		ok, err := c.HasTree(ctx, treeTenant, "Observation")
+		ok, err := hasTree(ctx, c, treeTenant)
 		return err == nil && !ok
 	})
 }
@@ -252,7 +252,7 @@ func TestRuntimeRoleLifecycleAndReconnect(t *testing.T) {
 func TestRolledBackSubscriptionDoesNotNotify(t *testing.T) {
 	admin := testutil.MustSeededDB(t)
 	ctx := tenant.WithTenant(t.Context(), treeTenant)
-	s := store.New(admin, testutil.MustRegistry(t, admin))
+	s := store.New(admin, testutil.MustRegistry(t, admin), store.WithSubscriptionPublisher(discardPublisher{}, "matching", false))
 	created, err := s.Create(ctx, "Subscription", observationSubscription("final"))
 	if err != nil {
 		t.Fatal(err)
@@ -332,4 +332,15 @@ func TestListenerPingsDuringIdle(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.state.generation == 1
 	})
+}
+
+type discardPublisher struct{}
+
+func (discardPublisher) Publish(context.Context, string, string, []byte, map[string]string) error {
+	return nil
+}
+
+func hasTree(ctx context.Context, c *Cache, tenantID string) (bool, error) {
+	_, _, ok, err := c.Get(ctx, tenantID, "Observation")
+	return ok, err
 }

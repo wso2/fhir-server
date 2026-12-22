@@ -76,12 +76,6 @@ func (g *loopGroup) setHealthy(name string, ok bool) {
 	}
 }
 
-func (g *loopGroup) healthy() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return len(g.degraded) == 0
-}
-
 func (g *loopGroup) isHealthy(name string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()

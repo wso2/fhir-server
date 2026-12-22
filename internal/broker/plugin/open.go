@@ -42,12 +42,9 @@ import (
 
 const configureTimeout = 30 * time.Second
 
-// Open starts the broker plugin binary at path, passes cfg to its Configure
-// RPC as JSON, and returns a Broker backed by the plugin subprocess.
-func Open(path string, cfg map[string]any) (broker.Broker, error) {
-	return OpenWithChecksum(path, cfg, "")
-}
-
+// OpenWithChecksum starts the broker plugin binary at path, passes cfg to its
+// Configure RPC as JSON, and returns a Broker backed by the plugin subprocess.
+// A non-empty checksum pins the binary's SHA-256.
 func OpenWithChecksum(path string, cfg map[string]any, checksum string) (broker.Broker, error) {
 	return openPlugin(path, cfg, checksum, slog.Default())
 }

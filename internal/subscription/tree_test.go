@@ -300,21 +300,10 @@ func TestCodecRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := MarshalJSONBase64(tr)
-	if err != nil {
-		t.Fatal(err)
+	if b, _ := MarshalProto(p); !bytes.Equal(b, want) {
+		t.Error("round trip changed the tree")
 	}
-	j, err := UnmarshalJSONBase64("Observation", s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, got := range map[string]*Tree{"proto": p, "json": j} {
-		b, _ := MarshalProto(got)
-		if !bytes.Equal(b, want) {
-			t.Errorf("%s round trip changed the tree", name)
-		}
-		checkInvariants(t, got)
-	}
+	checkInvariants(t, p)
 	// A decoded tree must accept further incremental writes.
 	p.Put("new", mustParse(t, reg, "Observation?code=zz"))
 	p.Remove("0")

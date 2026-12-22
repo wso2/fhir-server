@@ -198,7 +198,7 @@ func TestMissingTreeIsNotCached(t *testing.T) {
 	c := New(nil)
 	c.reset(true)
 	c.load = func(context.Context, key) (entry, error) { return entry{}, nil }
-	if ok, err := c.HasTree(t.Context(), "tenant", "Observation"); ok || err != nil {
+	if _, _, ok, err := c.Get(t.Context(), "tenant", "Observation"); ok || err != nil {
 		t.Fatalf("missing tree: exists=%v, err=%v", ok, err)
 	}
 	c.load = func(context.Context, key) (entry, error) {

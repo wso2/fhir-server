@@ -94,15 +94,15 @@ func (h *captureHandler) contains(substr string) bool {
 }
 
 func TestOpenValidationAndConfigureError(t *testing.T) {
-	if _, err := Open("", nil); err == nil {
+	if _, err := OpenWithChecksum("", nil, ""); err == nil {
 		t.Fatal("expected error for empty plugin path")
 	}
-	if _, err := Open(filepath.Join(t.TempDir(), "missing-plugin"), nil); err == nil {
+	if _, err := OpenWithChecksum(filepath.Join(t.TempDir(), "missing-plugin"), nil, ""); err == nil {
 		t.Fatal("expected error for missing plugin binary")
 	}
 
 	bin := buildMemoryPlugin(t)
-	if _, err := Open(bin, map[string]any{"partitions": "invalid"}); err == nil {
+	if _, err := OpenWithChecksum(bin, map[string]any{"partitions": "invalid"}, ""); err == nil {
 		t.Fatal("expected Configure error for invalid partitions config")
 	}
 }
@@ -183,7 +183,7 @@ func TestPluginBrokerLifecycleAndSemantics(t *testing.T) {
 	})
 
 	t.Run("RetriesInPlaceUntilSuccess", func(t *testing.T) {
-		b, err := Open(bin, nil)
+		b, err := OpenWithChecksum(bin, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +213,7 @@ func TestPluginBrokerLifecycleAndSemantics(t *testing.T) {
 	})
 
 	t.Run("CloseCancelsHandlerAndRejectsSecondConsumer", func(t *testing.T) {
-		b, err := Open(bin, nil)
+		b, err := OpenWithChecksum(bin, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -257,7 +257,7 @@ func TestPluginBrokerLifecycleAndSemantics(t *testing.T) {
 	})
 
 	t.Run("OrderingByKey", func(t *testing.T) {
-		b, err := Open(bin, map[string]any{"partitions": 4})
+		b, err := OpenWithChecksum(bin, map[string]any{"partitions": 4}, "")
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -326,7 +326,7 @@ func TestPluginBrokerLifecycleAndSemantics(t *testing.T) {
 	})
 
 	t.Run("CloseShutsDownProcess", func(t *testing.T) {
-		b, err := Open(bin, nil)
+		b, err := OpenWithChecksum(bin, nil, "")
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -355,7 +355,7 @@ func TestPluginBrokerLifecycleAndSemantics(t *testing.T) {
 	})
 
 	t.Run("CrashedPluginSurfacesError", func(t *testing.T) {
-		b, err := Open(bin, nil)
+		b, err := OpenWithChecksum(bin, nil, "")
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -400,7 +400,7 @@ func TestPluginBrokerLifecycleAndSemantics(t *testing.T) {
 	})
 
 	t.Run("MessageSizeLimit", func(t *testing.T) {
-		b, err := Open(bin, map[string]any{"partitions": 1})
+		b, err := OpenWithChecksum(bin, map[string]any{"partitions": 1}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -541,7 +541,7 @@ func TestPluginProcessDeadline(t *testing.T) {
 	t.Run("Close", func(t *testing.T) {
 		socketTmp := t.TempDir()
 		t.Setenv("TMPDIR", socketTmp)
-		b, err := Open(bin, map[string]any{"stall": true})
+		b, err := OpenWithChecksum(bin, map[string]any{"stall": true}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -573,7 +573,7 @@ func TestPluginProcessDeadline(t *testing.T) {
 		t.Setenv("TMPDIR", socketTmp)
 		done := make(chan error, 1)
 		go func() {
-			_, err := Open(bin, map[string]any{"stall": true, "pidFile": pidPath})
+			_, err := OpenWithChecksum(bin, map[string]any{"stall": true, "pidFile": pidPath}, "")
 			done <- err
 		}()
 		if err := await(t, done); status.Code(err) != codes.InvalidArgument {
