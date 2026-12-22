@@ -67,7 +67,8 @@ concurrently.
    partition and at most 32 outstanding deliveries per stream. The host closes
    the stream on a protocol violation.
 2. The host retries handler errors on the same delivery with exponential backoff
-   from 250 ms to 5 s. Other partitions can continue. On success the host sends
+   from 250 ms to 5 s. Other partitions can continue. A matching event that uses up
+   `subscriptions.matching.maxRetries` is skipped and acknowledged like a success. On success the host sends
    `ConsumeAck{delivery_id, ack: true}`, and the plugin can commit the offset.
 3. On cancellation the host stops dispatching deliveries and drains successful
    ACKs before half-closing. The plugin must apply those ACKs before returning
@@ -84,9 +85,10 @@ host received the response. Retrying can duplicate the record.
 ## 4. Logging
 
 Write one JSON object per line to stderr with `hashicorp/go-hclog` and
-`LoggerOptions{JSONFormat: true}`. The host maps structured levels and fields to
-its `slog` logger. Plain and malformed lines appear at Debug. Reserve stdout
-for the go-plugin handshake.
+`LoggerOptions{JSONFormat: true}`. The host writes each line as one `slog` Info
+message whose text holds the plugin's level tag and fields. Debug lines, and plain
+or malformed ones, appear only when the server logs at Debug. Reserve stdout for
+the go-plugin handshake.
 
 ## 5. Server configuration
 

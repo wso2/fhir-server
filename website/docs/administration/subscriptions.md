@@ -59,9 +59,12 @@ Matching limits:
   subscription that just started matching.
 - Opt-in delete notifications are not produced when the criteria need the database fallback. The
   deleted version can no longer be searched. In-memory criteria match deletes normally.
-- If the terminology server permanently rejects a ValueSet or code system a fallback criterion uses,
-  matching that event fails and is retried until the lookup works again. No subscription matches
-  that event in the meantime, including ones decided in memory.
+- An event that fails to match, for example during a database or terminology outage, is retried with
+  a backoff of 250 ms to 5 s, `matching.maxRetries` times (default 20, about 80 seconds). The event
+  is then skipped, logged and counted under
+  `fhir_subscription_matching_skipped_total{reason="retries-exhausted"}`, and no further
+  subscriptions are notified of it. While it is retried, later events on the same partition wait,
+  including those of other tenants on that partition. Raise the setting to ride out longer outages.
 
 ## Delivery guarantee
 
@@ -71,7 +74,12 @@ idempotent: use the resource id with `versionId` or `meta.lastUpdated`.
 
 The guarantee starts at the broker. If a write commits but its matching event cannot be published,
 the failure is logged and counted and the event is not retried, so that write produces no
-notification. This window is the cost of not writing an outbox in the resource transaction.
+notification. This window is the cost of not writing an outbox in the resource transaction. The write
+waits up to 2 seconds for each acknowledgement and stops at the first failure, so an outage delays a
+request, including a whole Bundle, by about 2 seconds.
+
+Delivery jobs for one tenant and resource type are sent one at a time to keep their order, so an
+endpoint that times out holds up the other subscriptions for that type while its retries run.
 
 ## Enable
 
@@ -88,23 +96,37 @@ subscriptions:
 environment. The Helm chart sets `SUBSCRIPTIONS_ENABLED` and `SUBSCRIPTIONS_AUDIT_PATH` under
 `config.env`.
 
-Both broker topics must exist, or the broker must auto-create them. Matching and delivery use
+Both broker topics must exist. The Kafka client does not ask the broker to create them. Matching and delivery use
 separate consumer groups, so each stage scales independently. Run more than one replica to spread
 consumer partitions; delivery order per partition is still one at a time.
+
+`workers.matching` and `workers.delivery` cap how many of its partitions one pod handles at the same
+time. They never add parallelism: a pod runs the smaller of the cap and the partitions it owns, so
+add partitions and replicas for throughput. Lower the caps to limit load per pod. A delivery keeps
+its slot while it waits to retry.
 
 Subscription settings are validated at startup even when `enabled` is false. A malformed retry value
 or allowlist fails startup; disabling subscriptions does not bypass validation.
 
-Existing deployments may already hold `Subscription` resources from before this feature. A resource
-type's tree is built from every stored Subscription for it the first time any Subscription for that
-type is written. Until then, writes to that type publish nothing. Re-save one active Subscription
-per resource type after upgrading. The runtime role also needs access to `subscription_trees`; see
-[Deployment](./deployment.md).
+While subscriptions are disabled, `Subscription` resources are stored exactly as sent. They are not
+validated or activated, and no matching tree is written. After enabling:
+
+- Re-save one `active` Subscription per resource type. The first Subscription write for a type builds
+  its tree from every stored `active` one. Until then, writes to that type publish nothing.
+- Re-save each `requested` Subscription so it is validated and activated.
+- If subscriptions were enabled before, stop the servers and run `TRUNCATE subscription_trees` as the
+  schema owner first. Trees are not updated while the feature is off, so the old ones are out of date.
+
+The runtime role also needs access to `subscription_trees`; see [Deployment](./deployment.md).
 
 Locally, `SUBSCRIPTIONS_ENABLED=true docker compose --profile subscriptions up` starts Kafka and
 creates both topics.
 
 ## Notification request
+
+Saving a `requested` or `active` Subscription fails with `400` when its channel can never be delivered
+to: a type other than `rest-hook`, an endpoint that is not an `http` or `https` URL, a payload type
+other than the two below, or a header that is malformed or not allowed.
 
 | `channel.payload` | Create or update | Delete |
 | --- | --- | --- |
@@ -142,6 +164,9 @@ Delivery is guarded against server-side request forgery:
 
 Known limits:
 
+- Matching events and delivery jobs carry the full resource, so both broker topics and the audit file
+  contain patient data. Protect them like the database: enable Kafka TLS and authentication, restrict
+  topic access, and set topic retention to match your policy.
 - The allowlist matches hosts, not ports. Allowing a host allows every port on it.
 - URL userinfo, the query string and the fragment are removed from the endpoint before it is logged
   or audited, but tokens in the path stay visible. Prefer Basic auth or a header.
@@ -219,6 +244,7 @@ Every setting has a YAML key under `subscriptions:` and an environment variable.
 | `consumerGroups.delivery` | `SUBSCRIPTIONS_CONSUMER_GROUPS_DELIVERY` | `fhir-subscriptions-delivery` |
 | `workers.matching` | `SUBSCRIPTIONS_WORKERS_MATCHING` | `4` |
 | `workers.delivery` | `SUBSCRIPTIONS_WORKERS_DELIVERY` | `8` |
+| `matching.maxRetries` | `SUBSCRIPTIONS_MATCHING_MAX_RETRIES` | `20` |
 | `delivery.timeout` | `SUBSCRIPTIONS_DELIVERY_TIMEOUT` | `10s` |
 | `delivery.allowedEndpoints` | `SUBSCRIPTIONS_DELIVERY_ALLOWED_ENDPOINTS` | empty (no allowlist) |
 | `delivery.allowPrivateNetworks` | `SUBSCRIPTIONS_DELIVERY_ALLOW_PRIVATE_NETWORKS` | `false` |
