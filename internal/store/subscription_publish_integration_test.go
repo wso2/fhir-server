@@ -244,22 +244,20 @@ func TestSubscriptionPublishFailureAfterCommit(t *testing.T) {
 	pool := testutil.MustSeededDB(t)
 	ctx := tenant.WithTenant(t.Context(), "tenant-a")
 	registry := testutil.MustRegistry(t, pool)
-	readStore := store.New(pool, registry)
+	readStore := store.New(pool, registry, subscriptionsEnabled)
 	if _, err := readStore.Create(ctx, "Subscription", newSubscription("active", "Patient?active=true")); err != nil {
 		t.Fatal(err)
 	}
 	published := 0
 	request, disconnect := context.WithCancel(ctx)
 	defer disconnect()
-	var deadline time.Time
 	publisher := subscriptionPublishFunc(func(ctx context.Context, _, _ string, _ []byte, _ map[string]string) error {
 		disconnect()
 		published++
 		d, ok := ctx.Deadline()
-		if !ok || time.Until(d) > 10*time.Second || ctx.Err() != nil || (published > 1 && deadline != d) {
+		if !ok || time.Until(d) > 2*time.Second || ctx.Err() != nil {
 			t.Errorf("publish %d has deadline %v after disconnect: %v", published, d, ctx.Err())
 		}
-		deadline = d
 		if _, err := readStore.Read(ctx, "Patient", "p3"); err != nil {
 			t.Errorf("publish ran before committed resource was visible: %v", err)
 		}
@@ -282,6 +280,43 @@ func TestSubscriptionPublishFailureAfterCommit(t *testing.T) {
 	}
 	if published != 2 || subscriptionPublishFailures(t) != before+2 {
 		t.Fatalf("publish calls = %d, failure delta = %v", published, subscriptionPublishFailures(t)-before)
+	}
+}
+
+// subscriptionsEnabled turns subscriptions on for stores whose events the test does not read.
+var subscriptionsEnabled = store.WithSubscriptionPublisher(subscriptionPublishFunc(
+	func(context.Context, string, string, []byte, map[string]string) error { return nil }), "matching", false)
+
+// An outage must cost a batch one acknowledgement timeout, not one per entry.
+func TestSubscriptionPublishBatchOutageWaitsOnce(t *testing.T) {
+	pool := testutil.MustSeededDB(t)
+	ctx := tenant.WithTenant(t.Context(), "tenant-a")
+	calls := 0
+	s := store.New(pool, testutil.MustRegistry(t, pool), store.WithSubscriptionPublisher(subscriptionPublishFunc(
+		func(ctx context.Context, _, _ string, _ []byte, _ map[string]string) error {
+			calls++
+			<-ctx.Done()
+			return ctx.Err()
+		}), "matching", false))
+	if _, err := s.Create(ctx, "Subscription", newSubscription("active", "Patient?active=true")); err != nil {
+		t.Fatal(err)
+	}
+	var entries []store.BundleEntryRequest
+	for range 5 {
+		entries = append(entries, store.BundleEntryRequest{Method: "POST", URL: "Patient", Resource: map[string]any{"active": true}})
+	}
+	before, start := subscriptionPublishFailures(t), time.Now()
+	results, err := s.ExecuteBundle(ctx, "batch", "", entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range results {
+		if !strings.HasPrefix(r.Status, "201") {
+			t.Errorf("entry %d status = %s, want 201", i, r.Status)
+		}
+	}
+	if took := time.Since(start); took > 4*time.Second || calls != 1 || subscriptionPublishFailures(t) != before+5 {
+		t.Errorf("batch took %v with %d publish calls and %v counted failures, want about 2s, 1 and 5", took, calls, subscriptionPublishFailures(t)-before)
 	}
 }
 

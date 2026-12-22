@@ -29,6 +29,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/wso2/fhir-server/internal/tenant"
 )
 
 // ─── Bundle request / response types ──────────────────────────────────────────
@@ -385,6 +387,7 @@ func (s *Store) execGetInTx(ctx context.Context, tx pgx.Tx, op bundleOp) (Bundle
 
 func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []BundleEntryRequest) []BundleEntryResult {
 	results := make([]BundleEntryResult, len(entries))
+	var matches []matchWrite
 	for i, e := range entries {
 		ops, _, err := s.planOps(ctx, baseURL, []BundleEntryRequest{e})
 		if err != nil {
@@ -418,12 +421,16 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 			results[i] = batchFailure(i, storeErrToBundleErr(ferr))
 			continue
 		}
-		if cerr := s.commitAndPublishMatches(ctx, tx, w); cerr != nil {
+		writes, cerr := s.commitMatches(ctx, tx, w)
+		if cerr != nil {
 			results[i] = batchFailure(i, internalBundleError(i, cerr))
 			continue
 		}
+		matches = append(matches, writes...)
 		results[i] = res
 	}
+	// Published together so a broker outage delays the batch once, not once per entry.
+	s.publishMatches(ctx, tenant.From(ctx), matches)
 	slog.Debug("processed batch bundle", "entries", len(entries))
 	return results
 }

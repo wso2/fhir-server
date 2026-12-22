@@ -31,8 +31,12 @@ import (
 	"github.com/wso2/fhir-server/internal/subscription"
 )
 
-// A committed transaction has one budget for all of its broker acknowledgements.
-const matchPublishTimeout = 10 * time.Second
+const (
+	// matchPublishTimeout is one request's budget for all of its broker acknowledgements.
+	matchPublishTimeout = 10 * time.Second
+	// matchAckTimeout bounds one acknowledgement; the first failure ends the request's publishing, so an outage costs a write about 2s.
+	matchAckTimeout = 2 * time.Second
+)
 
 type SubscriptionPublisher interface {
 	Publish(ctx context.Context, topic, key string, value []byte, headers map[string]string) error
@@ -70,8 +74,18 @@ func (s *Store) recordMatchWrite(w *bundleWriter, write matchWrite) {
 }
 
 func (s *Store) commitAndPublishMatches(ctx context.Context, tx pgx.Tx, w *bundleWriter) error {
+	writes, err := s.commitMatches(ctx, tx, w)
+	if err != nil {
+		return err
+	}
+	s.publishMatches(ctx, w.tenant, writes)
+	return nil
+}
+
+// commitMatches commits tx and returns the writes to publish: those whose resource type has a tree.
+func (s *Store) commitMatches(ctx context.Context, tx pgx.Tx, w *bundleWriter) ([]matchWrite, error) {
 	if len(w.matchWrites) == 0 {
-		return tx.Commit(ctx)
+		return nil, tx.Commit(ctx)
 	}
 	types := make(map[string]bool)
 	for _, write := range w.matchWrites {
@@ -88,16 +102,18 @@ func (s *Store) commitAndPublishMatches(ctx context.Context, tx pgx.Tx, w *bundl
 	}
 	if err != nil {
 		_ = tx.Rollback(ctx)
-		return fmt.Errorf("check subscription trees before commit: %w", err)
+		return nil, fmt.Errorf("check subscription trees before commit: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	writes := slices.DeleteFunc(w.matchWrites, func(w matchWrite) bool { return !types[w.resourceType] })
+	return slices.DeleteFunc(w.matchWrites, func(w matchWrite) bool { return !types[w.resourceType] }), nil
+}
+
+func (s *Store) publishMatches(ctx context.Context, tenantID string, writes []matchWrite) {
 	if len(writes) > 0 {
-		s.matchEvents.publish(ctx, w.tenant, writes)
+		s.matchEvents.publish(ctx, tenantID, writes)
 	}
-	return nil
 }
 
 func (p *matchPublisher) publish(ctx context.Context, tenantID string, writes []matchWrite) {
@@ -130,5 +146,7 @@ func (p *matchPublisher) publishEvent(ctx context.Context, event subscription.Ma
 	if err != nil {
 		return fmt.Errorf("marshal matching event: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, matchAckTimeout)
+	defer cancel()
 	return p.broker.Publish(ctx, p.topic, subscription.MatchKey(event.Tenant), value, nil)
 }

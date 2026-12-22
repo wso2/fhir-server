@@ -71,6 +71,7 @@ func New(cfg config.KafkaConfig) (*Broker, error) {
 	producer, err := kgo.NewClient(append(producerOpts,
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.ProducerLinger(0), // Publish waits for each ack, so lingering for a batch only adds latency.
 		kgo.RecordDeliveryTimeout(publishTimeout),
 	)...)
 	if err != nil {
