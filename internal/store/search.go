@@ -823,14 +823,6 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 		return
 	}
 
-	// FHIR R4 search: empty parameters are ignored, not an error.
-	if value == "" {
-		switch b.resolvedParamType(param) {
-		case "number", "quantity", "date":
-			return
-		}
-	}
-
 	// :not negates the match. :not-in is also negated (handled in buildTypedExists
 	// but needs to be NOT EXISTS at the applyParam level).
 	// suppressDirectDrive around the negated branches: a :not / :not-in predicate
@@ -1322,10 +1314,6 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 		return ""
 	}
 
-	refP := b.next(ref)
-	stP := b.next(sourceType)
-	ttP := b.next(targetType)
-
 	// If targetParam still contains a dot, this is a further hop.
 	if dot := strings.IndexByte(targetParam, '.'); dot >= 0 {
 		nextRef := targetParam[:dot]
@@ -1342,6 +1330,9 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 		if inner == "" {
 			return ""
 		}
+		refP := b.next(ref)
+		stP := b.next(sourceType)
+		ttP := b.next(targetType)
 		return fmt.Sprintf(
 			"EXISTS (SELECT 1 FROM sp_reference sr WHERE sr.resource_id = r.fhir_id AND sr.resource_type = %s AND sr.param_name = %s AND sr.target_type = %s AND sr.target_id IN (SELECT r.fhir_id FROM resources r WHERE r.is_deleted = FALSE AND r.resource_type = %s AND %s))",
 			stP, refP, ttP, ttP, inner,
@@ -1361,6 +1352,9 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 	if inner == "" {
 		return ""
 	}
+	refP := b.next(ref)
+	stP := b.next(sourceType)
+	ttP := b.next(targetType)
 
 	return fmt.Sprintf(
 		"EXISTS (SELECT 1 FROM sp_reference sr WHERE sr.resource_id = r.fhir_id AND sr.resource_type = %s AND sr.param_name = %s AND sr.target_type = %s AND sr.target_id IN (SELECT r.fhir_id FROM resources r WHERE r.is_deleted = FALSE AND r.resource_type = %s AND %s))",
@@ -1371,6 +1365,14 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 // combinedExists builds the EXISTS predicate for a (possibly comma-separated)
 // value, OR-joining the parts. Returns "" when no part produced a condition.
 func (b *queryBuilder) combinedExists(param, modifier, value string) string {
+	// FHIR R4 search: empty parameters are ignored, not an error.
+	if value == "" {
+		switch b.resolvedParamType(param) {
+		case "number", "quantity", "date":
+			return ""
+		}
+	}
+
 	// Multi-value reference searches (comma = logical OR): coalesce the targets
 	// into a single EXISTS with target_id = ANY(...) rather than OR-ing separate
 	// EXISTS subqueries. A lone EXISTS lets Postgres invert the plan and drive
@@ -1887,7 +1889,7 @@ func (b *queryBuilder) buildDateExists(param, value string) string {
 			// eq/ne/ap, so the same stored value cannot be both inside the band and
 			// above it: inclusive ops against the old inclusive high become strict
 			// against the exclusive end, and vice versa (gt/sa > -> >=, le <= -> <).
-			bound = searchBandEnd(high)
+			bound = searchBandEnd(high, dateStr)
 			switch op {
 			case ">":
 				op = ">="
@@ -1901,11 +1903,11 @@ func (b *queryBuilder) buildDateExists(param, value string) string {
 		}
 	} else if prefix == "ne" {
 		lowP := b.next(low)
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		// R4 ne: matches when the search range does not fully contain the stored range.
 		cond = fmt.Sprintf("NOT (%s <@ tstzrange(%s, %s, '[)'))", storedDateRange, lowP, highP)
 	} else { // eq, ap — doubly bounded range predicates
-		highX := searchBandEnd(high)
+		highX := searchBandEnd(high, dateStr)
 		lowP := b.next(low)
 		highP := b.next(highX)
 		// R4 eq requires the search range to fully contain the stored range
@@ -2221,7 +2223,7 @@ func (b *queryBuilder) applyLastUpdated(value string) {
 	// band end like buildDateExists does.
 	switch prefix {
 	case "gt":
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated >= %s", highP))
 	case "lt":
 		lowP := b.next(low)
@@ -2230,11 +2232,11 @@ func (b *queryBuilder) applyLastUpdated(value string) {
 		lowP := b.next(low)
 		b.and(fmt.Sprintf("r.last_updated >= %s", lowP))
 	case "le":
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated < %s", highP))
 	default:
 		lowP := b.next(low)
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated >= %s AND r.last_updated < %s", lowP, highP))
 	}
 }
@@ -2969,9 +2971,10 @@ func quantizeBand(x float64) float64 { return math.Round(x*1e6) / 1e6 }
 // Treating fractional-second search values as points rather than expanding
 // their stated precision (a .500 millisecond value does not get a [.500, .501)
 // band) is a deliberate simplification, symmetric with the write side, which
-// also indexes instants as points.
-func searchBandEnd(high time.Time) time.Time {
-	if high.Nanosecond() == 0 {
+// also indexes instants as points. value is the search date, so an explicit
+// .000 fraction also counts as a point.
+func searchBandEnd(high time.Time, value string) time.Time {
+	if high.Nanosecond() == 0 && !strings.Contains(value, ".") {
 		return high.Add(time.Second)
 	}
 	return high.Add(time.Microsecond)

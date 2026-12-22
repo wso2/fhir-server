@@ -27,21 +27,25 @@ import (
 
 func TestSearchBandEnd(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		high time.Time
-		want time.Time
+		name  string
+		value string
+		high  time.Time
+		want  time.Time
 	}{
-		{"day band high advances to the next day",
+		{"day band high advances to the next day", "2020-06-15",
 			time.Date(2020, 6, 15, 23, 59, 59, 0, time.UTC),
 			time.Date(2020, 6, 16, 0, 0, 0, 0, time.UTC)},
-		{"whole-second instant covers its second",
+		{"whole-second instant covers its second", "2020-06-15T12:00:00Z",
 			time.Date(2020, 6, 15, 12, 0, 0, 0, time.UTC),
 			time.Date(2020, 6, 15, 12, 0, 1, 0, time.UTC)},
-		{"fractional-second instant stays a point at timestamptz resolution",
+		{"fractional-second instant stays a point at timestamptz resolution", "2020-06-15T12:00:00.5Z",
 			time.Date(2020, 6, 15, 12, 0, 0, 500_000_000, time.UTC),
 			time.Date(2020, 6, 15, 12, 0, 0, 500_001_000, time.UTC)},
+		{"explicit .000 fraction stays a point", "2020-06-15T12:00:00.000Z",
+			time.Date(2020, 6, 15, 12, 0, 0, 0, time.UTC),
+			time.Date(2020, 6, 15, 12, 0, 0, 1_000, time.UTC)},
 	} {
-		if got := searchBandEnd(tc.high); !got.Equal(tc.want) {
+		if got := searchBandEnd(tc.high, tc.value); !got.Equal(tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -133,6 +137,7 @@ func TestApplyLastUpdated_HalfOpenBand(t *testing.T) {
 	}{
 		{"2026-10-29T10:15:30Z", "r.last_updated >= $1 AND r.last_updated < $2", []time.Time{second, nextSecond}},
 		{"gt2026-10-29T10:15:30Z", "r.last_updated >= $1", []time.Time{nextSecond}},
+		{"gt2026-10-29T10:15:30.000Z", "r.last_updated >= $1", []time.Time{second.Add(time.Microsecond)}},
 		{"le2026-10-29T10:15:30Z", "r.last_updated < $1", []time.Time{nextSecond}},
 		{"le2026-10-29", "r.last_updated < $1", []time.Time{nextDay}},
 	} {
@@ -167,6 +172,23 @@ func TestApplyParam_EmptyDateValueIgnored(t *testing.T) {
 		b.applyParam(key, "")
 		if b.err != nil || b.where.Len() != 0 {
 			t.Errorf("Patient?%s=: b.err = %v, where = %q, want no error and no filter", key, b.err, b.where.String())
+		}
+	}
+}
+
+func TestApplyParam_EmptyChainedDateValueIgnored(t *testing.T) {
+	reg := searchparam.NewRegistry()
+	reg.Upsert(searchparam.Definition{ResourceType: "Patient", ParamName: "birthdate", ParamType: "date"})
+	reg.Upsert(searchparam.Definition{ResourceType: "Observation", ParamName: "date", ParamType: "date"})
+
+	for _, c := range []struct{ rt, key string }{
+		{"Observation", "subject:Patient.birthdate"},
+		{"Patient", "_has:Observation:subject:date"},
+	} {
+		b := &queryBuilder{rt: c.rt, reg: reg}
+		b.applyParam(c.key, "")
+		if b.err != nil || b.where.Len() != 0 || len(b.args) != 0 {
+			t.Errorf("%s?%s=: b.err = %v, where = %q, args = %v, want no error, filter or args", c.rt, c.key, b.err, b.where.String(), b.args)
 		}
 	}
 }
