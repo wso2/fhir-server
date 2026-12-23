@@ -17,7 +17,7 @@ supported:
 
 Conditional create, update, delete, and `If-Match` are available at the REST layer and inside
 [transaction and batch Bundles](./interactions.md#transaction-and-batch-bundles). Conditional read
-applies to REST read and vread.
+applies to read and vread, at the REST layer and in Bundle `GET` entries.
 
 ## Conditional create
 
@@ -247,6 +247,7 @@ The same four forms work as Bundle entries, with a few deliberate differences.
 | Conditional delete | query in `request.url` | Same status codes as REST |
 | Plain `DELETE Type/id` | — | A missing id yields `204 No Content`, whereas the REST route returns `404 Not Found` |
 | Any entry | `request.ifMatch` | A malformed value fails the entry with `400`, whereas the REST route returns `412` |
+| Read or vread | `request.ifNoneMatch`, `request.ifModifiedSince` | `ifModifiedSince` is an instant, not an HTTP-date. A match reports `304 Not Modified` with the `etag` and no `resource` |
 
 In a **transaction**, any entry failure aborts and rolls back the whole Bundle, and the failing
 status becomes the HTTP status of the response. In a **batch**, each entry succeeds or fails

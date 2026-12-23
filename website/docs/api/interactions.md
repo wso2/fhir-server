@@ -406,7 +406,8 @@ curl -sS -X POST "http://localhost:9090/fhir/r4" \
 The response is a `transaction-response` or `batch-response` Bundle whose entries mirror the request
 order, each with `response.status`, and `response.location`/`response.etag` where applicable.
 
-Entries may also carry `request.ifNoneExist`, `request.ifMatch`, and conditional URLs — see
+Entries may also carry `request.ifNoneExist`, `request.ifMatch`, `request.ifNoneMatch`,
+`request.ifModifiedSince`, and conditional URLs — see
 [Conditional operations](./conditional.md#inside-bundles) for the differences from the REST forms.
 
 ## Response metadata

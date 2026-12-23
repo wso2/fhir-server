@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/wso2/fhir-server/internal/store"
 )
@@ -135,6 +136,15 @@ func (h *fhirHandler) bundle(w http.ResponseWriter, r *http.Request) {
 		results = merged
 	}
 
+	// Reads and vreads carry an ETag (searches do not) and honour conditional read.
+	for i, res := range results {
+		if res.ETag != "" && res.Status == "200 OK" && strings.EqualFold(strings.TrimSpace(entries[i].Method), "GET") &&
+			bundleEntryNotModified(entries[i], res.Resource) {
+			results[i].Status = "304 Not Modified"
+			results[i].Resource = nil
+		}
+	}
+
 	// Keep the in-memory SearchParameter registry in sync with any custom
 	// SearchParameters written by the Bundle, mirroring the single-resource path:
 	// create/update re-sync the definition, delete removes it. A sync failure
@@ -243,11 +253,13 @@ func parseBundleEntries(bundle map[string]any) ([]store.BundleEntryRequest, stri
 		}
 
 		entry := store.BundleEntryRequest{
-			Method:      method,
-			URL:         url,
-			IfMatch:     stringField(req, "ifMatch"),
-			IfNoneExist: stringField(req, "ifNoneExist"),
-			FullURL:     stringField(entryMap, "fullUrl"),
+			Method:          method,
+			URL:             url,
+			IfMatch:         stringField(req, "ifMatch"),
+			IfNoneExist:     stringField(req, "ifNoneExist"),
+			IfNoneMatch:     stringField(req, "ifNoneMatch"),
+			IfModifiedSince: stringField(req, "ifModifiedSince"),
+			FullURL:         stringField(entryMap, "fullUrl"),
 		}
 		if resource, ok := entryMap["resource"].(map[string]any); ok {
 			entry.Resource = resource
@@ -263,6 +275,21 @@ func stringField(m map[string]any, key string) string {
 		return v
 	}
 	return ""
+}
+
+// bundleEntryNotModified applies ifNoneMatch, else ifModifiedSince (an instant), to a read entry.
+func bundleEntryNotModified(e store.BundleEntryRequest, resource map[string]any) bool {
+	if strings.TrimSpace(e.IfNoneMatch) != "" {
+		return ifNoneMatchNotModified(e.IfNoneMatch, versionFromMeta(resource))
+	}
+	since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(e.IfModifiedSince))
+	if err != nil {
+		return false
+	}
+	meta, _ := resource["meta"].(map[string]any)
+	lastUpdated, _ := meta["lastUpdated"].(string)
+	modified, err := time.Parse(time.RFC3339Nano, lastUpdated)
+	return err == nil && !modified.After(since)
 }
 
 // validateBundleEntry applies the same content validation the single-resource
