@@ -16,7 +16,10 @@
 
 package handler
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func sampleResource() map[string]any {
 	return map[string]any{
@@ -128,5 +131,15 @@ func TestProjectionFromParams(t *testing.T) {
 	}
 	if len(e) != 2 || e[0] != "name" || e[1] != "gender" {
 		t.Errorf("elements: got %v, want [name gender]", e)
+	}
+}
+
+// The R4 codes are lower case, but clients send _summary=Data / TRUE / Count.
+func TestProjectionFromParams_SummaryCaseInsensitive(t *testing.T) {
+	for _, in := range []string{"data", "Data", "DATA", "text", "Text", "true", "TRUE", "count", "Count", "false", "FALSE"} {
+		s, _ := projectionFromParams(map[string][]string{"_summary": {in}})
+		if want := strings.ToLower(in); s != want {
+			t.Errorf("_summary=%q: got %q, want %q", in, s, want)
+		}
 	}
 }

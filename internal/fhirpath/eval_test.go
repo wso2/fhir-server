@@ -317,6 +317,15 @@ func TestEvaluatePolymorphic_BareChoiceFieldDoesNotUseArbitraryPrefix(t *testing
 	}
 }
 
+func TestEvaluatePolymorphic_BareChoiceFieldKeepsTypeOrder(t *testing.T) {
+	r := map[string]any{"valueString": "b", "valueCode": "a", "valueUri": "c"}
+	for i := 0; i < 20; i++ {
+		got, err := fhirpath.EvaluatePolymorphic("Observation.value", r)
+		assertNoErr(t, err)
+		assertStrings(t, got, "a", "b", "c")
+	}
+}
+
 func TestEvaluatePolymorphic_MultipleOfType(t *testing.T) {
 	// onset.ofType(dateTime) in Condition → onsetDateTime
 	r := map[string]any{

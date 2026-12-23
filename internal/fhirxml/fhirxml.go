@@ -282,6 +282,10 @@ done:
 	if nested != nil {
 		return nested, nil
 	}
+	// An empty resource still keeps its type.
+	if isRoot && !hasChildren && !hasValueAttr && strings.TrimSpace(charData.String()) == "" {
+		return map[string]any{"resourceType": localName}, nil
+	}
 	// If this element had no children and had a value attribute → return the scalar.
 	if !hasChildren && hasValueAttr {
 		return valueAttr, nil

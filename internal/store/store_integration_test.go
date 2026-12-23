@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -2423,6 +2424,104 @@ func TestSearch_IncludeHonoursParamValue(t *testing.T) {
 		if !errors.As(err, &invalid) {
 			t.Fatalf("_include=%s: want InvalidParamError, got %v", bad, err)
 		}
+	}
+}
+
+// TestSearch_IncludeIterate checks that :iterate includes also follow the
+// references of included resources, repeating until nothing new is found,
+// while _include and _revinclude without :iterate apply to the matches only.
+// The data is a group Task, two item Tasks that are part of it and focus on a
+// ServiceRequest each, and a Consent about the first ServiceRequest.
+func TestSearch_IncludeIterate(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	mustCreate := func(rt string, body map[string]any) string {
+		t.Helper()
+		body["resourceType"] = rt
+		res, err := s.Create(ctx, rt, body)
+		if err != nil {
+			t.Fatalf("create %s: %v", rt, err)
+		}
+		return rt + "/" + res["id"].(string)
+	}
+	ref := func(key string) map[string]any { return map[string]any{"reference": key} }
+	task := func(code string, extra map[string]any) map[string]any {
+		body := map[string]any{"status": "requested", "intent": "order",
+			"code": map[string]any{"coding": []any{map[string]any{"system": "urn:test:iterate", "code": code}}}}
+		maps.Copy(body, extra)
+		return body
+	}
+
+	pat := mustCreate("Patient", map[string]any{})
+	sr1 := mustCreate("ServiceRequest", map[string]any{"status": "active", "intent": "order", "subject": ref(pat)})
+	sr2 := mustCreate("ServiceRequest", map[string]any{"status": "active", "intent": "order", "subject": ref(pat)})
+	group := mustCreate("Task", task("group", nil))
+	item1 := mustCreate("Task", task("item", map[string]any{"partOf": []any{ref(group)}, "focus": ref(sr1)}))
+	item2 := mustCreate("Task", task("item", map[string]any{"partOf": []any{ref(group)}, "focus": ref(sr2)}))
+	consent := mustCreate("Consent", map[string]any{"status": "active", "patient": ref(pat),
+		"provision": map[string]any{"data": []any{map[string]any{"meaning": "related", "reference": ref(sr1)}}}})
+
+	search := func(params map[string][]string) (matches, included []string) {
+		t.Helper()
+		res, err := s.Search(ctx, store.SearchParams{ResourceType: "Task", Params: params, Total: "none"})
+		if err != nil {
+			t.Fatalf("search %v: %v", params, err)
+		}
+		key := func(r map[string]any) string { return r["resourceType"].(string) + "/" + r["id"].(string) }
+		for _, r := range res.Entries {
+			matches = append(matches, key(r))
+		}
+		for _, r := range res.Included {
+			included = append(included, key(r))
+		}
+		slices.Sort(matches)
+		slices.Sort(included)
+		return matches, included
+	}
+	check := func(name string, params map[string][]string, wantMatches, wantIncluded []string) {
+		t.Helper()
+		slices.Sort(wantMatches)
+		slices.Sort(wantIncluded)
+		m, inc := search(params)
+		if !slices.Equal(m, wantMatches) || !slices.Equal(inc, wantIncluded) {
+			t.Errorf("%s: matches %v included %v, want matches %v included %v", name, m, inc, wantMatches, wantIncluded)
+		}
+	}
+	groupCode := []string{"urn:test:iterate|group"}
+
+	check("plain include, iterate revinclude on its results",
+		map[string][]string{"part-of": {group}, "_include": {"Task:part-of", "Task:focus"},
+			"_revinclude:iterate": {"Consent:data:ServiceRequest"}},
+		[]string{item1, item2}, []string{group, sr1, sr2, consent})
+	check("include without iterate applies to matches only",
+		map[string][]string{"code": groupCode, "_revinclude": {"Task:part-of"}, "_include": {"Task:focus"},
+			"_revinclude:iterate": {"Consent:data:ServiceRequest"}},
+		[]string{group}, []string{item1, item2})
+	check("revinclude without iterate applies to matches only",
+		map[string][]string{"code": groupCode, "_revinclude": {"Task:part-of", "Consent:data:ServiceRequest"},
+			"_include:iterate": {"Task:focus"}},
+		[]string{group}, []string{item1, item2, sr1, sr2})
+	check("iterate repeats until nothing new",
+		map[string][]string{"code": groupCode, "_revinclude": {"Task:part-of"}, "_include:iterate": {"Task:focus"},
+			"_revinclude:iterate": {"Consent:data:ServiceRequest"}},
+		[]string{group}, []string{item1, item2, sr1, sr2, consent})
+	check("iterate include from another source type",
+		map[string][]string{"code": groupCode, "_revinclude": {"Task:part-of"},
+			"_include:iterate": {"Task:focus", "Consent:patient"}, "_revinclude:iterate": {"Consent:data:ServiceRequest"}},
+		[]string{group}, []string{item1, item2, sr1, sr2, consent, pat})
+	check(":recurse works like :iterate",
+		map[string][]string{"code": groupCode, "_revinclude": {"Task:part-of"}, "_include:recurse": {"Task:focus"}},
+		[]string{group}, []string{item1, item2, sr1, sr2})
+	check("an included resource that is also a match appears once",
+		map[string][]string{"code": {"urn:test:iterate|group,urn:test:iterate|item"}, "_include": {"Task:part-of"}},
+		[]string{group, item1, item2}, nil)
+
+	_, err := s.Search(ctx, store.SearchParams{ResourceType: "Task",
+		Params: map[string][]string{"_include:iterate": {"Task:nosuch"}}, Total: "none"})
+	var invalid *store.InvalidParamError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("_include:iterate=Task:nosuch: want InvalidParamError, got %v", err)
 	}
 }
 

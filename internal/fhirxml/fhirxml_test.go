@@ -164,6 +164,30 @@ func TestFromXML_NestedResources(t *testing.T) {
 	}
 }
 
+func TestFromXML_EmptyResourceKeepsType(t *testing.T) {
+	m, err := FromXML([]byte(`<Bundle xmlns="http://hl7.org/fhir"><type value="collection"/><entry><resource><Patient/></resource></entry></Bundle>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := m["entry"].(map[string]any)
+	if resource, _ := entry["resource"].(map[string]any); resource["resourceType"] != "Patient" {
+		t.Errorf("entry.resource: want a Patient, got %#v", entry["resource"])
+	}
+	root, err := FromXML([]byte("<Patient xmlns=\"http://hl7.org/fhir\">\n</Patient>"))
+	if err != nil || root["resourceType"] != "Patient" {
+		t.Errorf("root: got %v, %v", root, err)
+	}
+	for _, in := range []string{`<Patient value="x"/>`, `<Patient>text</Patient>`} {
+		if got, err := FromXML([]byte(in)); err == nil {
+			t.Errorf("%s: want an error, got %v", in, got)
+		}
+	}
+	withValue, err := FromXML([]byte(`<Patient value="x"><id value="p"/></Patient>`))
+	if err != nil || withValue["value"] != "x" {
+		t.Errorf("value with children: got %v, %v", withValue, err)
+	}
+}
+
 func TestToXML_NestedResources(t *testing.T) {
 	out, err := ToXML(map[string]any{
 		"resourceType": "Patient",

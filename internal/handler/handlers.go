@@ -535,7 +535,10 @@ func (h *fhirHandler) buildBundle(baseURL, rt string, result store.SearchResult,
 // projectionFromParams extracts the _summary mode and the _elements list from
 // the request's query params.
 func projectionFromParams(params map[string][]string) (summary string, elements []string) {
-	summary = firstVal(params, "_summary")
+	// R4 codes are lower case, but clients send _summary=Data / TRUE / Count.
+	// Fold the case here so every caller matches on the canonical value, the
+	// same way _format is folded in negotiatedFormat.
+	summary = strings.ToLower(firstVal(params, "_summary"))
 	if e := firstVal(params, "_elements"); e != "" {
 		for _, p := range strings.Split(e, ",") {
 			if p = strings.TrimSpace(p); p != "" {

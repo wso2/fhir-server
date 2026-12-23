@@ -113,6 +113,16 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	if err != nil {
 		return SearchResult{}, err
 	}
+	// :iterate values apply to included resources of any type, so they are not
+	// restricted to the searched type. :recurse is the STU3 name for :iterate.
+	iterIncludeSpecs, err := s.parseIncludes(iterateValues(sp.Params, "_include"), "", false)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	iterRevIncludeSpecs, err := s.parseIncludes(iterateValues(sp.Params, "_revinclude"), "", true)
+	if err != nil {
+		return SearchResult{}, err
+	}
 
 	// _list=<id>: resolve the named List resource and inject its entry IDs as
 	// additional _id filters so only listed resources are returned.
@@ -225,8 +235,126 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 		}
 		result.Included = append(result.Included, included...)
 	}
+	if len(iterIncludeSpecs) > 0 || len(iterRevIncludeSpecs) > 0 {
+		result.Included, err = s.iterateIncludes(ctx, entries, result.Included, iterIncludeSpecs, iterRevIncludeSpecs)
+		if err != nil {
+			return result, err
+		}
+	}
+	result.Included = dropDuplicateIncludes(entries, result.Included)
 
 	return result, nil
+}
+
+// maxIncludeIterations bounds how many times the :iterate includes are
+// repeated. Each round follows the references of the resources the previous
+// round added.
+const maxIncludeIterations = 10
+
+// iterateValues returns the values of name:iterate and name:recurse.
+func iterateValues(params map[string][]string, name string) []string {
+	var out []string
+	for _, mod := range []string{"iterate", "recurse"} {
+		out = append(out, params[name+":"+mod]...)
+	}
+	return out
+}
+
+// resourceKey returns "Type/id" for a resource.
+func resourceKey(r map[string]any) string {
+	rt, _ := r["resourceType"].(string)
+	id, _ := r["id"].(string)
+	return rt + "/" + id
+}
+
+// iterateIncludes applies the :iterate includes to the matches and to the
+// included resources, then again to whatever that adds, until a round adds
+// nothing new or maxIncludeIterations rounds have run. It returns included
+// followed by the resources it added.
+func (s *Store) iterateIncludes(ctx context.Context, matches, included []map[string]any, fwd, rev []includeSpec) ([]map[string]any, error) {
+	seen := make(map[string]bool, len(matches)+len(included))
+	frontier := make([]map[string]any, 0, len(matches)+len(included))
+	for _, r := range slices.Concat(matches, included) {
+		if k := resourceKey(r); !seen[k] {
+			seen[k] = true
+			frontier = append(frontier, r)
+		}
+	}
+	for round := 0; round < maxIncludeIterations && len(frontier) > 0; round++ {
+		// Group by type, keeping the order in which each type first appears.
+		var types []string
+		byType := map[string][]map[string]any{}
+		for _, r := range frontier {
+			rt, _ := r["resourceType"].(string)
+			if _, ok := byType[rt]; !ok {
+				types = append(types, rt)
+			}
+			byType[rt] = append(byType[rt], r)
+		}
+		var added []map[string]any
+		for _, rt := range types {
+			for _, reverse := range []bool{false, true} {
+				specs := fwd
+				if reverse {
+					specs = rev
+				}
+				specs = specsForType(specs, rt, reverse)
+				if len(specs) == 0 {
+					continue
+				}
+				found, err := s.resolveIncludes(ctx, byType[rt], rt, reverse, specs)
+				if err != nil {
+					return included, err
+				}
+				for _, r := range found {
+					if k := resourceKey(r); !seen[k] {
+						seen[k] = true
+						added = append(added, r)
+					}
+				}
+			}
+		}
+		included = append(included, added...)
+		frontier = added
+	}
+	return included, nil
+}
+
+// specsForType returns the specs that can start from a resource of type rt:
+// for _include those whose Source is rt, for _revinclude those whose Target is
+// rt or not given. The "*" spec matches every type.
+func specsForType(specs []includeSpec, rt string, reverse bool) []includeSpec {
+	var out []includeSpec
+	for _, sp := range specs {
+		switch {
+		case reverse && (sp.target == "" || sp.target == rt):
+			out = append(out, sp)
+		case !reverse && (sp.source == "" || sp.source == rt):
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// dropDuplicateIncludes removes from included the resources that are already
+// matches, and repeats of a resource, so each resource appears once in the
+// result.
+func dropDuplicateIncludes(matches, included []map[string]any) []map[string]any {
+	if len(included) == 0 {
+		return included
+	}
+	seen := make(map[string]bool, len(matches)+len(included))
+	for _, r := range matches {
+		seen[resourceKey(r)] = true
+	}
+	out := included[:0:0]
+	for _, r := range included {
+		if k := resourceKey(r); !seen[k] {
+			seen[k] = true
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // resolveListIDs fetches the List resources named by listIDs and returns the
@@ -279,8 +407,10 @@ type includeSpec struct {
 // Source:param[:Target], or that names a param that is not a reference param on
 // Source, is an InvalidParamError. A well-formed value that cannot match this
 // search is dropped: an _include whose Source is not resourceType, or a
-// _revinclude whose Target is not resourceType. A "*" value returns a single
-// wildcard spec, since it already covers every other value.
+// _revinclude whose Target is not resourceType. An empty resourceType keeps
+// every value (for :iterate, which also applies to included resources). A "*"
+// value returns a single wildcard spec, since it already covers every other
+// value.
 func (s *Store) parseIncludes(values []string, resourceType string, reverse bool) ([]includeSpec, error) {
 	name := "_include"
 	if reverse {
@@ -311,10 +441,10 @@ func (s *Store) parseIncludes(values []string, resourceType string, reverse bool
 				return nil, &InvalidParamError{Msg: fmt.Sprintf("%s value %q: %q is not a reference search parameter on %s", name, v, spec.param, spec.source)}
 			}
 		}
-		if !reverse && spec.source != resourceType {
+		if resourceType != "" && !reverse && spec.source != resourceType {
 			continue
 		}
-		if reverse && spec.target != "" && spec.target != resourceType {
+		if resourceType != "" && reverse && spec.target != "" && spec.target != resourceType {
 			continue
 		}
 		specs = append(specs, spec)
@@ -682,14 +812,6 @@ func (b *queryBuilder) applySearchParam(param, modifier, value string) {
 			b.and(fmt.Sprintf("EXISTS (%s)", exists))
 		}
 		return
-	}
-
-	// FHIR R4 search: empty parameters are ignored, not an error.
-	if value == "" {
-		switch b.resolvedParamType(param) {
-		case "number", "quantity", "date":
-			return
-		}
 	}
 
 	// :not negates the match. :not-in is also negated (handled in buildTypedExists
@@ -1180,10 +1302,6 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 		return ""
 	}
 
-	refP := b.next(ref)
-	stP := b.next(sourceType)
-	ttP := b.next(targetType)
-
 	// If targetParam still contains a dot, this is a further hop.
 	if dot := strings.IndexByte(targetParam, '.'); dot >= 0 {
 		nextRef := targetParam[:dot]
@@ -1200,6 +1318,9 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 		if inner == "" {
 			return ""
 		}
+		refP := b.next(ref)
+		stP := b.next(sourceType)
+		ttP := b.next(targetType)
 		return fmt.Sprintf(
 			"EXISTS (SELECT 1 FROM sp_reference sr WHERE sr.resource_id = r.fhir_id AND sr.resource_type = %s AND sr.param_name = %s AND sr.target_type = %s AND sr.target_id IN (SELECT r.fhir_id FROM resources r WHERE r.is_deleted = FALSE AND r.resource_type = %s AND %s))",
 			stP, refP, ttP, ttP, inner,
@@ -1219,6 +1340,9 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 	if inner == "" {
 		return ""
 	}
+	refP := b.next(ref)
+	stP := b.next(sourceType)
+	ttP := b.next(targetType)
 
 	return fmt.Sprintf(
 		"EXISTS (SELECT 1 FROM sp_reference sr WHERE sr.resource_id = r.fhir_id AND sr.resource_type = %s AND sr.param_name = %s AND sr.target_type = %s AND sr.target_id IN (SELECT r.fhir_id FROM resources r WHERE r.is_deleted = FALSE AND r.resource_type = %s AND %s))",
@@ -1229,6 +1353,14 @@ func (b *queryBuilder) buildChainedCondition(sourceType, ref, targetType, target
 // combinedExists builds the EXISTS predicate for a (possibly comma-separated)
 // value, OR-joining the parts. Returns "" when no part produced a condition.
 func (b *queryBuilder) combinedExists(param, modifier, value string) string {
+	// FHIR R4 search: empty parameters are ignored, not an error.
+	if value == "" {
+		switch b.resolvedParamType(param) {
+		case "number", "quantity", "date":
+			return ""
+		}
+	}
+
 	// Multi-value reference searches (comma = logical OR): coalesce the targets
 	// into a single EXISTS with target_id = ANY(...) rather than OR-ing separate
 	// EXISTS subqueries. A lone EXISTS lets Postgres invert the plan and drive
@@ -1745,7 +1877,7 @@ func (b *queryBuilder) buildDateExists(param, value string) string {
 			// eq/ne/ap, so the same stored value cannot be both inside the band and
 			// above it: inclusive ops against the old inclusive high become strict
 			// against the exclusive end, and vice versa (gt/sa > -> >=, le <= -> <).
-			bound = searchBandEnd(high)
+			bound = searchBandEnd(high, dateStr)
 			switch op {
 			case ">":
 				op = ">="
@@ -1759,11 +1891,11 @@ func (b *queryBuilder) buildDateExists(param, value string) string {
 		}
 	} else if prefix == "ne" {
 		lowP := b.next(low)
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		// R4 ne: matches when the search range does not fully contain the stored range.
 		cond = fmt.Sprintf("NOT (%s <@ tstzrange(%s, %s, '[)'))", storedDateRange, lowP, highP)
 	} else { // eq, ap — doubly bounded range predicates
-		highX := searchBandEnd(high)
+		highX := searchBandEnd(high, dateStr)
 		lowP := b.next(low)
 		highP := b.next(highX)
 		// R4 eq requires the search range to fully contain the stored range
@@ -2071,7 +2203,7 @@ func (b *queryBuilder) applyLastUpdated(value string) {
 	// band end like buildDateExists does.
 	switch prefix {
 	case "gt":
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated >= %s", highP))
 	case "lt":
 		lowP := b.next(low)
@@ -2080,11 +2212,11 @@ func (b *queryBuilder) applyLastUpdated(value string) {
 		lowP := b.next(low)
 		b.and(fmt.Sprintf("r.last_updated >= %s", lowP))
 	case "le":
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated < %s", highP))
 	default:
 		lowP := b.next(low)
-		highP := b.next(searchBandEnd(high))
+		highP := b.next(searchBandEnd(high, dateStr))
 		b.and(fmt.Sprintf("r.last_updated >= %s AND r.last_updated < %s", lowP, highP))
 	}
 }
@@ -2908,9 +3040,10 @@ func quantizeBand(x float64) float64 { return math.Round(x*1e6) / 1e6 }
 // Treating fractional-second search values as points rather than expanding
 // their stated precision (a .500 millisecond value does not get a [.500, .501)
 // band) is a deliberate simplification, symmetric with the write side, which
-// also indexes instants as points.
-func searchBandEnd(high time.Time) time.Time {
-	if high.Nanosecond() == 0 {
+// also indexes instants as points. value is the search date, so an explicit
+// .000 fraction also counts as a point.
+func searchBandEnd(high time.Time, value string) time.Time {
+	if high.Nanosecond() == 0 && !strings.Contains(value, ".") {
 		return high.Add(time.Second)
 	}
 	return high.Add(time.Microsecond)
