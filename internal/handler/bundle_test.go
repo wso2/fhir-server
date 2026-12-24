@@ -382,7 +382,7 @@ func TestBundle_TrailingSlashAlsoRoutes(t *testing.T) {
 func TestBundle_ConditionalReadEntries(t *testing.T) {
 	patient := map[string]any{
 		"resourceType": "Patient", "id": "1",
-		"meta": map[string]any{"versionId": "2", "lastUpdated": "2026-12-01T10:00:00.500Z"},
+		"meta": map[string]any{"versionId": "2", "lastUpdated": "2026-12-01T10:00:00Z"},
 	}
 	ms := &mockStore{
 		executeBundleFn: func(_ context.Context, _, _ string, entries []store.BundleEntryRequest) ([]store.BundleEntryResult, error) {
@@ -408,7 +408,9 @@ func TestBundle_ConditionalReadEntries(t *testing.T) {
 		{"older etag", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"1"`}, "200 OK"},
 		{"vread etag", map[string]any{"url": "Patient/1/_history/2", "ifNoneMatch": `"2"`}, "304 Not Modified"},
 		{"since after update", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:01Z"}, "304 Not Modified"},
-		{"since before update", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:00.100Z"}, "200 OK"},
+		{"since equal to lastUpdated", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:00Z"}, "304 Not Modified"},
+		{"since inside the update's second", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:00.100Z"}, "200 OK"},
+		{"since before update", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T09:59:59.900Z"}, "200 OK"},
 		{"etag wins over since", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"1"`, "ifModifiedSince": "2026-12-01T10:00:01Z"}, "200 OK"},
 		{"search ignores etag", map[string]any{"url": "Patient?name=x", "ifNoneMatch": "*"}, "200 OK"},
 	}

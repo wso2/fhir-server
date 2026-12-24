@@ -289,7 +289,14 @@ func bundleEntryNotModified(e store.BundleEntryRequest, resource map[string]any)
 	meta, _ := resource["meta"].(map[string]any)
 	lastUpdated, _ := meta["lastUpdated"].(string)
 	modified, err := time.Parse(time.RFC3339Nano, lastUpdated)
-	return err == nil && !modified.After(since)
+	if err != nil {
+		return false
+	}
+	// lastUpdated is served in whole seconds, so a change later in since's own second can't be ruled out.
+	if second := since.Truncate(time.Second); !second.Equal(since) && !modified.Before(second) {
+		return false
+	}
+	return !modified.After(since)
 }
 
 // validateBundleEntry applies the same content validation the single-resource
