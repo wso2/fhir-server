@@ -406,6 +406,7 @@ func TestBundle_ConditionalReadEntries(t *testing.T) {
 	}{
 		{"current etag", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"2"`}, "304 Not Modified"},
 		{"older etag", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"1"`}, "200 OK"},
+		{"comma inside a quoted etag", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"old,2,other"`}, "200 OK"},
 		{"vread etag", map[string]any{"url": "Patient/1/_history/2", "ifNoneMatch": `"2"`}, "304 Not Modified"},
 		{"since after update", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:01Z"}, "304 Not Modified"},
 		{"since equal to lastUpdated", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:00Z"}, "304 Not Modified"},

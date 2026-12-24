@@ -88,6 +88,8 @@ func TestConditionalRead_IfNoneMatch(t *testing.T) {
 		{"list of other versions", `W/"1", W/"2"`, http.StatusOK},
 		{"weak prefix is case-sensitive", `w/"3"`, http.StatusOK},
 		{"star mixed with a miss does not match all", `*, W/"1"`, http.StatusOK},
+		{"comma inside a quoted tag", `W/"1,3,5"`, http.StatusOK},
+		{"list after a quoted tag with a comma", `W/"1,2", W/"3"`, http.StatusNotModified},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
