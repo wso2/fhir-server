@@ -77,3 +77,46 @@ func TestApplyParam_UnknownParamNonFiniteValueNotRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestDecimalEqualityBounds(t *testing.T) {
+	for _, tc := range []struct {
+		value    string
+		wantLow  string
+		wantHigh string
+		wantExp  int32
+	}{
+		{"100", "995", "1005", -1},
+		{"5.4", "535", "545", -2},
+		{"5.40", "5395", "5405", -3},
+		{"4.3e-1", "425", "435", -3},
+		{"-100", "-1005", "-995", -1},
+		{"0", "-5", "5", -1},
+		{"0.00", "-5", "5", -3},
+		// Exact storage scale (6 dp) stays unrounded; finer queries clamp to
+		// the nearest DECIMAL(20,6) value ±0.5e-6 so the interval is non-empty.
+		{"1.000001", "10000005", "10000015", -7},
+		{"1.0000001", "9999995", "10000005", -7},
+		{"0.0000001", "-5", "5", -7},
+		{"123456789.0000001", "1234567889999995", "1234567890000005", -7},
+		{"1.0000005", "10000005", "10000015", -7},
+		{"-1.0000005", "-10000015", "-10000005", -7},
+		{"1e-10000", "-5", "5", -7},
+	} {
+		low, high, ok := decimalEqualityBounds(tc.value)
+		if !ok {
+			t.Fatalf("decimalEqualityBounds(%q): ok = false, want true", tc.value)
+		}
+		if low.Int.String() != tc.wantLow || low.Exp != tc.wantExp {
+			t.Errorf("decimalEqualityBounds(%q) low = (%s, %d), want (%s, %d)", tc.value, low.Int, low.Exp, tc.wantLow, tc.wantExp)
+		}
+		if high.Int.String() != tc.wantHigh || high.Exp != tc.wantExp {
+			t.Errorf("decimalEqualityBounds(%q) high = (%s, %d), want (%s, %d)", tc.value, high.Int, high.Exp, tc.wantHigh, tc.wantExp)
+		}
+	}
+
+	for _, invalid := range []string{"", "abc", "1_000", "1.0_0", ".+5", "1.+2", "1e999999"} {
+		if _, _, ok := decimalEqualityBounds(invalid); ok {
+			t.Errorf("decimalEqualityBounds(%q): ok = true, want false", invalid)
+		}
+	}
+}

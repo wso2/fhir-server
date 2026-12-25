@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/big"
 	"slices"
 	"sort"
 	"strconv"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/wso2/fhir-server/internal/searchparam"
 	"github.com/wso2/fhir-server/internal/terminology"
 )
@@ -1025,9 +1027,8 @@ func (b *queryBuilder) buildCompositeTokenQuantityExists(param, tokVal, qtyVal s
 
 // compositeQtyCond builds the quantity-component predicate on the
 // sp_composite_token_quantity value columns. It mirrors buildQuantityExists
-// byte-for-byte: doubly bounded eq/ne/ap emit the numrange overlap so the stored
-// "numrange(s.value_low, s.value_high, '[]')" matches idx_sp_comp_tokqty_range_gist
-// exactly, while the half-bounded prefixes collapse to a scalar on one bound column
+// byte-for-byte. The stored "numrange(s.value_low, s.value_high, '[]')" matches
+// idx_sp_comp_tokqty_range_gist, while the half-bounded prefixes use one column
 // (ge/gt/eb on value_high → idx_sp_comp_tokqty_code_high; le/lt/sa on value_low →
 // idx_sp_comp_tokqty_code_value). Keep the two functions in lockstep or bounded
 // composite searches would disagree with plain quantity searches at the edges. A
@@ -1061,6 +1062,8 @@ func (b *queryBuilder) compositeQtyCond(value string) string {
 	const stored = "numrange(s.value_low, s.value_high, '[]')"
 	var cond string
 	switch prefix {
+	case "eq", "ne":
+		cond = b.numericEqualityCondition(prefix, numStr, stored)
 	case "ge":
 		cond = fmt.Sprintf("s.value_high >= %s", b.next(low))
 	case "gt":
@@ -1073,11 +1076,7 @@ func (b *queryBuilder) compositeQtyCond(value string) string {
 		cond = fmt.Sprintf("s.value_low < %s", b.next(low))
 	case "sa":
 		cond = fmt.Sprintf("s.value_low > %s", b.next(high))
-	case "ne":
-		lP := b.next(low)
-		hP := b.next(high)
-		cond = fmt.Sprintf("NOT (%s && numrange(%s, %s, '[]'))", stored, lP, hP)
-	default: // eq, ap — doubly bounded overlap, byte-identical to the GiST index expr
+	default: // ap — doubly bounded overlap using the GiST index expression
 		lP := b.next(low)
 		hP := b.next(high)
 		cond = fmt.Sprintf("%s && numrange(%s, %s, '[]')", stored, lP, hP)
@@ -1959,7 +1958,9 @@ func (b *queryBuilder) buildNumberExists(param, value string) string {
 	rtP := b.next(b.rt)
 	pP := b.next(param)
 	var cond string
-	if col, op, useHigh, ok := halfBoundedColOp(prefix); ok {
+	if prefix == "eq" || prefix == "ne" {
+		cond = b.numericEqualityCondition(prefix, numStr, "")
+	} else if col, op, useHigh, ok := halfBoundedColOp(prefix); ok {
 		// Half-bounded: collapse to the scalar on the correct bound column and set
 		// the density probe, exactly like sp_quantity (§3.1/§3.4). Previously ge/le/
 		// sa/eb fell through to the eq overlap — a latent correctness gap.
@@ -1971,11 +1972,7 @@ func (b *queryBuilder) buildNumberExists(param, value string) string {
 		if !b.suppressDirectDrive {
 			b.probe = &densityProbe{table: "sp_number", boundCol: col, op: op, rt: b.rt, param: param, bound: bound}
 		}
-	} else if prefix == "ne" {
-		hP := b.next(high)
-		lP := b.next(low)
-		cond = fmt.Sprintf("NOT (s.value_low <= %s AND s.value_high >= %s)", hP, lP)
-	} else { // eq, ap — doubly bounded interval overlap
+	} else { // ap — doubly bounded interval overlap
 		hP := b.next(high)
 		lP := b.next(low)
 		cond = fmt.Sprintf("s.value_low <= %s AND s.value_high >= %s", hP, lP)
@@ -2066,14 +2063,10 @@ func (b *queryBuilder) buildQuantityExists(param, value string) string {
 	// buildDateExists) so boundary values are not matched incorrectly — e.g. an
 	// indexed 5 must not satisfy gt5.
 	//
-	// eq/ne/ap are doubly bounded: the stored [value_low, value_high] band and the
-	// search band match iff value_low <= searchHigh AND value_high >= searchLow.
-	// Emitting that as a numrange && numrange (overlaps) lets the planner reach
-	// idx_sp_qty_range_gist instead of only the btree value indexes — the scalar
-	// two-bound form cannot touch the GiST expression index. The stored numrange
-	// bracket must match the index expression exactly (numrange(value_low,
-	// value_high, '[]')) or the planner won't recognise it. This emission stays
-	// untouched so windowed queries keep riding the GiST path.
+	// eq/ne compare the stored value with the range implied by the query's
+	// decimal precision. For eq, overlap with the stored band is an indexed
+	// prefilter. ap uses overlap as its whole predicate. Keep the stored
+	// numrange expression identical to idx_sp_qty_range_gist.
 	//
 	// The half-bounded prefixes each have one infinite search bound, so the overlap
 	// collapses to a single scalar comparison on one bound column (design "Fast
@@ -2095,6 +2088,8 @@ func (b *queryBuilder) buildQuantityExists(param, value string) string {
 	const stored = "numrange(s.value_low, s.value_high, '[]')"
 	var cond string
 	switch prefix {
+	case "eq", "ne":
+		cond = b.numericEqualityCondition(prefix, numStr, stored)
 	case "ge":
 		cond = fmt.Sprintf("s.value_high >= %s", b.next(low))
 	case "gt":
@@ -2107,11 +2102,7 @@ func (b *queryBuilder) buildQuantityExists(param, value string) string {
 		cond = fmt.Sprintf("s.value_low < %s", b.next(low))
 	case "sa":
 		cond = fmt.Sprintf("s.value_low > %s", b.next(high))
-	case "ne":
-		lP := b.next(low)
-		hP := b.next(high)
-		cond = fmt.Sprintf("NOT (%s && numrange(%s, %s, '[]'))", stored, lP, hP)
-	default: // eq, ap — doubly bounded overlap, byte-identical to the GiST index expr
+	default: // ap — doubly bounded overlap using the GiST index expression
 		lP := b.next(low)
 		hP := b.next(high)
 		cond = fmt.Sprintf("%s && numrange(%s, %s, '[]')", stored, lP, hP)
@@ -2941,14 +2932,103 @@ func extractComparatorPrefix(s string) (prefix, rest string) {
 	return "eq", s
 }
 
+// numericEqualityCondition implements the FHIR number interval [low, high).
+// Installed indexes contain a narrow band around the same indexed value.
+// Use that band to find candidates, then check the value itself at the edges.
+func (b *queryBuilder) numericEqualityCondition(prefix, value, storedRange string) string {
+	low, high, ok := decimalEqualityBounds(value)
+	if !ok {
+		b.err = &InvalidParamError{Msg: fmt.Sprintf("invalid decimal search value %q", value)}
+		return "FALSE"
+	}
+	lower, upper := b.next(low), b.next(high)
+	candidate := fmt.Sprintf("s.value_low < %s AND s.value_high >= %s", upper, lower)
+	if storedRange != "" {
+		candidate = fmt.Sprintf("%s && numrange(%s, %s, '[)')", storedRange, lower, upper)
+	}
+	match := fmt.Sprintf("%s AND s.value >= %s AND s.value < %s", candidate, lower, upper)
+	if prefix == "ne" {
+		return "NOT (" + match + ")"
+	}
+	return match
+}
+
+// numericStorageScale is the fractional scale of the DECIMAL(20,6) value columns
+// in sp_number, sp_quantity and sp_composite_token_quantity.
+const numericStorageScale = 6
+
+// decimalEqualityBounds keeps written trailing zeros and exponent precision.
+// Multiplying the integer significand by ten lets us add or subtract half
+// of the last written digit while keeping both SQL parameters exact decimals.
+// When the query is written with more fractional digits than numericStorageScale,
+// the unrounded interval can fall between adjacent DECIMAL(20,6) values and
+// match nothing; in that case the query is rounded (half away from zero,
+// matching PostgreSQL numeric) to 6 decimal places and expanded to ±0.5e-6 so
+// it matches the corresponding stored 6-dp value.
+func decimalEqualityBounds(value string) (low, high pgtype.Numeric, ok bool) {
+	if strings.ContainsRune(value, '_') {
+		return low, high, false
+	}
+	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(value), "e")
+	var power int64
+	if hasExponent {
+		var err error
+		power, err = strconv.ParseInt(exponent, 10, 32)
+		if err != nil {
+			return low, high, false
+		}
+	}
+	whole, fraction, hasDot := strings.Cut(mantissa, ".")
+	if hasDot {
+		for i := 0; i < len(fraction); i++ {
+			if fraction[i] < '0' || fraction[i] > '9' {
+				return low, high, false
+			}
+		}
+	}
+	digits := whole + fraction
+	coefficient, ok := new(big.Int).SetString(digits, 10)
+	if !ok {
+		return low, high, false
+	}
+	scale := power - int64(len(fraction)) - 1
+	// PostgreSQL numeric supports at most 16,383 fractional and 131,072
+	// integral digits, including the extra digit for the half-unit bound.
+	if scale < -16383 || scale+int64(len(digits))+1 > 131072 {
+		return low, high, false
+	}
+	if minScale := int64(-(numericStorageScale + 1)); scale < minScale {
+		drop := minScale - scale
+		if drop > int64(len(digits)) {
+			coefficient.SetInt64(0)
+		} else {
+			neg := coefficient.Sign() < 0
+			abs := new(big.Int).Abs(coefficient)
+			divisor := new(big.Int).Exp(big.NewInt(10), big.NewInt(drop), nil)
+			quot, rem := new(big.Int).QuoRem(abs, divisor, new(big.Int))
+			if rem.Mul(rem, big.NewInt(2)).Cmp(divisor) >= 0 {
+				quot.Add(quot, big.NewInt(1))
+			}
+			if neg {
+				quot.Neg(quot)
+			}
+			coefficient = quot
+		}
+		scale = minScale
+	}
+	coefficient.Mul(coefficient, big.NewInt(10))
+	half := big.NewInt(5)
+	low = pgtype.Numeric{Int: new(big.Int).Sub(coefficient, half), Exp: int32(scale), Valid: true}
+	high = pgtype.Numeric{Int: new(big.Int).Add(coefficient, half), Exp: int32(scale), Valid: true}
+	return low, high, true
+}
+
 // quantizeBand rounds a search precision bound to the sp_* value column scale
 // (DECIMAL(20,6)). Stored value_low/value_high are rounded to 6 dp on write, so
 // the search band must live in the same 6-dp domain or the strict half-bounded
 // comparators leak a boundary value in: a stored 65 has value_high 65.000007
 // after rounding, and gt65's unrounded upper edge 65.0000065 would wrongly admit
-// it. Rounding both sides into the same domain keeps gt/lt boundary-exact while
-// leaving the inclusive (ge/le) and doubly bounded (eq/ne) forms unaffected —
-// their boundaries carry a full 2·eps gap that rounding cannot flip.
+// it. Equality uses exact decimal bounds separately.
 func quantizeBand(x float64) float64 { return math.Round(x*1e6) / 1e6 }
 
 // searchBandEnd converts the inclusive, second-truncated band high from
