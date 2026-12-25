@@ -45,6 +45,9 @@ func EvaluateBool(expr string, resource map[string]any) (bool, error) {
 	if expr == "" {
 		return true, nil
 	}
+	// Choice-type paths such as value.ofType(Quantity) are resolved by the
+	// evaluator, which looks up the concrete key (valueQuantity) when the field
+	// itself is absent, so an invariant sees the value it means.
 	return compileBool(expr).eval(resource)
 }
 
@@ -200,10 +203,18 @@ func (b *boolExpr) eval(res map[string]any) (bool, error) {
 		return strings.HasPrefix(fmt.Sprintf("%v", vals[0]), b.arg), nil
 	}
 
-	// Bare path — truthy if non-empty.
+	// Bare path. A single Boolean result is its own value, which FHIRPath
+	// requires and a boolean choice element needs: value.ofType(boolean)
+	// resolves valueBoolean: false to one Boolean, and that must evaluate to
+	// false rather than to existence. Any other non-empty result is true.
 	vals, err := Evaluate(b.path, res)
 	if err != nil {
 		return false, nil
+	}
+	if len(vals) == 1 {
+		if bv, ok := vals[0].(bool); ok {
+			return bv, nil
+		}
 	}
 	return len(vals) > 0 && !isNilOrEmpty(vals[0]), nil
 }
