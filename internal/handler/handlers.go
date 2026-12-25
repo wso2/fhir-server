@@ -808,6 +808,9 @@ func (h *fhirHandler) create(w http.ResponseWriter, r *http.Request) {
 
 	resource, err := h.store.Create(r.Context(), rt, body)
 	if err != nil {
+		if writeSubscriptionInvalidError(w, err) {
+			return
+		}
 		slog.Error("create failed", "resourceType", rt, "err", err)
 		internalError(w, r, err)
 		return
@@ -1098,6 +1101,9 @@ func (h *fhirHandler) conditionalUpdate(w http.ResponseWriter, r *http.Request) 
 	// No match → create a new resource.
 	resource, err := h.store.Create(r.Context(), rt, body)
 	if err != nil {
+		if writeSubscriptionInvalidError(w, err) {
+			return
+		}
 		slog.Error("conditional update create failed", "resourceType", rt, "err", err)
 		internalError(w, r, err)
 		return
@@ -2028,9 +2034,25 @@ func writeSearchParamError(w http.ResponseWriter, err error) bool {
 		operationOutcome(w, http.StatusBadRequest, "error", "not-supported", unsup.Msg)
 		return true
 	}
+	var term *store.TerminologyError
+	if errors.As(err, &term) {
+		operationOutcome(w, http.StatusBadRequest, "error", "not-supported", term.Msg)
+		return true
+	}
 	var invalid *store.InvalidParamError
 	if errors.As(err, &invalid) {
 		operationOutcome(w, http.StatusBadRequest, "error", "invalid", invalid.Msg)
+		return true
+	}
+	return false
+}
+
+// writeSubscriptionInvalidError writes a 400 and returns true when err is a
+// Subscription whose criteria or channel the store rejected.
+func writeSubscriptionInvalidError(w http.ResponseWriter, err error) bool {
+	var criteria store.SubscriptionInvalidError
+	if errors.As(err, &criteria) {
+		operationOutcome(w, http.StatusBadRequest, "error", "invalid", err.Error())
 		return true
 	}
 	return false
@@ -2065,6 +2087,9 @@ func handleError(w http.ResponseWriter, r *http.Request, err error) {
 	var referencedBy store.ReferencedByError
 	if errors.As(err, &referencedBy) {
 		operationOutcome(w, http.StatusConflict, "error", "conflict", err.Error())
+		return
+	}
+	if writeSubscriptionInvalidError(w, err) {
 		return
 	}
 	internalError(w, r, err)

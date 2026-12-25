@@ -29,6 +29,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/wso2/fhir-server/internal/tenant"
 )
 
 // ─── Bundle request / response types ──────────────────────────────────────────
@@ -201,6 +203,9 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 	}
 
 	w := s.newBundleWriter(ctx)
+	if err := s.lockBundleSubscriptionTrees(ctx, tx, w, ops); err != nil {
+		return nil, internalBundleError(-1, err)
+	}
 	results := make([]BundleEntryResult, len(ops))
 	for _, idx := range order {
 		op := ops[idx]
@@ -222,7 +227,7 @@ func (s *Store) executeTransaction(ctx context.Context, baseURL string, entries 
 		return nil, be
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitAndPublishMatches(ctx, tx, w); err != nil {
 		return nil, internalBundleError(-1, err)
 	}
 
@@ -384,6 +389,7 @@ func (s *Store) execGetInTx(ctx context.Context, tx pgx.Tx, op bundleOp) (Bundle
 
 func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []BundleEntryRequest) []BundleEntryResult {
 	results := make([]BundleEntryResult, len(entries))
+	var matches []matchWrite
 	for i, e := range entries {
 		ops, _, err := s.planOps(ctx, baseURL, []BundleEntryRequest{e})
 		if err != nil {
@@ -417,12 +423,16 @@ func (s *Store) executeBatch(ctx context.Context, baseURL string, entries []Bund
 			results[i] = batchFailure(i, storeErrToBundleErr(ferr))
 			continue
 		}
-		if cerr := tx.Commit(ctx); cerr != nil {
+		writes, cerr := s.commitMatches(ctx, tx, w)
+		if cerr != nil {
 			results[i] = batchFailure(i, internalBundleError(i, cerr))
 			continue
 		}
+		matches = append(matches, writes...)
 		results[i] = res
 	}
+	// Published together so a broker outage delays the batch once, not once per entry.
+	s.publishMatches(ctx, tenant.From(ctx), matches)
 	slog.Debug("processed batch bundle", "entries", len(entries))
 	return results
 }
@@ -829,6 +839,10 @@ func storeErrToBundleErr(err error) *BundleError {
 		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	case *UnsupportedParamError:
 		return &BundleError{HTTPStatus: 400, Code: "not-supported", Diagnostics: e.Error()}
+	case *TerminologyError:
+		return &BundleError{HTTPStatus: 400, Code: "not-supported", Diagnostics: e.Error()}
+	case SubscriptionInvalidError:
+		return &BundleError{HTTPStatus: 400, Code: "invalid", Diagnostics: e.Error()}
 	default:
 		return internalBundleError(0, err)
 	}

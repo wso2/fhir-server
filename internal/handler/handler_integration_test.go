@@ -36,11 +36,11 @@ import (
 
 // ─── Infrastructure ───────────────────────────────────────────────────────────
 
-func newRealServer(t *testing.T) *httptest.Server {
+func newRealServer(t *testing.T, opts ...func(*store.Store)) *httptest.Server {
 	t.Helper()
 	pool := testutil.MustSeededDB(t)
 	reg := testutil.MustRegistry(t, pool)
-	s := store.New(pool, reg)
+	s := store.New(pool, reg, opts...)
 	var ready atomic.Int32
 	ready.Store(1)
 	srv := httptest.NewServer(handler.NewRouter(s, pool, reg, "http://test-server/fhir/r4", &ready))
