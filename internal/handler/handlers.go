@@ -2135,7 +2135,7 @@ func ifNoneMatchHeader(r *http.Request) (string, bool) {
 func ifNoneMatchNotModified(header, versionID string) bool {
 	sawTag := false
 	sawStar := false
-	for _, part := range strings.Split(header, ",") {
+	for _, part := range splitEntityTags(header) {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -2150,6 +2150,24 @@ func ifNoneMatchNotModified(header, versionID string) bool {
 		}
 	}
 	return sawStar && !sawTag
+}
+
+// splitEntityTags splits an entity-tag list on commas outside quoted tags.
+func splitEntityTags(header string) []string {
+	var parts []string
+	start, quoted := 0, false
+	for i := 0; i < len(header); i++ {
+		switch header[i] {
+		case '"':
+			quoted = !quoted
+		case ',':
+			if !quoted {
+				parts = append(parts, header[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, header[start:])
 }
 
 // entityTagOpaque returns the version id inside an entity-tag. The weak

@@ -35,12 +35,14 @@ import (
 
 // BundleEntryRequest is one parsed entry of a transaction or batch Bundle.
 type BundleEntryRequest struct {
-	FullURL     string         // entry.fullUrl (e.g. "urn:uuid:…" or an absolute URL)
-	Resource    map[string]any // entry.resource (nil for GET/DELETE)
-	Method      string         // entry.request.method — GET, POST, PUT, PATCH, DELETE
-	URL         string         // entry.request.url — "Patient", "Patient/123", "Patient?name=x"
-	IfMatch     string         // entry.request.ifMatch — ETag, e.g. W/"2"
-	IfNoneExist string         // entry.request.ifNoneExist — conditional-create query
+	FullURL         string         // entry.fullUrl (e.g. "urn:uuid:…" or an absolute URL)
+	Resource        map[string]any // entry.resource (nil for GET/DELETE)
+	Method          string         // entry.request.method — GET, POST, PUT, PATCH, DELETE
+	URL             string         // entry.request.url — "Patient", "Patient/123", "Patient?name=x"
+	IfMatch         string         // entry.request.ifMatch — ETag, e.g. W/"2"
+	IfNoneExist     string         // entry.request.ifNoneExist — conditional-create query
+	IfNoneMatch     string         // entry.request.ifNoneMatch — conditional read
+	IfModifiedSince string         // entry.request.ifModifiedSince — conditional read, an instant
 }
 
 // BundleEntryResult is the outcome of processing one entry. It maps to a

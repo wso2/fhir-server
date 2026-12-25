@@ -378,3 +378,67 @@ func TestBundle_TrailingSlashAlsoRoutes(t *testing.T) {
 		t.Fatalf("trailing-slash POST did not route to bundle handler: status=%d called=%v", resp.Code, called)
 	}
 }
+
+func TestBundle_ConditionalReadEntries(t *testing.T) {
+	patient := map[string]any{
+		"resourceType": "Patient", "id": "1",
+		"meta": map[string]any{"versionId": "2", "lastUpdated": "2026-12-01T10:00:00Z"},
+	}
+	ms := &mockStore{
+		executeBundleFn: func(_ context.Context, _, _ string, entries []store.BundleEntryRequest) ([]store.BundleEntryResult, error) {
+			results := make([]store.BundleEntryResult, len(entries))
+			for i, e := range entries {
+				if strings.Contains(e.URL, "?") {
+					results[i] = store.BundleEntryResult{Status: "200 OK", Resource: map[string]any{"resourceType": "Bundle", "type": "searchset"}}
+					continue
+				}
+				results[i] = store.BundleEntryResult{Status: "200 OK", Resource: patient, ETag: `W/"2"`}
+			}
+			return results, nil
+		},
+	}
+	h := newRouter(ms)
+
+	cases := []struct {
+		name    string
+		request map[string]any
+		want    string
+	}{
+		{"current etag", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"2"`}, "304 Not Modified"},
+		{"older etag", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"1"`}, "200 OK"},
+		{"comma inside a quoted etag", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"old,2,other"`}, "200 OK"},
+		{"vread etag", map[string]any{"url": "Patient/1/_history/2", "ifNoneMatch": `"2"`}, "304 Not Modified"},
+		{"since after update", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:01Z"}, "304 Not Modified"},
+		{"since equal to lastUpdated", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:00Z"}, "304 Not Modified"},
+		{"since inside the update's second", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T10:00:00.100Z"}, "200 OK"},
+		{"since before update", map[string]any{"url": "Patient/1", "ifModifiedSince": "2026-12-01T09:59:59.900Z"}, "200 OK"},
+		{"etag wins over since", map[string]any{"url": "Patient/1", "ifNoneMatch": `W/"1"`, "ifModifiedSince": "2026-12-01T10:00:01Z"}, "200 OK"},
+		{"search ignores etag", map[string]any{"url": "Patient?name=x", "ifNoneMatch": "*"}, "200 OK"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.request["method"] = "GET"
+			resp := do(t, h, http.MethodPost, "/fhir/r4", map[string]any{
+				"resourceType": "Bundle",
+				"type":         "batch",
+				"entry":        []any{map[string]any{"request": tc.request}},
+			})
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
+			}
+			entry := decodeJSON(t, resp)["entry"].([]any)[0].(map[string]any)
+			response := entry["response"].(map[string]any)
+			if response["status"] != tc.want {
+				t.Errorf("entry status = %v, want %s", response["status"], tc.want)
+			}
+			if tc.want == "304 Not Modified" {
+				if entry["resource"] != nil {
+					t.Error("a 304 entry must not carry the resource")
+				}
+				if response["etag"] != `W/"2"` {
+					t.Errorf("etag = %v, want %s", response["etag"], `W/"2"`)
+				}
+			}
+		})
+	}
+}
