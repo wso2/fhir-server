@@ -3053,6 +3053,10 @@ func searchBandEnd(high time.Time, value string) time.Time {
 
 func expandDateStringForSearch(s string) (low, high time.Time, err error) {
 	s = strings.TrimSpace(s)
+	// FHIR dates have no year 0000, though Go parses it.
+	if strings.HasPrefix(s, "0000") {
+		return time.Time{}, time.Time{}, fmt.Errorf("invalid year in %q", s)
+	}
 	switch len(s) {
 	case 4:
 		t, e := time.ParseInLocation("2006", s, time.UTC)
