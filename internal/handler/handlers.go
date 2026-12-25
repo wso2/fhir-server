@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -149,14 +150,75 @@ func negotiatedFormat(r *http.Request) string {
 			return "json"
 		}
 	}
-	accept := strings.ToLower(r.Header.Get("Accept"))
-	switch {
-	case strings.Contains(accept, "application/fhir+xml") || strings.Contains(accept, "application/xml"):
-		return "xml"
-	case strings.Contains(accept, "turtle") || strings.Contains(accept, "application/fhir+ttl"):
-		return "turtle"
+	// Highest q per format; on a tie XML beats Turtle beats JSON, as before q-values were read.
+	q := map[string]float64{}
+	for _, part := range splitUnquoted(strings.ToLower(strings.Join(r.Header.Values("Accept"), ",")), ',') {
+		mt, params, _ := strings.Cut(part, ";")
+		mt = strings.TrimSpace(mt)
+		var f string
+		switch {
+		case strings.Contains(mt, "application/fhir+xml") || strings.Contains(mt, "application/xml"):
+			f = "xml"
+		case strings.Contains(mt, "turtle") || strings.Contains(mt, "application/fhir+ttl"):
+			f = "turtle"
+		case strings.Contains(mt, "json"):
+			f = "json"
+		case mt == "*/*" || mt == "application/*":
+			f = mt
+		default:
+			continue
+		}
+		if w := acceptWeight(params); w >= q[f] {
+			q[f] = w
+		}
 	}
-	return "json"
+	// The most specific entry covering JSON sets its weight, even when that weight is 0.
+	for _, k := range []string{"json", "application/*", "*/*"} {
+		if w, ok := q[k]; ok {
+			q["json"] = w
+			break
+		}
+	}
+	best, bestQ := "json", 0.0
+	for _, f := range []string{"xml", "turtle", "json"} {
+		if q[f] > bestQ {
+			best, bestQ = f, q[f]
+		}
+	}
+	return best
+}
+
+var qValue = regexp.MustCompile(`^(0(\.[0-9]{0,3})?|1(\.0{0,3})?)$`)
+
+// acceptWeight returns the q parameter of one Accept entry, 1 when it is absent or malformed.
+func acceptWeight(params string) float64 {
+	for _, p := range splitUnquoted(params, ';') {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(p), "q="); ok {
+			if qValue.MatchString(v) {
+				w, _ := strconv.ParseFloat(v, 64)
+				return w
+			}
+		}
+	}
+	return 1
+}
+
+// splitUnquoted splits s at sep, except inside quoted strings.
+func splitUnquoted(s string, sep byte) []string {
+	var parts []string
+	start, quoted := 0, false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case quoted && s[i] == '\\':
+			i++
+		case s[i] == '"':
+			quoted = !quoted
+		case !quoted && s[i] == sep:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
 }
 
 // writeFHIR writes a FHIR resource as JSON, XML, or Turtle depending on the
