@@ -293,6 +293,16 @@ curl -sS "http://localhost:9090/fhir/r4/Patient/_history" | jq        # one type
 curl -sS "http://localhost:9090/fhir/r4/_history" | jq                # whole server
 ```
 
+`_since`, `_count`, and `_page` apply at every scope, including instance history.
+`_since` is an RFC3339 instant and keeps versions recorded after it. `_count` sets
+the page size (default 20) and `_page` selects the page (default 1). The Bundle
+includes `self`, `first`, and `last` links, plus `next` or `previous` when another
+page exists.
+
+```bash title="Paged instance history"
+curl -sS "http://localhost:9090/fhir/r4/Patient/{id}/_history?_since=2020-01-01T00:00:00Z&_count=10&_page=1" | jq
+```
+
 A resource that was created then deleted has two versions, newest first:
 
 ```json title="Response"
