@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"math/big"
 	"slices"
@@ -148,7 +149,8 @@ func (s *Store) Search(ctx context.Context, sp SearchParams) (SearchResult, erro
 	b := s.newQueryBuilder(ctx, sp.ResourceType)
 	b.writeBase()
 
-	for rawKey, values := range sp.Params {
+	for _, rawKey := range slices.Sorted(maps.Keys(sp.Params)) {
+		values := sp.Params[rawKey]
 		if len(values) == 0 {
 			continue
 		}
