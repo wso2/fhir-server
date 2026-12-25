@@ -693,7 +693,15 @@ func appendReference(rs *RowSet, rt, rid, param string, vals []any, lastUpdated 
 			continue
 		}
 		ref := asString(m["reference"])
-		tType, tID := parseRefString(ref)
+		var tType, tID string
+		if ref != "" {
+			tType, tID = parseRefString(ref)
+		} else if inlineType, ok := m["resourceType"].(string); ok {
+			// The search parameter points at an inline resource rather than a
+			// Reference (Bundle composition/message use Bundle.entry[0].resource).
+			// Index it as ResourceType/id so chained searches resolve.
+			tType, tID = inlineType, asString(m["id"])
+		}
 
 		var idSys, idVal string
 		if id, ok := m["identifier"].(map[string]any); ok {
