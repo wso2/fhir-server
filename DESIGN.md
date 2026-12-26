@@ -699,6 +699,32 @@ evolves (currently up to v6: the write-amplification index diet at v5, RLS at v6
   an explicit DROP+recreate migration on already-provisioned databases — fresh installs
   get the lean form directly.
 
+The numeric equality covering indexes are included in fresh installs. For an
+existing database, run
+`psql "$DATABASE_URL" -X -f scripts/upgrade-numeric-search-indexes.sql` as the table
+owner, with the application's schema first on the search path. Searches return
+correct results before the upgrade, but `eq`/`ne` number and quantity searches
+read the heap for the exact value. The server logs a startup warning that lists
+the indexes still using the old definitions.
+
+Reapplying `schema.sql` or starting a server with `FHIR_CREATE_TABLES=true`
+(or `database.createTables: true`) does not replace the existing indexes. On a
+database that has not been upgraded the schema also skips `idx_sp_num_value`,
+so it is never built without `CONCURRENTLY` inside the schema transaction. The
+upgrade script creates it concurrently.
+
+The script builds replacements concurrently, swaps the names in a short
+transaction, then drops the old indexes concurrently. It can be re-run if
+interrupted. Allow disk space for both sets of indexes during the build.
+
+The B-tree range, recency and per-resource indexes used for `eq`/`ne` carry the
+stored value. Selective number queries can also seek on that value directly.
+For quantity and composite searches the GiST indexes include both inputs of
+the `numrange` expression, the exact value, the optional filters and the
+candidate ID and sort key. This lets PostgreSQL choose an index-only scan for
+narrow overlaps. The extra columns increase index size and write cost. Heap
+fetches still depend on the chosen plan and the visibility map.
+
 ---
 
 ## 17. Deliberate non-goals & known limitations

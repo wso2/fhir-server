@@ -20,8 +20,10 @@ package db_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
+	"github.com/wso2/fhir-server/internal/db"
 	"github.com/wso2/fhir-server/internal/testutil"
 )
 
@@ -70,6 +72,107 @@ func TestCreateTables_Idempotent(t *testing.T) {
 	err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM resources`).Scan(&n)
 	if err != nil {
 		t.Fatalf("query after table creation: %v", err)
+	}
+}
+
+// Check coverage directly. A small fixture can legitimately get a sequential
+// or bitmap scan even when the planner can use an index-only scan.
+func TestCreateTables_NumericEqualityIndexes(t *testing.T) {
+	pool := testutil.MustDB(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		indexes []string
+		columns []string
+	}{
+		{
+			[]string{"idx_sp_num_range", "idx_sp_num_high", "idx_sp_num_recent", "idx_sp_num_value"},
+			[]string{"value", "value_low", "value_high", "resource_id", "last_updated"},
+		},
+		{
+			[]string{"idx_sp_qty_raw", "idx_sp_qty_recent", "idx_sp_qty_range_gist"},
+			[]string{"value", "value_low", "value_high", "resource_id", "last_updated", "system", "code"},
+		},
+		{
+			[]string{"idx_sp_comp_tokqty_code_value", "idx_sp_comp_tokqty_recent", "idx_sp_comp_tokqty_range_gist"},
+			[]string{"value", "value_low", "value_high", "resource_id", "last_updated", "system", "code", "qty_system", "qty_code"},
+		},
+		{
+			[]string{"idx_sp_num_source", "idx_sp_qty_source", "idx_sp_comp_tokqty_source"},
+			[]string{"value", "value_low", "value_high", "resource_id"},
+		},
+	} {
+		for _, index := range tc.indexes {
+			var missing []string
+			err := pool.QueryRow(ctx, `SELECT ARRAY(
+				SELECT unnest($2::text[])
+				EXCEPT
+				SELECT attname::text FROM pg_attribute
+				WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+			)`, index, tc.columns).Scan(&missing)
+			if err != nil {
+				t.Fatalf("%s: %v", index, err)
+			}
+			if len(missing) > 0 {
+				t.Errorf("%s does not cover %v", index, missing)
+			}
+		}
+	}
+}
+
+// An existing database keeps its old numeric indexes because the schema uses
+// CREATE INDEX IF NOT EXISTS. Reapplying the schema must not build
+// idx_sp_num_value non-concurrently there, and the startup check must report
+// the indexes that still need the upgrade script.
+func TestCreateTables_OutdatedNumericIndexes(t *testing.T) {
+	pool := testutil.MustDB(t)
+	ctx := context.Background()
+
+	outdated, err := db.OutdatedNumericIndexes(ctx, pool)
+	if err != nil {
+		t.Fatalf("check fresh schema: %v", err)
+	}
+	if len(outdated) > 0 {
+		t.Fatalf("fresh schema reports outdated indexes %v", outdated)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		DROP INDEX idx_sp_num_value;
+		DROP INDEX idx_sp_num_range;
+		CREATE INDEX idx_sp_num_range ON sp_number (tenant_id, resource_type, param_name, value_low, value_high) INCLUDE (resource_id, last_updated);`); err != nil {
+		t.Fatalf("restore previous index definition: %v", err)
+	}
+	if err := db.CreateTables(ctx, pool); err != nil {
+		t.Fatalf("reapply schema: %v", err)
+	}
+	var exists bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('idx_sp_num_value') IS NOT NULL`).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	if exists {
+		t.Fatal("reapplying the schema built idx_sp_num_value on a database that has not been upgraded")
+	}
+	outdated, err = db.OutdatedNumericIndexes(ctx, pool)
+	if err != nil {
+		t.Fatalf("check previous schema: %v", err)
+	}
+	if !slices.Equal(outdated, []string{"idx_sp_num_range", "idx_sp_num_value"}) {
+		t.Fatalf("outdated indexes = %v, want idx_sp_num_range and idx_sp_num_value", outdated)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		DROP INDEX idx_sp_num_range;
+		CREATE INDEX idx_sp_num_range ON sp_number (tenant_id, resource_type, param_name, value_low, value_high) INCLUDE (resource_id, last_updated, value);`); err != nil {
+		t.Fatalf("upgrade range index: %v", err)
+	}
+	if err := db.CreateTables(ctx, pool); err != nil {
+		t.Fatalf("reapply schema after upgrade: %v", err)
+	}
+	outdated, err = db.OutdatedNumericIndexes(ctx, pool)
+	if err != nil {
+		t.Fatalf("check upgraded schema: %v", err)
+	}
+	if len(outdated) > 0 {
+		t.Fatalf("upgraded schema reports outdated indexes %v", outdated)
 	}
 }
 

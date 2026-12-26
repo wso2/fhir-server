@@ -59,6 +59,19 @@ Likewise, a version with `$export` adds `export_jobs`, `export_files`, `export_q
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE export_jobs, export_files, export_queue, export_tasks TO fhir_app;
 ```
 
+When upgrading an existing database to a version with the numeric equality covering indexes, run
+the upgrade script as the table owner. Reapplying `internal/db/schema.sql` or starting with
+`FHIR_CREATE_TABLES=true` does not replace indexes that already exist. The script builds the new
+indexes concurrently, so writes continue during the upgrade. Allow disk space for both sets of
+indexes while it runs:
+
+```bash
+psql "$DATABASE_URL" -X -f scripts/upgrade-numeric-search-indexes.sql
+```
+
+Until the script runs, number and quantity searches return correct results but read more table
+pages, and the server logs a warning listing the indexes that still need the upgrade.
+
 ## Network and identity boundary
 
 The FHIR server handles FHIR resources and tenant-scoped storage. Deploy an API gateway, service mesh, or equivalent enforcement point for:
