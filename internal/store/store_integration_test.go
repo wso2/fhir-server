@@ -1424,6 +1424,48 @@ func TestSearch_Filter(t *testing.T) {
 	if res.Total != 1 {
 		t.Errorf("gender ne female: expected 1 (male), got %d", res.Total)
 	}
+
+	// 'and' binds tighter than 'or', and parentheses group.
+	for _, tc := range []struct {
+		filter string
+		want   int
+	}{
+		{"gender eq male or gender eq female and active eq false", 2},
+		{"gender eq female and active eq false or gender eq male", 2},
+		{"gender eq male or (gender eq female and active eq false)", 2},
+		{"(gender eq male or gender eq female) and active eq true", 2},
+		{"(gender eq male)", 1},
+		{"((gender eq male))", 1},
+	} {
+		res, err = s.Search(ctx, store.SearchParams{
+			ResourceType: "Patient",
+			Params:       map[string][]string{"_filter": {tc.filter}},
+		})
+		if err != nil {
+			t.Fatalf("_filter %q: %v", tc.filter, err)
+		}
+		if res.Total != tc.want {
+			t.Errorf("_filter %q: expected %d, got %d", tc.filter, tc.want, res.Total)
+		}
+	}
+
+	// Malformed expressions fail instead of dropping part of the filter.
+	for _, filter := range []string{
+		"gender eq male or",
+		"(gender eq male",
+		"gender eq male)",
+		"gender xx male",
+		"gender eq male and and active eq true",
+	} {
+		_, err = s.Search(ctx, store.SearchParams{
+			ResourceType: "Patient",
+			Params:       map[string][]string{"_filter": {filter}},
+		})
+		var unsup *store.UnsupportedParamError
+		if !errors.As(err, &unsup) {
+			t.Errorf("_filter %q: expected UnsupportedParamError, got %v", filter, err)
+		}
+	}
 }
 
 func TestSearch_Pagination(t *testing.T) {
