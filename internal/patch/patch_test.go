@@ -16,7 +16,10 @@
 
 package patch
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func doc() map[string]any {
 	return map[string]any{
@@ -125,7 +128,7 @@ func TestFHIRPatch_Replace(t *testing.T) {
 			},
 		}},
 	}
-	out, err := ApplyFHIRPatch(doc(), params)
+	out, err := ApplyFHIRPatch(doc(), params, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +181,7 @@ func TestFHIRPatch_Move(t *testing.T) {
 			map[string]any{"family": "Jones"},
 		},
 	}
-	out, err := ApplyFHIRPatch(d, params)
+	out, err := ApplyFHIRPatch(d, params, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +213,7 @@ func TestFHIRPatch_Insert(t *testing.T) {
 		"id":           "p1",
 		"name":         []any{map[string]any{"family": "Smith"}},
 	}
-	out, err := ApplyFHIRPatch(d, params)
+	out, err := ApplyFHIRPatch(d, params, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +237,7 @@ func TestFHIRPatch_Delete(t *testing.T) {
 			},
 		}},
 	}
-	out, err := ApplyFHIRPatch(doc(), params)
+	out, err := ApplyFHIRPatch(doc(), params, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +280,7 @@ func TestFHIRPatch_ReplaceRelativePath(t *testing.T) {
 			},
 		}},
 	}
-	out, err := ApplyFHIRPatch(doc(), params)
+	out, err := ApplyFHIRPatch(doc(), params, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +304,7 @@ func TestFhirPathToPointer(t *testing.T) {
 		{"extension[0].url", "/extension/0/url"},
 		{"active", "/active"},
 		{"Patient.active", "/active"},
+		{"Patient", ""},
 	}
 	for _, c := range cases {
 		if got := fhirPathToPointer(c.path, "Patient"); got != c.want {
@@ -326,7 +330,7 @@ func TestFHIRPatch_DeleteNestedArrayElement(t *testing.T) {
 		"resourceType": "Patient",
 		"name":         []any{map[string]any{"given": []any{"Alice", "Beth"}}},
 	}
-	out, err := ApplyFHIRPatch(d, params)
+	out, err := ApplyFHIRPatch(d, params, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,5 +371,128 @@ func TestJSONPatch_Test_PresentNull(t *testing.T) {
 	})
 	if err != nil {
 		t.Errorf("test on a present null should pass: %v", err)
+	}
+}
+
+func fhirOp(parts ...any) map[string]any {
+	return map[string]any{
+		"resourceType": "Parameters",
+		"parameter":    []any{map[string]any{"name": "operation", "part": parts}},
+	}
+}
+
+func TestFHIRPatch_AddByName(t *testing.T) {
+	base := func() map[string]any {
+		return map[string]any{
+			"resourceType": "Patient",
+			"gender":       "female",
+			"name":         []any{map[string]any{"family": "Smith"}},
+		}
+	}
+	cases := []struct {
+		label, path, name string
+		value             map[string]any
+		want              map[string]any // nil when the patch must fail
+	}{
+		{"new element", "Patient", "birthDate", map[string]any{"name": "value", "valueDate": "1930-01-01"},
+			map[string]any{"resourceType": "Patient", "gender": "female", "birthDate": "1930-01-01",
+				"name": []any{map[string]any{"family": "Smith"}}}},
+		{"nested element", "Patient.name[0]", "text", map[string]any{"name": "value", "valueString": "Ann Smith"},
+			map[string]any{"resourceType": "Patient", "gender": "female",
+				"name": []any{map[string]any{"family": "Smith", "text": "Ann Smith"}}}},
+		{"append to a list", "Patient", "name", map[string]any{"name": "value", "valueHumanName": map[string]any{"family": "Jones"}},
+			map[string]any{"resourceType": "Patient", "gender": "female",
+				"name": []any{map[string]any{"family": "Smith"}, map[string]any{"family": "Jones"}}}},
+		{"existing single element", "Patient", "gender", map[string]any{"name": "value", "valueCode": "male"}, nil},
+		{"missing value", "Patient", "contact", map[string]any{"name": "value"}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.label, func(t *testing.T) {
+			out, err := ApplyFHIRPatch(base(), fhirOp(
+				map[string]any{"name": "type", "valueCode": "add"},
+				map[string]any{"name": "path", "valueString": c.path},
+				map[string]any{"name": "name", "valueString": c.name},
+				c.value,
+			), nil)
+			if c.want == nil {
+				if err == nil {
+					t.Fatalf("want an error, got %v", out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(out, c.want) {
+				t.Errorf("got %v, want %v", out, c.want)
+			}
+		})
+	}
+}
+
+func TestFHIRPatch_AddRepeatingTwice(t *testing.T) {
+	add := func(name, value string) any {
+		return map[string]any{"name": "operation", "part": []any{
+			map[string]any{"name": "type", "valueCode": "add"},
+			map[string]any{"name": "path", "valueString": "Patient.name[0]"},
+			map[string]any{"name": "name", "valueString": name},
+			map[string]any{"name": "value", "valueString": value},
+		}}
+	}
+	repeats := func(_ map[string]any, path []string) bool {
+		return reflect.DeepEqual(path, []string{"name", "0", "given"})
+	}
+	d := map[string]any{"resourceType": "Patient", "name": []any{map[string]any{}}}
+	params := map[string]any{"resourceType": "Parameters", "parameter": []any{
+		add("given", "Ann"), add("given", "Marie"), add("family", "Smith"),
+	}}
+	out, err := ApplyFHIRPatch(d, params, repeats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []any{map[string]any{"given": []any{"Ann", "Marie"}, "family": "Smith"}}
+	if !reflect.DeepEqual(out["name"], want) {
+		t.Errorf("name: got %v, want %v", out["name"], want)
+	}
+}
+
+func TestFHIRPatch_MoveDestination(t *testing.T) {
+	cases := []struct {
+		label, path         string
+		source, destination any
+		want                []any // nil when the patch must fail
+	}{
+		{"positions", "Patient.name", float64(2), float64(0), []any{"C", "A", "B"}},
+		{"positions from XML", "Patient.name", "2", "0", []any{"C", "A", "B"}},
+		{"path source", "Patient.name", "Patient.name[2]", "0", []any{"C", "A", "B"}},
+		{"path source, indexed path", "Patient.name[0]", "Patient.name[2]", nil, []any{"C", "A", "B"}},
+		{"no destination", "Patient.name", float64(2), nil, nil},
+		{"path source, no destination", "Patient.name", "Patient.name[2]", nil, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.label, func(t *testing.T) {
+			parts := []any{
+				map[string]any{"name": "type", "valueCode": "move"},
+				map[string]any{"name": "path", "valueString": c.path},
+				map[string]any{"name": "source", "valueInteger": c.source},
+			}
+			if c.destination != nil {
+				parts = append(parts, map[string]any{"name": "destination", "valueInteger": c.destination})
+			}
+			d := map[string]any{"resourceType": "Patient", "name": []any{"A", "B", "C"}}
+			out, err := ApplyFHIRPatch(d, fhirOp(parts...), nil)
+			if c.want == nil {
+				if err == nil {
+					t.Fatalf("want an error, got %v", out["name"])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(out["name"], c.want) {
+				t.Errorf("name: got %v, want %v", out["name"], c.want)
+			}
+		})
 	}
 }

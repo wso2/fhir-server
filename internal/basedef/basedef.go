@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 
 	"github.com/jackc/pgx/v5"
@@ -197,6 +198,25 @@ func decode() ([]def, error) {
 		return nil, errors.New("embedded bundle contained no base resource definitions")
 	}
 	return defs, nil
+}
+
+var shippedResources = sync.OnceValue(func() map[string]*validate.Profile {
+	defs, err := decode()
+	if err != nil {
+		slog.Error("decode embedded resource bundle", "err", err)
+	}
+	out := make(map[string]*validate.Profile, len(defs))
+	for _, d := range defs {
+		out[d.resourceType] = validate.Compile(d.sd)
+	}
+	return out
+})
+
+// Resource returns the shipped base definition of a resource type, or nil when
+// there is none. It works without the base_definitions table, which stays empty
+// when base validation is disabled.
+func Resource(resourceType string) *validate.Profile {
+	return shippedResources()[resourceType]
 }
 
 // Cache provides concurrency-safe, memoized lookup of base StructureDefinitions

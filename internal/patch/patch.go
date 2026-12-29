@@ -28,9 +28,9 @@
 //
 // Content-Type: application/fhir+json (resourceType = "Parameters")
 // Each parameter named "operation" has parts: type (add|delete|replace|move|
-// insert|reorder), path (FHIRPath), and optionally name/value/index.
-// This implementation supports: replace (simple path, scalar value),
-// add (append to array or set scalar), delete.
+// insert|reorder), path (FHIRPath), and optionally
+// name/value/index/source/destination. Paths are limited to simple element
+// paths with [n] indexers.
 package patch
 
 import (
@@ -113,8 +113,9 @@ func ApplyJSONPatch(doc map[string]any, ops []map[string]any) (map[string]any, e
 }
 
 // ApplyFHIRPatch applies FHIR Patch operations (from a Parameters resource body)
-// to doc. Supported operation types: replace, add, delete.
-func ApplyFHIRPatch(doc map[string]any, params map[string]any) (map[string]any, error) {
+// to doc. Supported operation types: replace, add, delete. repeats reports
+// whether the element at path in the resource may repeat; nil means unknown.
+func ApplyFHIRPatch(doc map[string]any, params map[string]any, repeats func(resource map[string]any, path []string) bool) (map[string]any, error) {
 	if rt, _ := params["resourceType"].(string); rt != "Parameters" {
 		return nil, fmt.Errorf("FHIR Patch body must be a Parameters resource, got %q", rt)
 	}
@@ -152,6 +153,21 @@ func ApplyFHIRPatch(doc map[string]any, params map[string]any) (map[string]any, 
 			}
 		case "add":
 			val := fhirParamValue(parts)
+			if val == nil {
+				return nil, fmt.Errorf("FHIR Patch add %s: missing value", path)
+			}
+			// path is the parent element and name the element to add to it.
+			if name, _ := parts["name"].(string); name != "" {
+				ptr += "/" + name
+				if existing, err := jsonPatchGet(result, ptr); err == nil {
+					if _, isArr := existing.([]any); !isArr {
+						return nil, fmt.Errorf("FHIR Patch add %s: %s already exists", path, name)
+					}
+					ptr += "/-"
+				} else if keys, err := parsePointer(ptr); err == nil && repeats != nil && repeats(result, keys) {
+					val = []any{val}
+				}
+			}
 			if err := jsonPatchAdd(result, ptr, val); err != nil {
 				return nil, fmt.Errorf("FHIR Patch add %s: %w", path, err)
 			}
@@ -169,6 +185,9 @@ func ApplyFHIRPatch(doc map[string]any, params map[string]any) (map[string]any, 
 					return nil, fmt.Errorf("FHIR Patch move: missing source part")
 				}
 				srcPtr = fhirPathToPointer(sv, resourceType)
+				if n, ok := intPart(sv); ok {
+					srcPtr = fmt.Sprintf("%s/%d", ptr, n)
+				}
 			case float64:
 				srcPtr = fmt.Sprintf("%s/%d", ptr, int(sv))
 			default:
@@ -181,13 +200,18 @@ func ApplyFHIRPatch(doc map[string]any, params map[string]any) (map[string]any, 
 			if err := jsonPatchRemove(result, srcPtr); err != nil {
 				return nil, fmt.Errorf("FHIR Patch move remove %s: %w", srcPtr, err)
 			}
-			// Destination: if parts["index"] is an integer, use ptr/index;
-			// otherwise treat ptr as the full destination path.
+			// Destination: an integer parts["destination"] (or "index") gives
+			// ptr/index; otherwise treat ptr as the full destination path.
 			dstPtr := ptr
-			if dstIdxRaw, ok := parts["index"]; ok {
-				switch v := dstIdxRaw.(type) {
-				case float64:
-					dstPtr = fmt.Sprintf("%s/%d", ptr, int(v))
+			dst, ok := parts["destination"]
+			if !ok {
+				dst = parts["index"]
+			}
+			if n, ok := intPart(dst); ok {
+				dstPtr = fmt.Sprintf("%s/%d", ptr, n)
+			} else if cur, err := jsonPatchGet(result, ptr); err == nil {
+				if _, isArr := cur.([]any); isArr {
+					return nil, fmt.Errorf("FHIR Patch move %s: missing destination", path)
 				}
 			}
 			if err := jsonPatchAdd(result, dstPtr, val); err != nil {
@@ -492,15 +516,30 @@ func fhirParamValue(parts map[string]any) any {
 	return parts["value"]
 }
 
+// intPart reads an integer part, which arrives as a string from an XML body.
+func intPart(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int(x), true
+	case string:
+		n, err := strconv.Atoi(x)
+		return n, err == nil
+	}
+	return 0, false
+}
+
 // fhirPathToPointer converts a simple FHIRPath to a JSON Pointer by:
 //   - stripping the resource type prefix when it matches resourceType
 //     (Patient.active → /active); relative paths keep every segment
-//     (name[0].family → /name/0/family)
+//     (name[0].family → /name/0/family); the resource type alone is the root
 //   - converting dots to slashes
 //   - converting [n] array indexers to /n
 //
 // This is an approximation; full FHIRPath semantics are not supported.
 func fhirPathToPointer(path, resourceType string) string {
+	if path == resourceType {
+		return "" // the resource itself
+	}
 	// Strip resource-type prefix if present.
 	if resourceType != "" {
 		path = strings.TrimPrefix(path, resourceType+".")

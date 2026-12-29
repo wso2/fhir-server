@@ -292,25 +292,69 @@ func (p *Profile) coerceValue(val any, info *elemInfo, choiceType, childSD strin
 			return nv
 		}
 	case map[string]any:
-		switch {
-		case len(info.types) == 0 && info.contentRef != "":
-			p.coerceObject(v, info.contentRef, lookup, depth+1)
-		case typeCode == "BackboneElement" || typeCode == "Element":
-			p.coerceObject(v, childSD, lookup, depth+1)
-		case lookup == nil:
-		case typeCode == "Resource" || typeCode == "DomainResource":
-			if rt, _ := v["resourceType"].(string); rt != "" {
-				if sub := lookup(rt); sub != nil {
-					sub.coerceObject(v, rt, lookup, depth+1)
-				}
-			}
-		default:
-			if dt := lookup(typeCode); dt != nil {
-				dt.coerceObject(v, typeCode, lookup, depth+1)
-			}
+		if sub, path := p.childProfile(v, info, typeCode, childSD, lookup); sub != nil {
+			sub.coerceObject(v, path, lookup, depth+1)
 		}
 	}
 	return val
+}
+
+// childProfile returns the profile and SD path that describe the children of
+// val, or a nil profile when they are unknown.
+func (p *Profile) childProfile(val map[string]any, info *elemInfo, typeCode, childSD string, lookup Lookup) (*Profile, string) {
+	switch {
+	case len(info.types) == 0 && info.contentRef != "":
+		return p, info.contentRef
+	case typeCode == "BackboneElement" || typeCode == "Element":
+		return p, childSD
+	case typeCode == "Resource" || typeCode == "DomainResource":
+		typeCode, _ = val["resourceType"].(string)
+	}
+	if lookup == nil || typeCode == "" {
+		return nil, ""
+	}
+	return lookup(typeCode), typeCode
+}
+
+// Repeats reports whether the element at path in resource, such as name, 0,
+// given, is declared as repeating. An unknown element does not repeat.
+func (p *Profile) Repeats(resource map[string]any, path []string, lookup Lookup) bool {
+	if p == nil {
+		return false
+	}
+	sdPath := p.rootType
+	for p != nil && len(path) > 0 {
+		key := path[0]
+		info, choiceType, choiceBase := resolveElement(p, sdPath, key)
+		if info == nil {
+			return false
+		}
+		if len(path) == 1 {
+			return info.repeats
+		}
+		val := resource[key]
+		path = path[1:]
+		if arr, ok := val.([]any); ok {
+			i, err := strconv.Atoi(path[0])
+			if err != nil || i < 0 || i >= len(arr) {
+				return false
+			}
+			val, path = arr[i], path[1:]
+		}
+		child, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		typeCode, childSD := choiceType, sdPath+"."+key
+		if choiceType == "" {
+			typeCode = firstType(info)
+		} else {
+			childSD = sdPath + "." + choiceBase + "[x]"
+		}
+		p, sdPath = p.childProfile(child, info, typeCode, childSD, lookup)
+		resource = child
+	}
+	return false
 }
 
 func coercePrimitive(fhirType, raw string) (any, bool) {
