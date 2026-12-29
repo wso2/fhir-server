@@ -1033,14 +1033,20 @@ func (h *fhirHandler) fhirPatch(w http.ResponseWriter, r *http.Request, rt, id s
 		handleError(w, r, err)
 		return
 	}
-	patched, err := patch.ApplyFHIRPatch(resource, params)
+	prof, err := h.baseDefs.Lookup(r.Context(), rt)
+	if err != nil {
+		handleError(w, r, err)
+		return
+	}
+	patched, err := patch.ApplyFHIRPatch(resource, params, func(res map[string]any, path []string) bool {
+		if prof == nil {
+			prof = basedef.Resource(rt) // the table is empty when base validation is off
+		}
+		return prof.Repeats(res, path, h.typeLookup(r.Context()))
+	})
 	if err != nil {
 		operationOutcome(w, http.StatusUnprocessableEntity, "error", "invalid", "FHIR Patch failed: "+err.Error())
 		return
-	}
-	// Store a first entry added to a repeating element as a list.
-	if prof, err := h.baseDefs.Lookup(r.Context(), rt); err == nil {
-		prof.CoercePrimitives(patched, h.typeLookup(r.Context()))
 	}
 	patched["id"] = id
 	patched["resourceType"] = rt

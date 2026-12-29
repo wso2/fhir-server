@@ -179,9 +179,6 @@ func TestIntegration_BaseValidation_ValidateOperation(t *testing.T) {
 }
 
 func TestIntegration_FHIRPatch_AddByName(t *testing.T) {
-	srv := baseValidationServer(t)
-	id, _ := iCreate(t, srv, "Patient", map[string]any{"resourceType": "Patient", "gender": "female"})
-
 	add := func(name string, value map[string]any) map[string]any {
 		return map[string]any{"name": "operation", "part": []any{
 			map[string]any{"name": "type", "valueCode": "add"},
@@ -190,22 +187,51 @@ func TestIntegration_FHIRPatch_AddByName(t *testing.T) {
 			value,
 		}}
 	}
+	phone := func(number string) map[string]any {
+		return map[string]any{"name": "value", "valueContactPoint": map[string]any{"value": number}}
+	}
+	for label, newServer := range map[string]func(*testing.T) *httptest.Server{
+		"definitions loaded":     func(t *testing.T) *httptest.Server { return baseValidationServer(t) },
+		"definitions not loaded": newRealServer,
+	} {
+		t.Run(label, func(t *testing.T) {
+			srv := newServer(t)
+			id, _ := iCreate(t, srv, "Patient", map[string]any{"resourceType": "Patient", "gender": "female"})
+			resp := iDo(t, srv, http.MethodPatch, "/fhir/r4/Patient/"+id, map[string]any{
+				"resourceType": "Parameters",
+				"parameter": []any{
+					add("birthDate", map[string]any{"name": "value", "valueDate": "1930-01-01"}),
+					add("telecom", phone("555-0100")),
+					add("telecom", phone("555-0101")),
+				},
+			})
+			got := iJSON(t, resp)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("want 200, got %d: %v", resp.StatusCode, got)
+			}
+			if got["birthDate"] != "1930-01-01" {
+				t.Errorf("birthDate: got %v", got["birthDate"])
+			}
+			if telecom, _ := got["telecom"].([]any); len(telecom) != 2 {
+				t.Errorf("telecom: got %v, want a list with two entries", got["telecom"])
+			}
+		})
+	}
+}
+
+func TestIntegration_FHIRPatch_LeavesOtherElements(t *testing.T) {
+	srv := baseValidationServer(t, handler.Options{DisableBaseValidation: true})
+	id, _ := iCreate(t, srv, "Patient", map[string]any{"resourceType": "Patient", "active": "false", "gender": "female"})
 	resp := iDo(t, srv, http.MethodPatch, "/fhir/r4/Patient/"+id, map[string]any{
 		"resourceType": "Parameters",
-		"parameter": []any{
-			add("birthDate", map[string]any{"name": "value", "valueDate": "1930-01-01"}),
-			add("telecom", map[string]any{"name": "value", "valueContactPoint": map[string]any{"value": "555-0100"}}),
-		},
+		"parameter": []any{map[string]any{"name": "operation", "part": []any{
+			map[string]any{"name": "type", "valueCode": "replace"},
+			map[string]any{"name": "path", "valueString": "Patient.gender"},
+			map[string]any{"name": "value", "valueCode": "male"},
+		}}},
 	})
 	got := iJSON(t, resp)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("want 200, got %d: %v", resp.StatusCode, got)
-	}
-	if got["birthDate"] != "1930-01-01" {
-		t.Errorf("birthDate: got %v", got["birthDate"])
-	}
-	telecom, _ := got["telecom"].([]any)
-	if len(telecom) != 1 {
-		t.Errorf("telecom: got %v, want a list with one entry", got["telecom"])
+	if got["gender"] != "male" || got["active"] != "false" {
+		t.Errorf("want only gender changed, got gender=%v active=%v (%T)", got["gender"], got["active"], got["active"])
 	}
 }

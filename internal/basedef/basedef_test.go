@@ -122,3 +122,13 @@ func baseTypesInBundle(t *testing.T) map[string]bool {
 	}
 	return want
 }
+
+func TestResource_ShippedDefinition(t *testing.T) {
+	patient := Resource("Patient")
+	if !patient.Repeats(nil, []string{"telecom"}, Datatype) || patient.Repeats(nil, []string{"birthDate"}, Datatype) {
+		t.Error("Patient: telecom should repeat and birthDate should not")
+	}
+	if Resource("NoSuchType") != nil {
+		t.Error("an unknown resource type should be nil")
+	}
+}

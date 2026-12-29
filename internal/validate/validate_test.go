@@ -16,7 +16,10 @@
 
 package validate
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func minSD(resourceType string, elements []map[string]any) map[string]any {
 	rawEls := make([]any, len(elements))
@@ -206,6 +209,53 @@ func TestCoercePrimitives_WrapsSingleRepeatingElements(t *testing.T) {
 	}
 	if issues := p.CheckTypes(resource, lookup); len(issues) != 0 {
 		t.Errorf("expected no type issues after coercion, got %v", issues)
+	}
+}
+
+func TestRepeats(t *testing.T) {
+	repeating := func(path, code string) map[string]any {
+		el := typedEl(path, code)
+		el["max"] = "*"
+		return el
+	}
+	profiles := map[string]*Profile{
+		"Patient": Compile(minSD("Patient", []map[string]any{
+			typedEl("Patient.birthDate", "date"),
+			typedEl("Patient.maritalStatus", "CodeableConcept"),
+			repeating("Patient.name", "HumanName"),
+			repeating("Patient.contact", "BackboneElement"),
+			repeating("Patient.contact.telecom", "ContactPoint"),
+			repeating("Patient.contained", "Resource"),
+		})),
+		"HumanName": Compile(minSD("HumanName", []map[string]any{
+			typedEl("HumanName.family", "string"),
+			repeating("HumanName.given", "string"),
+		})),
+	}
+	lookup := func(typeName string) *Profile { return profiles[typeName] }
+	resource := map[string]any{
+		"resourceType": "Patient",
+		"name":         []any{map[string]any{"family": "Smith"}},
+		"contact":      []any{map[string]any{}},
+		"contained":    []any{map[string]any{"resourceType": "Patient"}},
+	}
+	for path, want := range map[string]bool{
+		"name":                true,
+		"birthDate":           false,
+		"name/0/given":        true,
+		"name/0/family":       false,
+		"contact/0/telecom":   true,
+		"contained/0/name":    true,
+		"name/3/given":        false,
+		"maritalStatus/given": false,
+		"unknown":             false,
+	} {
+		if got := profiles["Patient"].Repeats(resource, strings.Split(path, "/"), lookup); got != want {
+			t.Errorf("Repeats(%s) = %v, want %v", path, got, want)
+		}
+	}
+	if (*Profile)(nil).Repeats(resource, []string{"name"}, lookup) {
+		t.Error("a nil profile knows no repeating elements")
 	}
 }
 
