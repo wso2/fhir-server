@@ -302,7 +302,7 @@ CREATE INDEX IF NOT EXISTS idx_sp_str_source        ON sp_string (tenant_id, res
 
 -- ─── sp_token ────────────────────────────────────────────────────────────────
 -- FHIR token search parameters (CodeableConcept, Coding, Identifier, code, boolean).
--- display supports the :text modifier (match on the human label).
+-- display supports the :text modifier (Coding.display and CodeableConcept.text).
 -- last_updated is a denormalised copy of resources.last_updated, set at index
 -- time, so idx_sp_tok_recent can walk newest-first for a code without a
 -- resources lookup.
