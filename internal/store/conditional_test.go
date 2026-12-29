@@ -16,7 +16,10 @@
 
 package store
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestIfNoneExistQuery(t *testing.T) {
 	for _, in := range []string{
@@ -43,5 +46,49 @@ func TestIfNoneExistQuery(t *testing.T) {
 		if _, err := IfNoneExistQuery(in); err == nil {
 			t.Errorf("IfNoneExistQuery(%q): want an error", in)
 		}
+	}
+}
+
+func TestConditionalLockKey_Stable(t *testing.T) {
+	a, err := conditionalLockKey("default", "Patient", "name=Ada&identifier=http://hospital.example|MRN-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reordered parameters and a percent-encoded "|" are the same lock.
+	b, err := conditionalLockKey("default", "Patient", "identifier=http://hospital.example%7CMRN-123&name=Ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != b {
+		t.Fatalf("reordered query changed the lock key:\n%q\n%q", a, b)
+	}
+	// Repeated values sort too.
+	c, err := conditionalLockKey("default", "Patient", "identifier=b|2&identifier=a|1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := conditionalLockKey("default", "Patient", "identifier=a|1&identifier=b|2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c != d {
+		t.Fatalf("reordered repeated values changed the lock key:\n%q\n%q", c, d)
+	}
+	otherTenant, err := conditionalLockKey("other", "Patient", "identifier=a|1&identifier=b|2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherTenant == c {
+		t.Fatal("tenant is not part of the lock key")
+	}
+	otherType, err := conditionalLockKey("default", "Observation", "identifier=a|1&identifier=b|2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherType == c {
+		t.Fatal("resource type is not part of the lock key")
+	}
+	if !strings.Contains(a, "default") || !strings.Contains(a, "Patient") {
+		t.Fatalf("lock key %q should include tenant and resource type", a)
 	}
 }

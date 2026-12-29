@@ -45,6 +45,10 @@ type StoreAPI interface {
 	Search(ctx context.Context, sp store.SearchParams) (store.SearchResult, error)
 	LastN(ctx context.Context, params map[string][]string, maxN int) (store.SearchResult, error)
 	ConditionalMatch(ctx context.Context, resourceType, rawQuery string) (string, int, error)
+	// ConditionalCreate matches rawQuery and inserts body in one transaction.
+	// created is false when an existing resource is returned. beforeCreate runs
+	// only when nothing matches, before the insert; returning an error skips it.
+	ConditionalCreate(ctx context.Context, resourceType, rawQuery string, body map[string]any, beforeCreate func() error) (map[string]any, bool, error)
 	FetchReferences(ctx context.Context, resourceType, resourceID string, reverse bool) ([]map[string]any, error)
 	SyncSearchParameter(ctx context.Context, body map[string]any) error
 	DeleteSearchParameter(ctx context.Context, resourceID string) error
