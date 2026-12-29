@@ -177,3 +177,35 @@ func TestIntegration_BaseValidation_ValidateOperation(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestIntegration_FHIRPatch_AddByName(t *testing.T) {
+	srv := baseValidationServer(t)
+	id, _ := iCreate(t, srv, "Patient", map[string]any{"resourceType": "Patient", "gender": "female"})
+
+	add := func(name string, value map[string]any) map[string]any {
+		return map[string]any{"name": "operation", "part": []any{
+			map[string]any{"name": "type", "valueCode": "add"},
+			map[string]any{"name": "path", "valueString": "Patient"},
+			map[string]any{"name": "name", "valueString": name},
+			value,
+		}}
+	}
+	resp := iDo(t, srv, http.MethodPatch, "/fhir/r4/Patient/"+id, map[string]any{
+		"resourceType": "Parameters",
+		"parameter": []any{
+			add("birthDate", map[string]any{"name": "value", "valueDate": "1930-01-01"}),
+			add("telecom", map[string]any{"name": "value", "valueContactPoint": map[string]any{"value": "555-0100"}}),
+		},
+	})
+	got := iJSON(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("want 200, got %d: %v", resp.StatusCode, got)
+	}
+	if got["birthDate"] != "1930-01-01" {
+		t.Errorf("birthDate: got %v", got["birthDate"])
+	}
+	telecom, _ := got["telecom"].([]any)
+	if len(telecom) != 1 {
+		t.Errorf("telecom: got %v, want a list with one entry", got["telecom"])
+	}
+}

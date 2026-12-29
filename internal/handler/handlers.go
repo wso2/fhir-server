@@ -1038,6 +1038,10 @@ func (h *fhirHandler) fhirPatch(w http.ResponseWriter, r *http.Request, rt, id s
 		operationOutcome(w, http.StatusUnprocessableEntity, "error", "invalid", "FHIR Patch failed: "+err.Error())
 		return
 	}
+	// Store a first entry added to a repeating element as a list.
+	if prof, err := h.baseDefs.Lookup(r.Context(), rt); err == nil {
+		prof.CoercePrimitives(patched, h.typeLookup(r.Context()))
+	}
 	patched["id"] = id
 	patched["resourceType"] = rt
 	updated, err := h.store.Update(r.Context(), rt, id, patched, -1)

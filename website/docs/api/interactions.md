@@ -243,6 +243,9 @@ curl -i -X PATCH "http://localhost:9090/fhir/r4/Patient/{id}" \
   }'
 ```
 
+For `add`, `path` is the parent element and `name` is the element to add, for example `Patient` and
+`birthDate`. For `move`, `path` is the list and `source` and `destination` are positions in it.
+
 All four return `200 OK` with the patched resource and its new `ETag`:
 
 ```json title="Response"
