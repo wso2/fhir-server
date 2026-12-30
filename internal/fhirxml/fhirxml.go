@@ -113,7 +113,8 @@ func encodeElement(enc *xml.Encoder, name string, value any, isRoot bool) error 
 	switch v := value.(type) {
 	case map[string]any:
 		// A nested resource (contained, Bundle.entry.resource, ...) sits inside an element named after its type.
-		if rt, _ := v["resourceType"].(string); rt != "" && rt != name {
+		rt, _ := v["resourceType"].(string)
+		if rt != "" && rt != name {
 			enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: name}})
 			if err := encodeElement(enc, rt, v, false); err != nil {
 				return err
@@ -125,14 +126,23 @@ func encodeElement(enc *xml.Encoder, name string, value any, isRoot bool) error 
 		if isRoot {
 			start.Attr = []xml.Attr{{Name: xml.Name{Local: "xmlns"}, Value: fhirNS}}
 		}
+		// Extension.url and an element's id are attributes; a resource's id is an element.
+		isExtension := name == "extension" || name == "modifierExtension"
+		id, hasID := v["id"].(string)
+		if hasID && rt == "" {
+			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "id"}, Value: id})
+		}
+		if url, ok := v["url"].(string); ok && isExtension {
+			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "url"}, Value: url})
+		}
 		enc.EncodeToken(start)
 		// id first if present (FHIR convention).
-		if id, ok := v["id"].(string); ok {
+		if hasID && rt != "" {
 			enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "id"}, Attr: []xml.Attr{{Name: xml.Name{Local: "value"}, Value: id}}})
 			enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: "id"}})
 		}
 		for k, child := range v {
-			if k == "resourceType" || k == "id" || strings.HasPrefix(k, "_") {
+			if k == "resourceType" || k == "id" || strings.HasPrefix(k, "_") || (isExtension && k == "url") {
 				continue
 			}
 			if err := encodeField(enc, k, child); err != nil {
@@ -293,6 +303,11 @@ done:
 	// If this element had only character data (e.g. div XHTML) → return the string.
 	if !hasChildren && !hasValueAttr && charData.Len() > 0 {
 		return charData.String(), nil
+	}
+	for _, a := range start.Attr {
+		if a.Name.Space == "" && (a.Name.Local == "url" || (a.Name.Local == "id" && !isRoot)) {
+			result[a.Name.Local] = a.Value
+		}
 	}
 	if hasValueAttr {
 		// Primitive with extension children: set the value and keep children.

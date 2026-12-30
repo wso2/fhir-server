@@ -17,6 +17,7 @@
 package fhirxml
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -206,6 +207,64 @@ func TestToXML_NestedResources(t *testing.T) {
 	contained, _ := back["contained"].(map[string]any)
 	if contained["resourceType"] != "Practitioner" || contained["id"] != "p1" {
 		t.Errorf("round trip: got contained %v", back["contained"])
+	}
+}
+
+func TestFromXML_IDAndExtensionURLAttributes(t *testing.T) {
+	m, err := FromXML([]byte(`<Patient xmlns="http://hl7.org/fhir"><id value="p1"/>
+  <extension url="http://example.org/race">
+    <extension url="text"><valueString value="Asian"/></extension>
+  </extension>
+  <text><status value="generated"/><div xmlns="http://www.w3.org/1999/xhtml" id="n1">Hello</div></text>
+  <contact id="c1"><gender value="male"/></contact>
+</Patient>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"resourceType": "Patient",
+		"id":           "p1",
+		"extension": map[string]any{
+			"url":       "http://example.org/race",
+			"extension": map[string]any{"url": "text", "valueString": "Asian"},
+		},
+		"text":    map[string]any{"status": "generated", "div": "Hello"},
+		"contact": map[string]any{"id": "c1", "gender": "male"},
+	}
+	if !reflect.DeepEqual(m, want) {
+		t.Errorf("got  %v\nwant %v", m, want)
+	}
+}
+
+func TestToXML_IDAndExtensionURLAttributes(t *testing.T) {
+	out, err := ToXML(map[string]any{
+		"resourceType":      "Patient",
+		"id":                "p1",
+		"extension":         []any{map[string]any{"url": "http://example.org/a", "valueString": "x"}},
+		"modifierExtension": []any{map[string]any{"url": "http://example.org/b", "valueString": "y"}},
+		"contact":           []any{map[string]any{"id": "c1", "gender": "male"}},
+		"photo":             []any{map[string]any{"url": "http://example.org/p.png"}},
+		"contained":         []any{map[string]any{"resourceType": "Practitioner", "id": "pr1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`<id value="p1">`,
+		`<extension url="http://example.org/a">`,
+		`<modifierExtension url="http://example.org/b">`,
+		`<contact id="c1">`,
+		`<url value="http://example.org/p.png">`,
+		`<id value="pr1">`,
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+	for _, bad := range []string{`<url value="http://example.org/a">`, `<url value="http://example.org/b">`, `<id value="c1">`} {
+		if strings.Contains(string(out), bad) {
+			t.Errorf("unexpected %s in %s", bad, out)
+		}
 	}
 }
 
