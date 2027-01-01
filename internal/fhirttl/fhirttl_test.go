@@ -152,3 +152,20 @@ func TestTurtle_RoundTrip(t *testing.T) {
 		t.Errorf("valueQuantity.value: got %v", back["valueQuantity"])
 	}
 }
+
+func TestToTurtle_GoIntegersAndStringLists(t *testing.T) {
+	out, err := ToTurtle(map[string]any{
+		"resourceType": "Bundle",
+		"total":        1234567,
+		"limit":        int64(50),
+		"format":       []string{"json", `a"b`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"fhir:total 1234567", "fhir:limit 50", `fhir:format ( "json" "a\"b" )`} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+}

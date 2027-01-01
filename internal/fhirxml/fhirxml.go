@@ -146,6 +146,14 @@ func encodeElement(enc *xml.Encoder, name string, value any, isRoot bool) error 
 				return err
 			}
 		}
+	case []string:
+		for _, item := range v {
+			if err := encodeElement(enc, name, item, false); err != nil {
+				return err
+			}
+		}
+	case int, int64:
+		return encodeElement(enc, name, fmt.Sprint(v), false)
 	case string:
 		if name == "div" {
 			// XHTML narrative: emit as CharData inside a div element.

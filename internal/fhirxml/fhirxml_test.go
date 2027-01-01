@@ -276,3 +276,20 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+func TestToXML_GoIntegersAndStringLists(t *testing.T) {
+	out, err := ToXML(map[string]any{
+		"resourceType": "Bundle",
+		"total":        1234567,
+		"limit":        int64(50),
+		"format":       []string{"json", "xml"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`<total value="1234567"`, `<limit value="50"`, `<format value="json"`, `<format value="xml"`} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+}
