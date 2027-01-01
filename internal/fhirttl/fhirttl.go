@@ -118,6 +118,14 @@ func writeValue(b *strings.Builder, v any, depth int) error {
 			}
 		}
 		b.WriteString(" )")
+	case []string:
+		b.WriteString("(")
+		for _, item := range val {
+			b.WriteString(" " + quote(item))
+		}
+		b.WriteString(" )")
+	case int, int64:
+		b.WriteString(fmt.Sprint(val))
 	case string:
 		b.WriteString(quote(val))
 	case bool:
