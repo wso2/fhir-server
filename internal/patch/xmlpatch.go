@@ -40,7 +40,9 @@ package patch
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 )
@@ -108,8 +110,11 @@ func parseDiff(data []byte) ([]xmlPatchOp, error) {
 	var ops []xmlPatchOp
 	for {
 		tok, err := dec.Token()
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			break
+		}
+		if err != nil {
+			return nil, err
 		}
 		se, ok := tok.(xml.StartElement)
 		if !ok {
@@ -128,7 +133,9 @@ func parseDiff(data []byte) ([]xmlPatchOp, error) {
 		switch kind {
 		case "remove":
 			// self-closing or empty — consume to end element
-			dec.Skip()
+			if err := dec.Skip(); err != nil {
+				return nil, err
+			}
 		case "replace":
 			// text content is the new value
 			var inner struct {

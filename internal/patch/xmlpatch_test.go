@@ -102,3 +102,24 @@ func TestXPathToPointer(t *testing.T) {
 		}
 	}
 }
+
+func TestXMLPatch_MalformedDiff(t *testing.T) {
+	remove := `<remove sel="/f:Patient/f:gender"/>`
+	cases := map[string]string{
+		"missing end tag":         `<diff>` + remove,
+		"cut off in the next op":  `<diff>` + remove + `<remove sel="/f:Pat`,
+		"wrong end tag":           `<diff>` + remove + `</dif>`,
+		"bad markup after an op":  `<diff>` + remove + `<<remove sel="/f:Patient/f:active"/></diff>`,
+		"remove is never closed":  `<diff><remove sel="/f:Patient/f:gender">`,
+		"replace is never closed": `<diff>` + remove + `<replace sel="/f:Patient/f:active/@value">true`,
+	}
+	for name, diff := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := map[string]any{"resourceType": "Patient", "id": "p1", "gender": "female", "active": true}
+			out, err := ApplyXMLPatch(doc, []byte(diff))
+			if err == nil {
+				t.Errorf("want an error, got %v", out)
+			}
+		})
+	}
+}
